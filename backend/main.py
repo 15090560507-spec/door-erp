@@ -527,19 +527,18 @@ def build_cad_params(req: CADRequest):
     if req.glass_spec.strip():
         frame_notes.append(f"玻璃规格={req.glass_spec.strip()}")
 
+    frame_notes.append(req.frame_assembly)
+    if req.installation_method:
+        frame_notes.append(req.installation_method)
+
     if is_simple_product:
         second_dimension = "长" if product_name in LENGTH_PRODUCT_NAMES else "高"
         frame_notes.append(f"产品规格：宽{req.dw}mm × {second_dimension}{req.dh}mm")
 
     if frame_notes:
-        note_line = "\n".join(frame_notes)
-        if note_line not in current_note:
-            if current_note.strip():
-                final_note = current_note + "\n" + note_line
-            else:
-                final_note = note_line
-        else:
-            final_note = current_note
+        existing_lines = {line.strip() for line in current_note.splitlines()}
+        note_line = "\n".join(dict.fromkeys(line for line in frame_notes if line not in existing_lines))
+        final_note = "\n".join(part for part in (current_note, note_line) if part.strip())
     else:
         final_note = current_note
     door_type = "四开门" if req.door_type == "折叠四开门" else req.door_type

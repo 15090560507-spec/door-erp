@@ -60,11 +60,16 @@ class DrawingInputModelTests(unittest.TestCase):
         self.assertIsNone(TaskUpdateRequest(status='待修改').params)
         self.assertEqual(TaskUpdateRequest(params={}).params, DEFAULTS)
 
-    def test_new_inputs_do_not_change_cad_builder_maps(self):
+    def test_workshop_options_change_notes_but_not_geometry_maps(self):
         from main import build_cad_params
         original = build_cad_params(CADRequest(**BASE_PARAMS))
         custom = build_cad_params(CADRequest(**BASE_PARAMS, lock_core_height=1150,
                                  frame_assembly='框套分体', installation_method='拉片安装'))
+        self.assertIn('框套分体', custom[0]['BZ'])
+        self.assertIn('拉片安装', custom[0]['BZ'])
+        self.assertNotEqual(original[0]['BZ'], custom[0]['BZ'])
+        original[0].pop('BZ')
+        custom[0].pop('BZ')
         self.assertEqual(original, custom)
 
 

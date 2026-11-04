@@ -8,6 +8,7 @@ import math
 import os
 import tempfile
 import time
+import threading
 from typing import Any, Dict, Tuple, Optional, Callable, Union
 
 import ezdxf
@@ -27,8 +28,10 @@ from utils import parse_dim_str, parse_gap_str
 
 
 # ===================== 模板缓存 =====================
-# 启动时加载一次 template.dxf 到内存，避免每次请求重复磁盘 I/O
+# Cache template text while checking file metadata for user updates.
 _template_text: Optional[str] = None
+_template_signature = None
+_template_lock = threading.Lock()
 _glass_template_text: Optional[str] = None
 logger = logging.getLogger(__name__)
 DIMENSION_SPACING_DELTA = 40
@@ -36,18 +39,27 @@ VIEW_TRIM_EDGE_GAP = 1200
 
 
 def _load_template() -> None:
-    """加载模板 DXF 到内存缓存（仅首次调用时读磁盘）"""
-    global _template_text
-    if _template_text is None and os.path.exists(TEMPLATE_PATH):
-        with open(TEMPLATE_PATH, 'r', encoding='utf-8') as f:
-            _template_text = f.read()
+    """Reuse template text until the configured file changes."""
+    global _template_text, _template_signature
+    with _template_lock:
+        try:
+            stat = os.stat(TEMPLATE_PATH)
+        except FileNotFoundError:
+            _template_text = None
+            _template_signature = None
+            return
+        signature = (os.path.abspath(TEMPLATE_PATH), stat.st_mtime_ns, stat.st_size)
+        if _template_text is None or signature != _template_signature:
+            with open(TEMPLATE_PATH, 'r', encoding='utf-8') as f:
+                _template_text = f.read()
+            _template_signature = signature
 
 
 def _get_cached_template() -> Optional[str]:
     """获取缓存的模板内容"""
-    if _template_text is None:
-        _load_template()
-    return _template_text
+    _load_template()
+    with _template_lock:
+        return _template_text
 
 
 def _ensure_glass_template_block(doc, block_name: str) -> bool:
@@ -1398,7 +1410,7 @@ def draw_door_in_frame(
             dim_x = outer_right + x_offset + vertical_layers[x_offset]
             drawer.draw_dim(off((dim_x, y1)), off((dim_x, y2)), off((dim_x + 50, y1 + (y2 - y1) / 2)), rad90, 'YQ_DIM', text)
 
-    title_top = integrated_layout["glass_top"] if integrated_layout else outer_top
+    title_top = max(total_h, outer_top, integrated_layout["glass_top"] if integrated_layout else total_h)
     drawer.draw_text(f"{view_name}", off((dw / 2 - 60, title_top + 300)), 128, 'A-DOOR-mark')
 
     # ===================== 合页绘制 =====================

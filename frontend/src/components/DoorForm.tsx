@@ -14,6 +14,7 @@ import { GLASS_LINE_STYLE_LABELS, panelGlassControlScope } from "@/lib/glassPatt
 import LubanRulerModal from "@/components/LubanRulerModal";
 import DiscPanelFields from "@/components/DiscPanelFields";
 import ReferencePatternField from "@/components/patterns/ReferencePatternField";
+import { applyTrimRecommendations, automaticWorkshopNotes, trimRecommendationWarnings } from "@/lib/workshopRules";
 import { REFERENCE_STYLE, type PatternSlot } from "@/lib/referencePatternTypes";
 import { lubanResult, LUBAN_RULER_VERSIONS, DEFAULT_LUBAN_RULER_KIND, type LubanRulerKind } from "@/lib/lubanRuler";
 
@@ -185,7 +186,7 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
   const frontOnlyHandles = new Set(["凹槽拉手", "凹槽拉手+灯带"]);
 
   const set = <K extends keyof DoorFormData>(key: K, value: DoorFormData[K]) => {
-    onChange({ ...data, [key]: value });
+    onChange(applyTrimRecommendations(data, { ...data, [key]: value }));
   };
   const toggleOpening = (
     current: string,
@@ -1100,7 +1101,7 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
 
         <Card title="包套与附加件">
           <div className="flex flex-wrap gap-4 mb-3">
-            <Checkbox label="外包套" checked={data.has_outer} onChange={(v) => onChange({ ...data, has_outer: v, has_outer_portal: v ? false : data.has_outer_portal, has_outer_portal2: v ? false : data.has_outer_portal2, has_outer_landscape: v ? false : data.has_outer_landscape })} />
+            <Checkbox label="外包套" checked={data.has_outer} onChange={(v) => onChange(applyTrimRecommendations(data, { ...data, has_outer: v, has_outer_portal: v ? false : data.has_outer_portal, has_outer_portal2: v ? false : data.has_outer_portal2, has_outer_landscape: v ? false : data.has_outer_landscape }))} />
             <Checkbox label="外门头门柱" checked={data.has_outer_portal} onChange={(v) => onChange({ ...data, has_outer_portal: v, has_outer: v ? false : data.has_outer, has_outer_portal2: v ? false : data.has_outer_portal2, has_outer_landscape: v ? false : data.has_outer_landscape })} />
             <Checkbox label="外门头门柱2" checked={data.has_outer_portal2} onChange={(v) => onChange({ ...data, has_outer_portal2: v, has_outer: v ? false : data.has_outer, has_outer_portal: v ? false : data.has_outer_portal, has_outer_landscape: v ? false : data.has_outer_landscape })} />
             <Checkbox label="一门一景" checked={data.has_outer_landscape} onChange={(v) => onChange({ ...data, has_outer_landscape: v, has_outer: v ? false : data.has_outer, has_outer_portal: v ? false : data.has_outer_portal, has_outer_portal2: v ? false : data.has_outer_portal2 })} />
@@ -1159,6 +1160,10 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
         </Card>
 
         <Card title="车间生产批注">
+          <div className="mb-3 border-l-2 border-[#007AFF] pl-3 text-sm" aria-label="自动生产批注">
+            {automaticWorkshopNotes(data).map(note => <div key={note} className="break-words">{note}</div>)}
+          </div>
+          {trimRecommendationWarnings(data).map(warning => <p key={warning} role="status" className="mb-2 text-sm text-[#996000]">{warning}</p>)}
           <textarea
             value={data.sm}
             onChange={(e) => set("sm", e.target.value)}
