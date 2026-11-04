@@ -9,7 +9,7 @@
 - [x] Implement `frontend/src/lib/workshopRules.ts`, integrate into DoorForm setter/outer checkbox and show automatic notes plus overlap warnings.
 - [x] Fix complete-height title position and template cache in drawing.py; append assembly/installation notes in main.py and update the old metadata-only test expectation.
 - [x] Run focused backend/frontend regressions, TypeScript, ESLint and browser checks. Inspect actual DXF titles and updated template.
-- [ ] Commit scoped code and user-updated template, push approved branch and provide Tencent update commands. Preserve unrelated account data and files.
+- [x] Code and user-updated template pushed as `2981f60`; Tencent update commands are below. Unrelated account data and files preserved.
 
 ## Verification
 
