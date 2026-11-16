@@ -12,7 +12,7 @@
 - [x] Add production-confirmation page: sections for trim/frame skins, skeleton, front/back skins and composition, front/back handles, hinges, lock height and reinforcement notes. Load/error/retry/save/conflict/dirty-leave states; disable edits during save. Link back to original drawing.
 - [x] Add DrawingFormActions button and dashboard navigation: A only, after Quote and before Save. Prompt/save before opening. Detect edits made during saving before navigating. Deep link returns to task with existing role checks.
 - [x] Verify isolated backend permissions/storage/defaults/concurrency tests; frontend rule/geometry unit tests; tsc; targeted eslint; Playwright desktop/mobile interactions including resizing and round-trip save. Inspect screenshots.
-- [ ] Review diff, commit only scoped changes, push branch, provide Tencent docker compose update commands. Do not touch user database or unrelated template files.
+- [x] Review diff and commit only scoped changes. Implementation `50005ae` pushed to `feat/semicircle-handles-and-quote-form-improvements`; Tencent update commands provided below. User database and unrelated template files remain untouched.
 
 ## Acceptance Examples
 `outside + outer + inner + detachable` => outer 10/10, inner 20/20; reverse opening => inner 10/10, outer generated values restore20. Explicit custom overlap remains and is warned only on the opening side.
@@ -26,3 +26,20 @@
 - `frontend/tests/production-confirmation.cjs` passed with mocked HTTP: A/B visibility, unsaved drawing prompt, save/return/reopen, production conflicts retain inputs, blank assembly, side-specific trim defaults, viewport right anchoring and all four resize corners. No AI calls or real orders changed.
 - Screenshots inspected at `F:/codex/production-confirmation-browser/production-desktop.png`, `production-mobile.png`, `floating-default.png`.
 - SQLite data and revision history live at `DATA_DIR/production_confirmations.db`, covered by the existing Docker data bind mount. Confirmation data does not modify CAD or start production. Historic untracked 10mm overrides are not retroactively rewritten.
+
+## Tencent Update
+```bash
+bash <<'EOF'
+set -euo pipefail
+cd ~/door-erp
+BRANCH=feat/semicircle-handles-and-quote-form-improvements
+[ "$(git branch --show-current)" = "$BRANCH" ] || { echo "Branch mismatch; stop"; exit 1; }
+git pull --ff-only origin "$BRANCH"
+git merge-base --is-ancestor 50005ae HEAD
+sudo docker compose build backend frontend
+sudo docker compose up -d --no-deps backend frontend
+sudo docker compose restart https-proxy
+sudo docker compose ps
+EOF
+```
+Cloud deployment has not been run by the agent. Refresh the browser after deployment. Do not discard server-local changes if pull reports conflicts.
