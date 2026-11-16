@@ -10,7 +10,7 @@ from reference_pattern_models import ReferencePatternOptions
 class DrawingInputOptions(ReferencePatternOptions):
     """Stored input options and reviewed reference geometry snapshots."""
     lock_core_height: float = Field(default=1050, gt=0, allow_inf_nan=False)
-    frame_assembly: Literal['框套一体', '框套分体'] = '框套一体'
+    frame_assembly: Literal['', '框套一体', '框套分体'] = ''
     installation_method: Literal['', '拉片安装', '膨胀螺丝安装'] = ''
 
 

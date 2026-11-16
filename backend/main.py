@@ -84,6 +84,7 @@ from door_cad.router import router as door_cad_router
 from bom_routes import router as bom_router
 from operations_routes import router as operations_router
 from business_access_routes import router as business_access_router
+from production_confirmation import router as production_confirmation_router, configure_task_repository as configure_confirmation_tasks
 
 # ===================== FastAPI 应用初始化 =====================
 app = FastAPI(
@@ -116,11 +117,13 @@ app.include_router(door_cad_router)
 app.include_router(bom_router)
 app.include_router(operations_router)
 app.include_router(business_access_router)
+app.include_router(production_confirmation_router)
 cleanup_legacy_layered_outputs()
 
 # ===================== 数据库实例 =====================
 user_db = UserDatabaseManager()
 task_db = TaskDatabaseManager()
+configure_confirmation_tasks(task_db)
 configure_task_repository(task_db)
 configure_fulfillment_tasks(task_db)
 configure_fulfillment_users(user_db)
@@ -527,7 +530,8 @@ def build_cad_params(req: CADRequest):
     if req.glass_spec.strip():
         frame_notes.append(f"玻璃规格={req.glass_spec.strip()}")
 
-    frame_notes.append(req.frame_assembly)
+    if req.frame_assembly:
+        frame_notes.append(req.frame_assembly)
     if req.installation_method:
         frame_notes.append(req.installation_method)
 

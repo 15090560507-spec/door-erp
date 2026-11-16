@@ -9,7 +9,7 @@ from pydantic import ValidationError
 from models import CADRequest, TaskCreateRequest, TaskUpdateRequest
 
 
-DEFAULTS = {'lock_core_height': 1050, 'frame_assembly': '框套一体', 'installation_method': ''}
+DEFAULTS = {'lock_core_height': 1050, 'frame_assembly': '', 'installation_method': ''}
 BASE_PARAMS = {
     'product_name': '不锈钢镀铜门', 'ys': '2号色', 'mshd': 80,
     'dhdw': '输入项测试', 'sel_kx': '右开', 'sel_nk': '内开',

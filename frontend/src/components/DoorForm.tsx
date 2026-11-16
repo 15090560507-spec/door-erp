@@ -186,7 +186,7 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
   const frontOnlyHandles = new Set(["凹槽拉手", "凹槽拉手+灯带"]);
 
   const set = <K extends keyof DoorFormData>(key: K, value: DoorFormData[K]) => {
-    onChange(applyTrimRecommendations(data, { ...data, [key]: value }));
+    onChange(applyTrimRecommendations(data, { ...data, [key]: value }, key));
   };
   const toggleOpening = (
     current: string,
@@ -895,7 +895,7 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
             onChange={(v) => onChange(applyFrameDefaults({ ...data, door_type: v }))}
           />
           <div className="mt-3 grid grid-cols-2 gap-3">
-            <Select label="框套是否分体" value={data.frame_assembly ?? "框套一体"} options={["框套一体", "框套分体"]} onChange={(v) => set("frame_assembly", v)} />
+            <Select label="框套是否分体" value={data.frame_assembly ?? ""} options={["", "框套一体", "框套分体"]} onChange={(v) => set("frame_assembly", v)} />
             <Select label="安装方式" value={data.installation_method ?? ""} options={["", "拉片安装", "膨胀螺丝安装"]} onChange={(v) => set("installation_method", v)} />
           </div>
           <div className="mt-3 grid grid-cols-1 gap-3 border-t border-[#E5E5EA] pt-3 sm:grid-cols-2">

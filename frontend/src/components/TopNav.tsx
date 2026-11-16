@@ -74,6 +74,7 @@ function moduleFromPath(pathname: string): ModuleName | null {
   if (pathname.startsWith("/render")) return "效果渲染";
   if (pathname.startsWith("/cutting") || pathname.startsWith("/door-cad/frame")) return "生产管理";
   if (pathname.startsWith("/orders")) return "订单确认";
+  if (pathname === "/production-confirmation") return "图纸绘制";
   if (pathname.startsWith("/production")) return "生产管理";
   if (pathname.startsWith("/purchasing")) return "采购管理";
   if (pathname.startsWith("/inventory")) return "库存管理";

@@ -87,6 +87,7 @@ function base64ImageToFile(value: string, index: number): File {
 export default function DashboardPage() {
   const router = useRouter();
   const [quoteOpening, setQuoteOpening] = useState(false);
+  const [productionOpening, setProductionOpening] = useState(false);
   const [quoteSaveDialogOpen, setQuoteSaveDialogOpen] = useState(false);
   const activeModule = useModule();
   const { user, setModule } = useAuth();
@@ -159,6 +160,8 @@ export default function DashboardPage() {
     ((activeTaskId && activeTask && savedEditSnapshot) || activeModule === "图纸信息录入") &&
     currentEditSnapshot !== (savedEditSnapshot ?? drawingEditSnapshot(DEFAULT_FORM_DATA, "", [])),
   );
+  const latestEditSnapshot = useRef(currentEditSnapshot);
+  useEffect(() => { latestEditSnapshot.current = currentEditSnapshot; }, [currentEditSnapshot]);
 
   useEffect(() => {
     return () => {
@@ -269,7 +272,9 @@ export default function DashboardPage() {
   // Consume an overview selection only after the module reset, including StrictMode retries.
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      const pendingTaskId = activeModule === "图纸绘制" ? pendingDrawingTaskRef.current : null;
+      const returnTaskId = activeModule === "图纸绘制" ? new URLSearchParams(window.location.search).get("taskId") : null;
+      const pendingTaskId = activeModule === "图纸绘制" ? (returnTaskId || pendingDrawingTaskRef.current) : null;
+      if (returnTaskId) window.history.replaceState(window.history.state, "", "/dashboard");
       pendingDrawingTaskRef.current = null;
       setActiveTaskId(pendingTaskId);
       setActiveTask(null);
@@ -581,6 +586,26 @@ export default function DashboardPage() {
     }
   };
 
+  const handleGoToProduction = async () => {
+    if (user?.uid !== "A" || quoteOpening || productionOpening || submitting) return;
+    let taskId = activeTaskId || entryTaskId;
+    if ((!taskId || hasUnsavedChanges) && !window.confirm("表单尚未保存，需要先保存再打开生产确认单，是否继续？")) return;
+    setProductionOpening(true);
+    try {
+      if (!taskId || hasUnsavedChanges) {
+        const savingSnapshot = currentEditSnapshot;
+        const task = await persistCurrentTask(false);
+        if (!task) return;
+        if (latestEditSnapshot.current !== savingSnapshot) {
+          flash("保存期间表单又有修改，请保存最新内容后打开生产确认单", "info");
+          return;
+        }
+        taskId = task.id;
+      }
+      router.push(`/production-confirmation?taskId=${encodeURIComponent(taskId)}`);
+    } finally { setProductionOpening(false); }
+  };
+
   const handleSaveAndQuote = async () => {
     if (quoteOpening) return;
     setQuoteOpening(true);
@@ -822,9 +847,11 @@ export default function DashboardPage() {
   const drawingActions = (
     <DrawingFormActions previewLoading={previewLoading} cadLoading={cadLoading}
       renderLoading={quickRenderLoading} saving={submitting} quoteOpening={quoteOpening}
+      productionOpening={productionOpening}
       onPreview={() => void handleGeneratePreview()} onCad={() => void handleGenerateCad()}
       onRender={() => void handleGenerateEffect()} onSave={handleSaveEdit}
-      onQuote={() => void handleGoToQuote()} />
+      onQuote={() => void handleGoToQuote()}
+      onProduction={user?.uid === "A" ? () => void handleGoToProduction() : undefined} />
   );
   const workspaceActions = (
                 <Card title="第 1 步：生成基准 CAD 底图">

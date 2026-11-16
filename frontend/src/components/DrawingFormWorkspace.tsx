@@ -7,14 +7,14 @@ import type { DoorFormData } from "@/lib/types";
 import { apiErrorMessage, generateCadPreview } from "@/lib/api";
 import { LatestPreviewQueue, previewFingerprint, previewReadiness } from "@/lib/liveCadPreview";
 import CadPreviewPanel, { type CadPreviewSide } from "./CadPreviewPanel";
-import { clampFloatingPosition, clampFloatingSize, DEFAULT_FLOATING_SIZE, initialFloatingPosition, shouldDockPreview, type FloatingPosition, type FloatingSize } from "@/lib/floatingPreview";
+import { clampFloatingPosition, clampFloatingSize, DEFAULT_FLOATING_SIZE, initialFloatingPosition, rightAnchoredPosition, resizeFloatingCorner, shouldDockPreview, type FloatingPosition, type FloatingSize, type ResizeCorner } from "@/lib/floatingPreview";
 
 type Props = {
   data: DoorFormData; children: ReactNode; actions: ReactNode;
   svg: string | null; renderedKey: string; manualLoading: boolean;
   onPreview: (svg: string, fingerprint: string) => void;
 };
-type Motion = { pointerId: number; clientX: number; clientY: number; origin: FloatingPosition; size: FloatingSize; resize: boolean };
+type Motion = { pointerId: number; clientX: number; clientY: number; origin: FloatingPosition; size: FloatingSize; corner?: ResizeCorner };
 
 export default function DrawingFormWorkspace({ data, children, actions, svg, renderedKey, manualLoading, onPreview }: Props) {
   const [automatic, setAutomatic] = useState(false);
@@ -32,6 +32,7 @@ export default function DrawingFormWorkspace({ data, children, actions, svg, ren
   const moveFrame = useRef<number | null>(null);
   const pending = useRef<{ position: FloatingPosition; size?: FloatingSize } | null>(null);
   const sizeRef = useRef(size);
+  const rightAnchored = useRef(true);
   const queue = useRef<LatestPreviewQueue<DoorFormData> | null>(null);
   const latest = useRef(data);
   const key = useMemo(() => previewFingerprint(data), [data]);
@@ -69,7 +70,7 @@ export default function DrawingFormWorkspace({ data, children, actions, svg, ren
       const viewport = { width: innerWidth, height: innerHeight };
       const next = clampFloatingSize(sizeRef.current, viewport);
       setSize(value => value.width === next.width && value.height === next.height ? value : next);
-      setPosition(value => value && clampFloatingPosition(value, next, viewport));
+      setPosition(value => value && (rightAnchored.current ? rightAnchoredPosition(value.y, next, viewport) : clampFloatingPosition(value, next, viewport)));
     };
     window.addEventListener("resize", resize);
     return () => {
@@ -111,7 +112,8 @@ export default function DrawingFormWorkspace({ data, children, actions, svg, ren
       if (!rect) return;
       setPosition(value => {
         if (!value) return value;
-        const next = clampFloatingPosition(value, rect, { width: innerWidth, height: innerHeight });
+        const viewport = { width: innerWidth, height: innerHeight };
+        const next = rightAnchored.current ? rightAnchoredPosition(value.y, rect, viewport) : clampFloatingPosition(value, rect, viewport);
         return next.x === value.x && next.y === value.y ? value : next;
       });
     });
@@ -127,10 +129,11 @@ export default function DrawingFormWorkspace({ data, children, actions, svg, ren
     }
     pending.current = null;
   };
-  const startMotion = (event: PointerEvent<HTMLElement>, resize = false) => {
+  const startMotion = (event: PointerEvent<HTMLElement>, corner?: ResizeCorner) => {
     if (!event.isPrimary || event.button !== 0 || !position || docked) return;
     event.preventDefault();
-    dragRef.current = { pointerId: event.pointerId, clientX: event.clientX, clientY: event.clientY, origin: position, size, resize };
+    event.stopPropagation();
+    dragRef.current = { pointerId: event.pointerId, clientX: event.clientX, clientY: event.clientY, origin: position, size, corner };
     event.currentTarget.setPointerCapture(event.pointerId);
   };
   const moveMotion = (event: PointerEvent<HTMLElement>) => {
@@ -138,11 +141,10 @@ export default function DrawingFormWorkspace({ data, children, actions, svg, ren
     if (!drag || drag.pointerId !== event.pointerId) return;
     const dx = event.clientX - drag.clientX, dy = event.clientY - drag.clientY;
     const viewport = { width: innerWidth, height: innerHeight };
-    const nextSize = drag.resize ? clampFloatingSize({ width: drag.size.width + dx, height: drag.size.height + dy }, viewport) : undefined;
-    const rect = nextSize ?? panelRef.current?.getBoundingClientRect() ?? drag.size;
-    pending.current = {
-      position: clampFloatingPosition(drag.resize ? drag.origin : { x: drag.origin.x + dx, y: drag.origin.y + dy }, rect, viewport),
-      size: nextSize,
+    if (dx === 0 && dy === 0) return;
+    rightAnchored.current = false;
+    pending.current = drag.corner ? resizeFloatingCorner(drag.origin, drag.size, drag.corner, dx, dy, viewport) : {
+      position: clampFloatingPosition({ x: drag.origin.x + dx, y: drag.origin.y + dy }, panelRef.current?.getBoundingClientRect() ?? drag.size, viewport),
     };
     if (moveFrame.current === null) moveFrame.current = requestAnimationFrame(() => {
       moveFrame.current = null;
@@ -153,11 +155,13 @@ export default function DrawingFormWorkspace({ data, children, actions, svg, ren
       pending.current = null;
     });
   };
+  const startResize = (event: PointerEvent<HTMLButtonElement>) => startMotion(event, event.currentTarget.dataset.previewResize as ResizeCorner);
   const moveWithKeys = (event: KeyboardEvent<HTMLDivElement>) => {
     const direction = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[event.key];
     if (!direction || !position || docked) return;
     event.preventDefault();
     const step = event.shiftKey ? 50 : 10;
+    rightAnchored.current = false;
     setPosition(clampFloatingPosition({ x: position.x + direction[0] * step, y: position.y + direction[1] * step },
       panelRef.current?.getBoundingClientRect() ?? size, { width: innerWidth, height: innerHeight }));
   };
@@ -165,7 +169,7 @@ export default function DrawingFormWorkspace({ data, children, actions, svg, ren
     const viewport = { width: innerWidth, height: innerHeight };
     const next = clampFloatingSize({ width: size.width * factor, height: size.height * factor }, viewport);
     setSize(next);
-    setPosition(value => value && clampFloatingPosition(value, next, viewport));
+    setPosition(value => value && (rightAnchored.current ? rightAnchoredPosition(value.y, next, viewport) : clampFloatingPosition(value, next, viewport)));
   };
   const refresh = () => {
     if (readiness) return;
@@ -221,9 +225,16 @@ export default function DrawingFormWorkspace({ data, children, actions, svg, ren
             {svg ? <CadPreviewPanel svg={svg} loading={false} embedded side={side} onSideChange={setSide} />
               : <div className={docked ? "drawing-preview-empty drawing-preview-empty--large" : "drawing-preview-empty"}>{generating ? "正在生成预览..." : "暂无预览"}</div>}
           </div>}
-          {!docked && !minimized && <button type="button" aria-label="调整小窗大小" title="拖动调整小窗大小"
-            onPointerDown={event => startMotion(event, true)} onPointerMove={moveMotion} onPointerUp={endMotion} onPointerCancel={endMotion} onLostPointerCapture={endMotion}
-            className="absolute bottom-0 right-0 flex h-6 w-6 cursor-nwse-resize touch-none items-center justify-center text-[#777780]"><Maximize2 size={12} aria-hidden="true" /></button>}
+          {!docked && !minimized && (["nw", "ne", "sw", "se"] as const).map(corner => <button key={corner} type="button"
+            data-preview-resize={corner} aria-label={`调整小窗大小-${corner}`} title="拖动调整小窗大小"
+            onPointerDown={startResize} onPointerMove={moveMotion} onPointerUp={endMotion} onPointerCancel={endMotion} onLostPointerCapture={endMotion}
+            onKeyDown={event => { if (event.key === "ArrowUp" || event.key === "ArrowRight") { event.preventDefault(); scaleWindow(1.1); }
+              if (event.key === "ArrowDown" || event.key === "ArrowLeft") { event.preventDefault(); scaleWindow(1 / 1.1); } }}
+            style={{ [corner.includes("n") ? "top" : "bottom"]: 0, [corner.includes("w") ? "left" : "right"]: 0,
+              cursor: corner === "nw" || corner === "se" ? "nwse-resize" : "nesw-resize" }}
+            className="absolute z-10 flex h-6 w-6 touch-none items-center justify-center rounded text-[#777780] hover:bg-[#E7F1FF] hover:text-[#007AFF] focus-visible:outline-2">
+            <Maximize2 size={14} aria-hidden="true" className={corner === "nw" || corner === "se" ? "rotate-90" : ""} />
+          </button>)}
         </aside>, target)}
     </div>
   );

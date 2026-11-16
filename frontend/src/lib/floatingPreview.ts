@@ -1,5 +1,6 @@
 export type FloatingPosition = { x: number; y: number };
 export type FloatingSize = { width: number; height: number };
+export type ResizeCorner = "nw" | "ne" | "sw" | "se";
 type Size = FloatingSize;
 export const DEFAULT_FLOATING_SIZE: FloatingSize = { width: 510, height: 660 };
 
@@ -26,4 +27,18 @@ export function clampFloatingPosition(position: FloatingPosition, panel: Size, v
 export function initialFloatingPosition(viewport: Size): FloatingPosition {
   const panel = clampFloatingSize(DEFAULT_FLOATING_SIZE, viewport);
   return clampFloatingPosition({ x: viewport.width - panel.width - 16, y: 96 }, panel, viewport);
+}
+
+export function rightAnchoredPosition(y: number, size: Size, viewport: Size): FloatingPosition {
+  return clampFloatingPosition({ x: viewport.width - size.width - 16, y }, size, viewport);
+}
+
+export function resizeFloatingCorner(position: FloatingPosition, size: Size, corner: ResizeCorner, dx: number, dy: number, viewport: Size) {
+  const west = corner.includes("w"), north = corner.includes("n");
+  const anchorX = west ? position.x + size.width : position.x;
+  const anchorY = north ? position.y + size.height : position.y;
+  const limits = { width: (west ? anchorX - 8 : viewport.width - anchorX - 8) + 16,
+    height: (north ? anchorY - 8 : viewport.height - anchorY - 8) + 16 };
+  const next = clampFloatingSize({ width: size.width + (west ? -dx : dx), height: size.height + (north ? -dy : dy) }, limits);
+  return { size: next, position: { x: west ? anchorX - next.width : anchorX, y: north ? anchorY - next.height : anchorY } };
 }
