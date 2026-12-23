@@ -335,3 +335,4 @@ class TaskResponse(BaseModel):
 class TaskListResponse(BaseModel):
     tasks: List[TaskResponse]
     total: int
+    status_counts: Dict[str, int] = {}

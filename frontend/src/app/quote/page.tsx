@@ -27,6 +27,7 @@ import NoticeDialog from "@/components/door-cad/NoticeDialog";
 import { localDateYmd } from "@/lib/dateTime";
 import { calculateDoorAreas } from "@/lib/doorAreas";
 import { DEFAULT_EXTRA_TRIM_FACTOR, editOuterQuoteRows, linkExtraTrimPrices, outerQuoteBasis } from "@/lib/quoteOuterPricing";
+import { changeTrimPrice, switchQuoteBasis } from "@/lib/quoteMode";
 import { useAuth } from "@/hooks/useAuth";
 import { isBusinessAdmin } from "@/lib/managementAccess";
 
@@ -184,7 +185,7 @@ function buildQuoteRowsFromTask(
   const rows: QuoteItem[] = [{
     accessoryId: style?.id ?? null,
     category: "门类组合",
-    pricingRole: pricingMode === "outerArea" ? "mainDoor" : "",
+    pricingRole: "mainDoor",
     productName: [params.door_type, productDisplay, params.zmks, params.fmks].filter(Boolean).join(" "),
     width: quoteWidth || null,
     height: quoteHeight || null,
@@ -211,6 +212,7 @@ function buildQuoteRowsFromTask(
         productName,
         quantity: Number(area.toFixed(4)),
         unit: "m2",
+        pricingRole: "frameTrim",
         unitPrice: trimUnitPrice,
       });
     });
@@ -301,6 +303,7 @@ export default function QuotePage() {
   const { user } = useAuth();
   const canConfigureAi = isBusinessAdmin(user);
   const taskQuoteRequestRef = useRef<Record<number, number>>({});
+  const requestSequence = useRef(0);
   // Form state
   const [customerName, setCustomerName] = useState("");
   const [projectName, setProjectName] = useState("");
@@ -333,7 +336,7 @@ export default function QuotePage() {
 
   useEffect(() => {
     let alive = true;
-    getTasks({ limit: 100, offset: 0 })
+    getTasks({ compact: true, limit: 100, offset: 0 })
       .then((res) => {
         if (alive) setDrawingTasks(current => Array.from(new Map([...(res.tasks || []), ...current].map(task => [task.id, task])).values()));
       })
@@ -367,8 +370,8 @@ export default function QuotePage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const searchDrawingTasks = useCallback(async (query: string) => {
-    const result = await getTasks({ q: query, limit: 50, offset: 0 });
+  const searchDrawingTasks = useCallback(async (query: string, signal?: AbortSignal) => {
+    const result = await getTasks({ compact: true, q: query, limit: 50, offset: 0 }, signal);
     const found = result.tasks || [];
     setDrawingTasks((current) => {
       const merged = new Map<string, TaskItem>();
@@ -379,6 +382,7 @@ export default function QuotePage() {
   }, []);
 
   const updateDoorGroup = useCallback((groupIndex: number, updates: Partial<QuoteDoorGroup>) => {
+    delete taskQuoteRequestRef.current[groupIndex];
     setDoorGroups((groups) => groups.map((group, index) => (
       index === groupIndex ? { ...group, ...updates } : group
     )));
@@ -641,7 +645,16 @@ export default function QuotePage() {
     trimPrice: number,
     extraFactor = DEFAULT_EXTRA_TRIM_FACTOR,
   ) {
-    const requestId = (taskQuoteRequestRef.current[groupIndex] || 0) + 1;
+    const previous = doorGroups[groupIndex];
+    const switching = taskId && taskId === previous?.taskId;
+    if (switching && previous.pricingMode === mode) {
+      delete taskQuoteRequestRef.current[groupIndex];
+      setStatus("");
+      return;
+    }
+    if (taskId && !switching && previous?.items.some(row => row.productName || row.unitPrice || row.quantity || row.width || row.height)
+      && !window.confirm("关联新图纸会替换本组报价明细，确定继续吗？")) return;
+    const requestId = ++requestSequence.current;
     taskQuoteRequestRef.current[groupIndex] = requestId;
     if (!taskId) {
       updateDoorGroup(groupIndex, { taskId, pricingMode: mode, trimUnitPrice: trimPrice, extraTrimFactor: extraFactor });
@@ -658,22 +671,16 @@ export default function QuotePage() {
       const params = task.params;
       const areas = calculateDoorAreas(params);
       const [allAccessories, trimMetrics] = await Promise.all([
-        getAccessories(),
+        switching ? [] : getAccessories(),
         mode === "framePlusTrim" || (areas.hasFrontOuter && areas.hasInnerTrim) ? getQuoteTrimMetrics(params) : Promise.resolve(null),
       ]);
       if (taskQuoteRequestRef.current[groupIndex] !== requestId) return;
       setDrawingTasks(current => Array.from(new Map([...current, task].map(item => [item.id, item])).values()));
-      const items = buildQuoteRowsFromTask(params, allAccessories, mode, trimPrice, trimMetrics, extraFactor);
-      if (!customerName.trim()) setCustomerName(params.dhdw || task.customer || "");
-      if (!projectName.trim()) setProjectName(params.gdmc || task.project || "");
-      if (groupIndex === 0) setQuoteDate((params.dhrq || localDateYmd()).replace(/\./g, "-"));
-      updateDoorGroup(groupIndex, {
-        taskId,
-        pricingMode: mode,
-        trimUnitPrice: trimPrice,
-        extraTrimFactor: extraFactor,
-        items,
-      });
+      const generated = buildQuoteRowsFromTask(params, allAccessories, mode, trimPrice, trimMetrics, extraFactor);
+      const items = switching ? linkExtraTrimPrices(switchQuoteBasis(previous, generated), extraFactor) : generated;
+      setCustomerName(current => current.trim() ? current : params.dhdw || task.customer || "");
+      setProjectName(current => current.trim() ? current : params.gdmc || task.project || "");
+      updateDoorGroup(groupIndex, { taskId, pricingMode: mode, trimUnitPrice: trimPrice, extraTrimFactor: extraFactor, items });
       setTrimMetricsByGroup((current) => {
         if (trimMetrics) return { ...current, [groupIndex]: trimMetrics };
         const next = { ...current };
@@ -698,31 +705,9 @@ export default function QuotePage() {
     }
   }
 
-  async function handleTrimUnitPriceChange(groupIndex: number, value: string) {
+  function handleTrimUnitPriceChange(groupIndex: number, value: string) {
     const price = num(value);
-    const group = doorGroups[groupIndex];
-    updateDoorGroup(groupIndex, { trimUnitPrice: price });
-    if (group?.taskId && group.pricingMode === "framePlusTrim") {
-      const requestId = (taskQuoteRequestRef.current[groupIndex] || 0) + 1;
-      taskQuoteRequestRef.current[groupIndex] = requestId;
-      try {
-        const task = await getTask(group.taskId);
-        const [allAccessories, trimMetrics] = await Promise.all([
-          getAccessories(),
-          getQuoteTrimMetrics(task.params),
-        ]);
-        if (taskQuoteRequestRef.current[groupIndex] !== requestId) return;
-        updateDoorGroup(groupIndex, {
-          items: buildQuoteRowsFromTask(task.params, allAccessories, "framePlusTrim", price, trimMetrics),
-        });
-        setTrimMetricsByGroup((current) => ({ ...current, [groupIndex]: trimMetrics }));
-        setQuoteDirty(true);
-      } catch (error: unknown) {
-        if (taskQuoteRequestRef.current[groupIndex] !== requestId) return;
-        const err = error as { userMessage?: string; message?: string };
-        setStatus(err?.userMessage || err?.message || "门套单价更新失败");
-      }
-    }
+    updateDoorGroup(groupIndex, { trimUnitPrice: price, items: changeTrimPrice(doorGroups[groupIndex], price) });
   }
 
   function handleExtraTrimFactorChange(groupIndex: number, value: string) {
@@ -741,6 +726,7 @@ export default function QuotePage() {
   }
 
   function removeDoorGroup(groupIndex: number) {
+    taskQuoteRequestRef.current = {};
     if (doorGroups.length <= 1) return;
     setDoorGroups((groups) => groups
       .filter((_, index) => index !== groupIndex)
@@ -755,6 +741,7 @@ export default function QuotePage() {
 
   // Load quote from history
   function handleLoadQuote(quote: QuoteResponse) {
+    taskQuoteRequestRef.current = {};
     setTrimMetricsByGroup({});
     setCustomerName(quote.customerName);
     setProjectName(quote.projectName);
@@ -796,6 +783,7 @@ export default function QuotePage() {
   }
 
   function handleClear() {
+    taskQuoteRequestRef.current = {};
     setCustomerName("");
     setProjectName("");
     setQuoteDate(localDateYmd());

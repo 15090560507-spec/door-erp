@@ -273,6 +273,7 @@ export interface TaskItem {
 }
 
 export interface TaskListResponse {
+  status_counts?: Record<string, number>;
   tasks: TaskItem[];
   total: number;
 }

@@ -177,6 +177,15 @@ resp = client.get("/api/tasks", params={"q": "2026.03.20"}, headers=HEADERS)
 matches = resp.json().get("tasks", [])
 check("q matches date text", len(matches) >= 1 and matches[0]["date"] == "2026.03.20", str([t["date"] for t in matches]))
 
+section("5. Compact pages and date-scoped counts")
+compact = client.get("/api/tasks", params={"compact": True, "q": "DDH-NB-009"}, headers=HEADERS).json()
+check("compact keeps order number", compact["tasks"][0]["params"]["ddh"] == "DDH-NB-009")
+check("compact omits drawing detail", "ys" not in compact["tasks"][0]["params"])
+unfiltered = client.get("/api/tasks", headers=HEADERS).json()
+check("counts ignore search", sum(compact["status_counts"].values()) == unfiltered["total"] > compact["total"])
+dated = client.get("/api/tasks", params={"compact": True, "date": "2026.02.02", "q": "不存在"}, headers=HEADERS).json()
+check("counts respect date", dated["total"] == 0 and sum(dated["status_counts"].values()) == 1)
+
 print(f"\nPASS: {PASSED}")
 print(f"FAIL: {FAILED}")
 if FAILED:

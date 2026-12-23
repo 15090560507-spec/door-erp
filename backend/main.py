@@ -1267,10 +1267,12 @@ def list_tasks(date: Optional[str] = Query(None, description="按日期筛选 YY
                q: Optional[str] = Query(None, description="搜索关键词：客户/项目/订单号/编号"),
                limit: int = Query(50, ge=1, le=200, description="每页条数"),
                offset: int = Query(0, ge=0, description="偏移量"),
+               compact: bool = False,
                current_user: Dict = Depends(get_current_user)):
     """获取任务列表，支持按日期/状态筛选 + 关键词搜索 + 分页（不返回 Base64 图片数据以优化性能）"""
     all_tasks = task_db.load_all_tasks()
     filtered = []
+    counts = dict.fromkeys(("待绘制", "待初审", "待终审", "待修改", "已通过"), 0)
     status_set = set(s.strip() for s in status.split(",")) if status else None
     normalized_date = normalize_task_date(date)
     for t in all_tasks:
@@ -1278,6 +1280,8 @@ def list_tasks(date: Optional[str] = Query(None, description="按日期筛选 YY
         t.update(_task_summary_from_params(t.get("params") or {}))
         if normalized_date and normalize_task_date(t.get("date")) != normalized_date:
             continue
+        if compact and t.get("status") in counts:
+            counts[t["status"]] += 1
         if status_set and t.get("status") not in status_set:
             continue
         if q and not _task_matches_query(t, q):
@@ -1287,7 +1291,13 @@ def list_tasks(date: Optional[str] = Query(None, description="按日期筛选 YY
         filtered.append(t)
     total = len(filtered)
     page = filtered[offset:offset + limit]
-    return TaskListResponse(tasks=page, total=total)
+    if compact:
+        for task in page:
+            task["params"] = {key: task["params"][key] for key in ("product_name", "dw", "dh", "ddh")
+                              if key in (task.get("params") or {})}
+            for key in ("history", "ref_images", "ref_text"):
+                task.pop(key, None)
+    return TaskListResponse(tasks=page, total=total, status_counts=counts if compact else {})
 
 
 def _local_iso_date(value: object) -> Optional[datetime.date]:

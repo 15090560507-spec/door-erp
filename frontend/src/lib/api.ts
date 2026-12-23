@@ -174,6 +174,7 @@ export async function getAllTasks(): Promise<TaskListResponse> {
 }
 
 export async function getTasks(params?: {
+  compact?: boolean;
   date?: string;
   status?: string;
   q?: string;

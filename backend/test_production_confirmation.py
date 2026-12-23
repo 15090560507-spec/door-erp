@@ -55,6 +55,21 @@ class ProductionConfirmationTest(unittest.TestCase):
         with restarted.connect() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM revisions").fetchone()[0], 1)
 
+    def test_revision_conflict_and_review(self):
+        draft = self.client.get(self.url).json()
+        payload = {"version": 0, "source_revision": draft["source_revision"], "data": {"notes": "保留"}}
+        self.assertEqual(self.client.put(self.url, json=payload).status_code, 200)
+        self.assertEqual(self.client.get(self.url).json()["source_status"], "current")
+        self.task["params"]["dw"] = 1600
+        changed = self.client.get(self.url).json()
+        self.assertEqual(changed["source_status"], "changed")
+        self.assertEqual(changed["document"]["data"]["notes"], "保留")
+        payload["version"] = 1
+        self.assertEqual(self.client.put(self.url, json=payload).status_code, 409)
+        payload["source_revision"] = changed["source_revision"]
+        self.assertEqual(self.client.put(self.url, json=payload).status_code, 200)
+        self.assertEqual(self.client.get(self.url).json()["source_status"], "current")
+
     def test_only_exact_a_can_read_or_write(self):
         for uid, role in (("B", "录入员"), ("a", "录入员"), ("root", "超级管理员")):
             self.user = {"uid": uid, "role": role, "name": "销售小A"}

@@ -8,7 +8,7 @@ interface Props {
   tasks: TaskItem[];
   value: string;
   onChange: (taskId: string) => void;
-  searchTasks?: (query: string) => Promise<TaskItem[]>;
+  searchTasks?: (query: string, signal?: AbortSignal) => Promise<TaskItem[]>;
 }
 
 function taskSearchText(task: TaskItem): string {
@@ -26,6 +26,7 @@ export default function TaskProjectCombobox({ tasks, value, onChange, searchTask
   const rootRef = useRef<HTMLDivElement>(null);
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const searchRequestRef = useRef(0);
+  const activeRequest = useRef<AbortController | null>(null);
   const listboxId = useId();
   const selectedTask = tasks.find((task) => task.id === value);
   const [inputQuery, setInputQuery] = useState<string | null>(null);
@@ -47,11 +48,13 @@ export default function TaskProjectCombobox({ tasks, value, onChange, searchTask
 
   useEffect(() => () => {
     if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+    activeRequest.current?.abort();
     searchRequestRef.current += 1;
   }, []);
 
   const scheduleRemoteSearch = (nextQuery: string) => {
     if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
+    activeRequest.current?.abort();
     const normalized = nextQuery.trim();
     if (!searchTasks || !normalized) {
       searchRequestRef.current += 1;
@@ -64,10 +67,13 @@ export default function TaskProjectCombobox({ tasks, value, onChange, searchTask
     setRemoteMatches(null);
     setSearching(true);
     searchTimerRef.current = setTimeout(async () => {
+      const controller = new AbortController();
+      activeRequest.current = controller;
       try {
-        const result = await searchTasks(normalized);
+        const result = await searchTasks(normalized, controller.signal);
         if (searchRequestRef.current === requestId) setRemoteMatches(result);
       } catch (error) {
+        if (controller.signal.aborted) return;
         console.warn("search drawing tasks failed:", error);
         if (searchRequestRef.current === requestId) setRemoteMatches([]);
       } finally {

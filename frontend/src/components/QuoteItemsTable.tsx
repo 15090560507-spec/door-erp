@@ -68,6 +68,7 @@ export default function QuoteItemsTable({ items, onChange }: Props) {
       const updated = { ...item, [field]: value };
       // Clear accessoryId when productName is manually changed
       if (field === "productName") updated.accessoryId = null;
+      if (field === "productName" && item.pricingRole === "frameTrim") updated.pricingRole = "";
       return updated;
     });
     onChange(next);
@@ -107,6 +108,7 @@ export default function QuoteItemsTable({ items, onChange }: Props) {
       return {
         ...item,
         accessoryId: acc.id,
+        pricingRole: "" as const,
         category: acc.category || "",
         productName: acc.name,
         unit: acc.unit || "m2",

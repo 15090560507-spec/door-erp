@@ -73,15 +73,17 @@ function Editor({ taskId }: { taskId: string }) {
   const set = <K extends keyof ProductionDetails>(key: K, value: ProductionDetails[K]) => {
     setData(old => old && { ...old, [key]: value }); setStatus("");
   };
+  const needsReview = record?.source_status === "changed" || record?.source_status === "unknown";
   const save = async () => {
     if (!data || !record || saveLock.current) return;
     const lockHeight = Number(height);
     if (!height.trim() || !Number.isFinite(lockHeight) || lockHeight <= 0 || lockHeight > 10000) {
       setError("锁芯离地高度须为大于0且不超过10000的毫米数值"); return;
     }
+    if (needsReview && !window.confirm("已核对最新图纸和生产参数，按当前内容保存确认单吗？")) return;
     saveLock.current = true; setSaving(true); setError(""); setStatus("");
     try {
-      const result = await saveConfirmation(taskId, record.document.version, { ...data, lock_core_height: lockHeight });
+      const result = await saveConfirmation(taskId, record.document.version, { ...data, lock_core_height: lockHeight }, record.source_revision);
       accept(result); setStatus("生产确认单已保存");
     } catch (err) { setError(apiErrorMessage(err, "保存失败，当前填写内容已保留")); }
     finally { saveLock.current = false; setSaving(false); }
@@ -117,6 +119,10 @@ function Editor({ taskId }: { taskId: string }) {
         <span>关联图纸：{record.task.id}</span><span>{dirty ? "有未保存修改" : record.document.version ? `已保存 · 第${record.document.version}版` : "未保存"}</span>
         {record.document.updated_at && <span>更新：{new Date(record.document.updated_at).toLocaleString("zh-CN")}</span>}
       </div>
+      {needsReview && <div role="alert" className="my-3 flex flex-wrap items-center justify-between gap-2 border-l-4 border-amber-500 bg-amber-50 p-3 text-sm text-amber-950">
+        <span>{record.source_status === "changed" ? "关联图纸已修改" : "历史确认单未记录图纸版本"}，生产参数未自动覆盖，请核对后再保存。</span>
+        <a className="font-medium underline" target="_blank" rel="noopener noreferrer" href={`/dashboard?taskId=${encodeURIComponent(taskId)}`}>查看当前图纸</a>
+      </div>}
       <fieldset disabled={saving} className="min-w-0">
         <Section title="门套与门框"><div className="grid gap-6 xl:grid-cols-2">{skinFields("trim", "门套外皮")}{skinFields("frame", "门框外皮")}</div></Section>
         <Section title="骨架"><div className="grid max-w-2xl gap-3 sm:grid-cols-2">

@@ -179,6 +179,10 @@ const metrics = params => {
     assert.equal(await input(main, 1).inputValue(), '1600'); assert.equal(await input(main, 2).inputValue(), '2300');
     assert.equal(await input(extra, 5).inputValue(), '0.795');
     await screenshot('inner-desktop.png');
+    const beforeSwitch = trimRequests;
+    await input(main, 6).fill('1888');
+    await rows().last().locator('textarea').fill('手工加项');
+    await input(rows().last(), 6).fill('99');
     await page.getByRole('button', { name: '门框面积 × 单价 + 门套面积 × 单价', exact: true }).click();
     await page.getByLabel('门套单价', { exact: true }).fill('500');
     await page.waitForFunction(() => [...document.querySelectorAll('textarea')].some(el => el.value === '外包套'));
@@ -186,6 +190,9 @@ const metrics = params => {
     assert.equal(await input(main, 1).inputValue(), '1000'); assert.equal(await input(main, 2).inputValue(), '2000');
     await page.waitForFunction(() => [...document.querySelectorAll('table')][0].querySelectorAll('tbody tr')[1]?.querySelectorAll('td')[6]?.querySelector('input')?.value === '500');
     assert.equal(await input(await namedRow('外包套'), 6).inputValue(), '500');
+    assert.equal(trimRequests, beforeSwitch + 1, 'editing price must not regenerate CAD');
+    assert.equal(await input(await namedRow('手工加项'), 6).inputValue(), '99');
+    assert.equal(await input(await namedRow('单门'), 6).inputValue(), '1888');
     assert.equal(await input(await namedRow('内包套'), 6).inputValue(), '500');
     assert.equal(await page.getByLabel('第1组另一侧门套系数', { exact: true }).count(), 0);
     await page.goto(`${baseUrl}/dashboard`);
@@ -318,9 +325,10 @@ const metrics = params => {
     if (artifacts) await page.screenshot({ path: path.join(artifacts, 'entry-actions-mobile.png') });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth) <= 1);
     const actionBoxes = await actions().getByRole('button').evaluateAll(elements => elements.map(el => {
-      const rect = el.getBoundingClientRect(); return { top: rect.top, bottom: rect.bottom, fits: el.scrollWidth <= el.clientWidth };
+      const rect = el.getBoundingClientRect(); return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, fits: el.scrollWidth <= el.clientWidth };
     }));
-    assert.ok(actionBoxes.every((box, i) => box.fits && (!i || box.top >= actionBoxes[i - 1].bottom)));
+    assert.ok(actionBoxes.every((box, i) => box.fits && actionBoxes.slice(0, i).every(prev =>
+      box.top >= prev.bottom || (box.top === prev.top && box.left >= prev.right))), JSON.stringify(actionBoxes));
     await field('颜色').fill('Quote-confirmed entry');
     await page.getByRole('button', { name: '去报价', exact: true }).click();
     await page.getByRole('heading', { name: '请先保存表单', exact: true }).waitFor();
@@ -351,7 +359,7 @@ const metrics = params => {
     assert.equal(tasks.get('new-2').params.dhdw, 'Second Customer');
     await page.getByRole('button', { name: '返回图纸绘制列表' }).click();
     await page.getByRole('button', { name: /新建任务/ }).waitFor();
-    await page.setViewportSize({ width: 1920, height: 1100 });
+    await page.setViewportSize({ width: 2880, height: 1100 });
     await page.locator('.task-list-row__main').filter({ hasText: 'Outer Customer' }).first().click();
     await page.locator('.door-form').waitFor();
     const dock = page.locator('[data-live-cad-preview]');
@@ -379,7 +387,7 @@ const metrics = params => {
     assert.ok((await dock.boundingBox()).width > initialDock.width + 40);
     await dock.getByRole('button', { name: '缩小小窗', exact: true }).click();
     const resizeWindow = async (dx, dy) => {
-      const corner = await dock.getByRole('button', { name: '调整小窗大小', exact: true }).boundingBox();
+      const corner = await dock.getByRole('button', { name: '调整小窗大小-se', exact: true }).boundingBox();
       const x = corner.x + corner.width / 2, y = corner.y + corner.height / 2;
       await page.mouse.move(x, y); await page.mouse.down();
       await page.mouse.move(x + dx, y + dy, { steps: 8 }); await page.mouse.up();
@@ -397,7 +405,7 @@ const metrics = params => {
     await dock.getByRole('button', { name: '移动图纸小窗', exact: true }).press('Shift+ArrowRight');
     assert.ok((await dock.boundingBox()).x >= 58);
     let bounds = await dock.boundingBox();
-    await drag(1920 - bounds.width - 16 - bounds.x, 96 - bounds.y);
+    await drag(2880 - bounds.width - 16 - bounds.x, 96 - bounds.y);
     const fixedBeforeScroll = await dock.boundingBox();
     await page.evaluate(() => window.scrollBy(0, 400));
     assert.ok(Math.abs((await dock.boundingBox()).y - fixedBeforeScroll.y) < 1);

@@ -12,11 +12,13 @@ export type ProductionDetails = {
 };
 export type Confirmation = {
   task: { id: string; customer: string; project: string; door_type: string; size: string };
+  source_revision?: string;
+  source_status?: "new" | "current" | "changed" | "unknown";
   document: { version: number; data: ProductionDetails; updated_at: string | null; updated_by: string | null };
 };
 export async function loadConfirmation(taskId: string, signal?: AbortSignal): Promise<Confirmation> {
   return (await api.get(`/production-confirmations/${encodeURIComponent(taskId)}`, { signal })).data;
 }
-export async function saveConfirmation(taskId: string, version: number, data: ProductionDetails): Promise<Confirmation> {
-  return (await api.put(`/production-confirmations/${encodeURIComponent(taskId)}`, { version, data })).data;
+export async function saveConfirmation(taskId: string, version: number, data: ProductionDetails, source_revision?: string): Promise<Confirmation> {
+  return (await api.put(`/production-confirmations/${encodeURIComponent(taskId)}`, { version, data, source_revision })).data;
 }

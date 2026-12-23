@@ -1,4 +1,5 @@
 """A-only production specifications, deliberately separate from drawing parameters."""
+import hashlib
 import json
 import os
 import sqlite3
@@ -52,6 +53,7 @@ class ProductionDetails(Record):
 
 class SaveConfirmation(Record):
     version: int = Field(ge=0)
+    source_revision: str | None = Field(default=None, max_length=64)
     data: ProductionDetails
 
 
@@ -80,7 +82,9 @@ class ConfirmationStore:
 
     @staticmethod
     def document(row):
-        return {"version": row["version"], "data": json.loads(row["payload"]),
+        payload = json.loads(row["payload"])
+        return {"version": row["version"], "data": payload.get("data", payload),
+                "source_revision": payload.get("source_revision"),
                 "updated_at": row["updated_at"], "updated_by": row["updated_by"]}
 
     def get(self, task_id):
@@ -97,7 +101,8 @@ class ConfirmationStore:
                 raise HTTPException(409, "生产确认单已在其他页面更新。请保留当前修改，重新载入后核对再保存。")
             version = current + 1
             timestamp = datetime.now(timezone.utc).isoformat()
-            payload = request.data.model_dump_json()
+            payload = json.dumps({"data": request.data.model_dump(mode="json"),
+                                  "source_revision": request.source_revision}, ensure_ascii=False)
             values = (task_id, version, payload, timestamp, uid)
             db.execute("INSERT OR REPLACE INTO documents VALUES (?,?,?,?,?)", values)
             db.execute("INSERT INTO revisions VALUES (?,?,?,?,?)", values)
@@ -150,15 +155,30 @@ def summary(task):
     return {key: task.get(key, "") for key in ("id", "customer", "project", "door_type", "size")}
 
 
+def drawing_revision(task):
+    params = json.dumps(task.get("params") or {}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(params.encode()).hexdigest()
+
+
 @router.get("/{task_id}")
 def get_confirmation(task_id: str, response: Response, user=Depends(require_account_a)):
     response.headers["Cache-Control"] = "private, no-store"
     task = source_task(task_id)
-    return {"task": summary(task), "document": store.get(task_id) or first_draft(task)}
+    document = store.get(task_id) or first_draft(task)
+    current = drawing_revision(task)
+    previous = document.pop("source_revision", None)
+    return {"task": summary(task), "document": document, "source_revision": current,
+            "source_status": ("new" if not document["version"] else "unknown" if not previous
+                              else "current" if previous == current else "changed")}
 
 
 @router.put("/{task_id}")
 def save_confirmation(task_id: str, request: SaveConfirmation, response: Response, user=Depends(require_account_a)):
     response.headers["Cache-Control"] = "private, no-store"
     task = source_task(task_id)
-    return {"task": summary(task), "document": store.save(task_id, request, user["uid"])}
+    current = drawing_revision(task)
+    if request.source_revision is not None and current != request.source_revision:
+        raise HTTPException(409, "关联图纸在编辑期间已更新。请保留当前修改，重新载入并核对图纸。")
+    document = store.save(task_id, request, user["uid"])
+    return {"task": summary(task), "document": document, "source_revision": current,
+            "source_status": "current" if request.source_revision else "unknown"}

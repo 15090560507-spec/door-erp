@@ -73,6 +73,10 @@ const draft = () => ({
       const box=await panel.boundingBox();
       assert.ok(Math.abs(width-box.x-box.width-16)<2,JSON.stringify(box));
     }
+    assert.equal(await panel.getAttribute("data-minimized"), "true");
+    await page.screenshot({path:artifacts+"/compact.png"});
+    await panel.getByRole("button",{name:"展开小窗"}).click();
+    await page.waitForTimeout(120);
     await page.screenshot({path:artifacts+"/floating-default.png"});
     for(const corner of ["nw","ne","sw","se"]){
       const before=await panel.boundingBox();
@@ -145,6 +149,21 @@ const draft = () => ({
     await other.goto(base+"/dashboard?taskId=production-test");
     await other.locator(".door-form").waitFor();
     assert.equal(await other.getByRole("button",{name:"生产确认单",exact:true}).count(),0);
+    const color = other.locator(".door-form label").filter({hasText:"颜色"}).first().locator("..").locator("input").first();
+    await color.fill("");
+    await other.keyboard.press("Control+s");
+    await other.getByRole("button",{name:"去填写",exact:true}).click();
+    await other.waitForFunction(() => document.activeElement?.parentElement?.textContent?.includes("颜色"));
+    await color.fill("草稿铜色");
+    await other.getByText("本机草稿已保存",{exact:true}).waitFor();
+    await other.close();
+    const recover = await b.newPage();
+    recover.once("dialog", async dialog => { assert.match(dialog.message(), /本机草稿/); await dialog.accept(); });
+    await recover.goto(base+"/dashboard?taskId=production-test");
+    await recover.locator('input[value="草稿铜色"]').waitFor();
+    await recover.keyboard.press("Control+s");
+    await recover.getByText(/上次保存/).waitFor();
+    assert.equal(task.params.ys,"草稿铜色");
     await b.close();
     assert.deepEqual(errors,[]);
     console.log(JSON.stringify({passed:true,defaultAssemblyBlank:true,oppositeTrim20:true,fourCornerResize:true,rightAnchored:true,saveReturnAndReload:true,conflictRetainsInput:true,onlyA:true,errors}));

@@ -3,6 +3,8 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth, useModule } from "@/hooks/useAuth";
+import { useDrawingDraft } from "@/hooks/useDrawingDraft";
+import { focusDrawingField } from "@/lib/focusDrawingField";
 import BusinessPermissionsPanel from "@/components/BusinessPermissionsPanel";
 import {
   getTasks, getTask, createTask, updateTask, deleteTask, copyTask, getTaskOverview,
@@ -162,6 +164,21 @@ export default function DashboardPage() {
   );
   const latestEditSnapshot = useRef(currentEditSnapshot);
   useEffect(() => { latestEditSnapshot.current = currentEditSnapshot; }, [currentEditSnapshot]);
+  const [savedAt, setSavedAt] = useState("");
+  const editingDrawing = activeModule === "图纸信息录入" ||
+    (activeModule === "图纸绘制" && activeTaskId && activeTask?.id === activeTaskId && !taskLoading);
+  const draftKey = user && editingDrawing
+    ? JSON.stringify([user.uid, activeTaskId || entryTaskId || null]) : null;
+  const draft = useDrawingDraft(draftKey, currentEditSnapshot, savedEditSnapshot, hasUnsavedChanges, snapshot => {
+    const restored = JSON.parse(snapshot);
+    setFormData({ ...DEFAULT_FORM_DATA, ...restored.data });
+    setRefText(restored.refText);
+    setRefImages(restored.refImages);
+  });
+  const dismissValidation = () => {
+    setValidationError(null);
+    if (validationError) requestAnimationFrame(() => focusDrawingField(validationError));
+  };
 
   useEffect(() => {
     return () => {
@@ -198,7 +215,12 @@ export default function DashboardPage() {
     searchQRef.current = searchQ;
   }, [searchQ]);
 
+  const listRequest = useRef<AbortController | null>(null);
+  const renderLookup = useRef(0);
   const fetchTasks = useCallback(async (date?: string, status?: string, p: number = 0) => {
+    listRequest.current?.abort();
+    const controller = new AbortController();
+    listRequest.current = controller;
     setLoading(true);
     const m = moduleRef.current;
     try {
@@ -221,30 +243,18 @@ export default function DashboardPage() {
       }
       if (date) params.date = date;
       if (searchQRef.current) params.q = searchQRef.current;
-      const res = await getTasks(params);
+      const res = await getTasks({ ...params, compact: true }, controller.signal);
+      if (controller.signal.aborted) return;
+      if (res.status_counts) setStatusCounts(res.status_counts);
       setTasks(res.tasks);
       setTotal(res.total);
     } catch (e) {
+      if (controller.signal.aborted) return;
       setMessage({ text: "任务列表加载失败，请检查网络连接", type: "error" });
       setTimeout(() => setMessage(null), 4000);
     }
     setLoading(false);
   }, []); // 空依赖：fetchTasks 引用稳定
-
-  const fetchStatusCounts = useCallback(async (date?: string) => {
-    const statuses = ["待绘制", "待初审", "待终审", "待修改", "已通过"];
-    try {
-      const results = await Promise.all(
-        statuses.map(async (status) => {
-          const res = await getTasks({ status, date: date || undefined, limit: 1, offset: 0 });
-          return [status, res.total] as const;
-        })
-      );
-      setStatusCounts(Object.fromEntries(results));
-    } catch (e) {
-      // 统计失败不阻塞任务列表，卡片保留上一次结果。
-    }
-  }, []);
 
   const fetchOverview = useCallback(async () => {
     try {
@@ -258,10 +268,9 @@ export default function DashboardPage() {
     const timer = window.setTimeout(() => {
       setPage(0);
       void fetchTasks(filterDate, filterStatus, 0);
-      void fetchStatusCounts(filterDate);
     }, 0);
-    return () => window.clearTimeout(timer);
-  }, [fetchTasks, fetchStatusCounts, filterDate, filterStatus, searchQ, activeModule]);
+    return () => { window.clearTimeout(timer); listRequest.current?.abort(); };
+  }, [fetchTasks, filterDate, filterStatus, searchQ, activeModule]);
 
   useEffect(() => {
     if (activeModule !== "任务总览" && activeModule !== "图纸绘制") return;
@@ -292,6 +301,7 @@ export default function DashboardPage() {
       setQuickRenderLoading(false);
       setQuickRenderError("");
       setSavedEditSnapshot(null);
+      setSavedAt("");
       setMessage(null);
     }, 0);
     return () => window.clearTimeout(timer);
@@ -314,10 +324,10 @@ export default function DashboardPage() {
     const timer = window.setTimeout(() => {
       setActiveTask(null);
       setTaskLoading(true);
-      Promise.all([
-        getTask(taskId),
-        listRenderTasks(1, undefined, taskId).catch(() => [] as RenderTask[]),
-      ]).then(([t, renderTasks]) => {
+      const lookup = ++renderLookup.current;
+      setQuickRenderTask(null);
+      setQuickRenderLoading(false);
+      getTask(taskId).then(t => {
         if (cancelled) return;
         const loadedFormData = t.params ? {
           ...DEFAULT_FORM_DATA,
@@ -329,6 +339,7 @@ export default function DashboardPage() {
         const loadedRefText = t.ref_text || "";
         const loadedRefImages = t.ref_images || [];
         setActiveTask(t);
+        setSavedAt("");
         setFormData(loadedFormData);
         setRefText(loadedRefText);
         setRefImages(loadedRefImages);
@@ -338,10 +349,16 @@ export default function DashboardPage() {
         setCadBlob(null);
         setCadBlobFingerprint("");
         setCadPreviewSvg(null);
-        const latestRender = renderTasks[0] || null;
-        setQuickRenderTask(latestRender);
-        setQuickRenderLoading(Boolean(latestRender && ["pending", "running"].includes(latestRender.status)));
         setQuickRenderError("");
+        void listRenderTasks(1, undefined, taskId).then(([latest]) => {
+          if (cancelled || lookup !== renderLookup.current || !latest) return;
+          setQuickRenderTask(latest);
+          setQuickRenderLoading(["pending", "running"].includes(latest.status));
+        }).catch(() => { /* 效果图列表不可用时仍可编辑表单。 */ });
+      }).catch(() => {
+        if (cancelled) return;
+        setActiveTaskId(null);
+        setMessage({ text: "图纸加载失败，请重新选择任务", type: "error" });
       }).finally(() => {
         if (!cancelled) setTaskLoading(false);
       });
@@ -368,6 +385,7 @@ export default function DashboardPage() {
     setQuickRenderLoading(false);
     setQuickRenderError("");
     setSavedEditSnapshot(null);
+    setSavedAt("");
     setMessage(null);
   };
 
@@ -543,10 +561,11 @@ export default function DashboardPage() {
         const updated = taskId ? await updateTask(taskId, payload) : await createTask(payload);
         if (activeTaskId) setActiveTask(updated);
         else setEntryTaskId(updated.id);
+        draft.clear();
         setSavedEditSnapshot(snapshot);
-        if (showSuccess) setSaveSuccessOpen(true);
+        setSavedAt(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
+        if (showSuccess && latestEditSnapshot.current === snapshot) setSaveSuccessOpen(true);
         void fetchTasks(filterDate, filterStatus);
-        void fetchStatusCounts(filterDate);
         void fetchOverview();
         return updated;
       } catch (error) {
@@ -566,6 +585,18 @@ export default function DashboardPage() {
   const handleSaveEdit = () => {
     void saveCurrentTask(true);
   };
+
+  useEffect(() => {
+    if (!editingDrawing) return;
+    const shortcut = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "s") return;
+      event.preventDefault();
+      if (event.repeat || event.isComposing || submitting || document.querySelector(".ui-dialog-backdrop, [role=dialog]")) return;
+      void saveCurrentTask(false);
+    };
+    window.addEventListener("keydown", shortcut);
+    return () => window.removeEventListener("keydown", shortcut);
+  });
 
   const handleGoToQuote = async (selectedTaskId?: string) => {
     if (quoteOpening) return;
@@ -613,6 +644,10 @@ export default function DashboardPage() {
       const task = await persistCurrentTask(false);
       if (!task) { setQuoteSaveDialogOpen(false); return; }
       setQuoteSaveDialogOpen(false);
+      if (latestEditSnapshot.current !== currentEditSnapshot) {
+        flash("保存期间又有修改，请重新保存后报价", "info");
+        return;
+      }
       router.push(`/quote?taskId=${encodeURIComponent(task.id)}`);
     } finally {
       setQuoteOpening(false);
@@ -630,10 +665,12 @@ export default function DashboardPage() {
     setUnsavedSaving(true);
     const saved = await saveCurrentTask(false);
     setUnsavedSaving(false);
-    if (saved) finishUnsavedNavigation(true);
+    if (saved && latestEditSnapshot.current === currentEditSnapshot) finishUnsavedNavigation(true);
+    else finishUnsavedNavigation(false);
   };
 
   const handleDiscardAndLeave = () => {
+    draft.clear();
     setSavedEditSnapshot(currentEditSnapshot);
     finishUnsavedNavigation(true);
   };
@@ -693,6 +730,7 @@ export default function DashboardPage() {
       setQuickRenderError("请先在“沟通记录与参考图”中上传至少一张参考图");
       return;
     }
+    renderLookup.current++;
     setQuickRenderLoading(true);
     setQuickRenderError("");
     setQuickRenderTask(null);
@@ -753,7 +791,6 @@ export default function DashboardPage() {
       flash("成功流转至初审！", "success");
       void backToList(true);
       fetchTasks(filterDate, filterStatus);
-      fetchStatusCounts(filterDate);
       fetchOverview();
     } catch { flash("提交失败", "error"); }
   };
@@ -766,7 +803,6 @@ export default function DashboardPage() {
       flash("已打回修改", "success");
       void backToList(true);
       fetchTasks(filterDate, filterStatus);
-      fetchStatusCounts(filterDate);
       fetchOverview();
     } catch { flash("操作失败", "error"); }
   };
@@ -780,7 +816,6 @@ export default function DashboardPage() {
       flash(msg, "success");
       void backToList(true);
       fetchTasks(filterDate, filterStatus);
-      fetchStatusCounts(filterDate);
       fetchOverview();
     } catch { flash("操作失败", "error"); }
   };
@@ -791,7 +826,6 @@ export default function DashboardPage() {
       await deleteTask(task.id);
       flash("表单已删除", "success");
       fetchTasks(filterDate, filterStatus, page);
-      fetchStatusCounts(filterDate);
       fetchOverview();
     } catch (error: unknown) {
       const requestError = error as { userMessage?: string };
@@ -805,7 +839,6 @@ export default function DashboardPage() {
       flash(`已复制为新任务 ${copied.id}`, "success");
       setActiveTaskId(copied.id);
       fetchTasks(filterDate, filterStatus, page);
-      fetchStatusCounts(filterDate);
       fetchOverview();
     } catch (error: unknown) {
       const requestError = error as { userMessage?: string };
@@ -818,6 +851,7 @@ export default function DashboardPage() {
     setActiveTask(null);
     setEntryTaskId(null);
     setSavedEditSnapshot(null);
+    setSavedAt("");
     setFormData({ ...DEFAULT_FORM_DATA });
     setRefText("");
     setRefImages([]);
@@ -854,16 +888,25 @@ export default function DashboardPage() {
       onProduction={user?.uid === "A" ? () => void handleGoToProduction() : undefined} />
   );
   const workspaceActions = (
-                <Card title="第 1 步：生成基准 CAD 底图">
-                  {drawingActions}
-                  {quickRenderError && <div className="mt-3 rounded-lg border border-[#FF3B30]/25 bg-[#FF3B30]/5 px-3 py-2 text-sm text-[#C93531]">{quickRenderError}</div>}
-                  {activeModule === "图纸信息录入" && <div className="mt-3 flex justify-end">
+    <div className="drawing-save-bar">
+      {drawingActions}
+      <div className="drawing-save-state">
+        <span role="status" className={hasUnsavedChanges ? "text-amber-800" : "text-[#296447]"}>
+          {submitting ? "正在保存…" : hasUnsavedChanges ? "修改未提交" : savedEditSnapshot ? "表单已保存" : "新建图纸"}
+          {savedAt && ` · 上次保存 ${savedAt}`}
+        </span>
+        {hasUnsavedChanges && draft.status && <span>{draft.status}</span>}
+        <span>{previewLoading ? "正在生成预览" : !cadPreviewSvg ? "暂无预览" :
+          cadPreviewKey === previewFingerprint(formData) ? "预览已同步" : "预览待更新"}</span>
+        {activeModule === "图纸信息录入" && <div className="ml-auto">
                     <button type="button" disabled={submitting || quickRenderLoading || quoteOpening}
                       onClick={async () => {
                         if (!(await requestAppNavigation())) return;
+                        draft.clear();
                         setEntryTaskId(null);
                         setEntryFormRevision(value => value + 1);
                         setSavedEditSnapshot(null);
+                        setSavedAt("");
                         setFormData({ ...DEFAULT_FORM_DATA });
                         setRefText(""); setRefImages([]);
                         setCadPreviewSvg(null); setCadBlob(null); setCadBlobFingerprint("");
@@ -871,7 +914,9 @@ export default function DashboardPage() {
                       }}
                       className="px-3 py-2 text-sm text-[#636366] hover:text-[#1C1C1E] disabled:opacity-50">清空表单</button>
                   </div>}
-                </Card>
+      </div>
+      {quickRenderError && <div className="mt-2 text-sm text-[#C93531]">{quickRenderError}</div>}
+    </div>
   );
   const renderResult = quickRenderTask && (
     <Card title="效果图">
@@ -965,10 +1010,13 @@ export default function DashboardPage() {
 
       {/* 必填项校验弹窗 — 点击任意处关闭 */}
       {validationError && (
-        <div className="ui-dialog-backdrop" onClick={() => setValidationError(null)}>
+        <div className="ui-dialog-backdrop" onClick={dismissValidation}>
           <div className="ui-dialog max-w-sm" onClick={(e) => e.stopPropagation()}>
             <div className="ui-dialog__header"><h3 className="ui-dialog__title">请检查表单</h3></div>
             <div className="ui-dialog__body"><p className="text-sm leading-6 text-[#C93531]">{validationError}</p></div>
+            <div className="ui-dialog__footer">
+              <button type="button" autoFocus className="ui-button ui-button--primary" onClick={dismissValidation}>去填写</button>
+            </div>
           </div>
         </div>
       )}
@@ -1262,7 +1310,6 @@ export default function DashboardPage() {
               onRefresh={() => {
                 void fetchOverview();
                 void fetchTasks(filterDate, filterStatus, page);
-                void fetchStatusCounts(filterDate);
               }}
             />
           )}

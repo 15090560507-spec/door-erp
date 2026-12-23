@@ -29,7 +29,7 @@ export interface AccessoryCreate {
 }
 
 export interface QuoteItem {
-  pricingRole?: "" | "mainDoor" | "extraTrim";
+  pricingRole?: "" | "mainDoor" | "extraTrim" | "frameTrim";
   /** 仅用于前端编辑器的稳定行标识，不会写入报价数据。 */
   rowId?: string;
   accessoryId: number | null;
@@ -86,7 +86,7 @@ export interface QuoteFormData {
 }
 
 export interface QuoteItemResponse {
-  pricingRole?: "" | "mainDoor" | "extraTrim";
+  pricingRole?: "" | "mainDoor" | "extraTrim" | "frameTrim";
   id: number;
   accessoryId: number | null;
   category?: string;

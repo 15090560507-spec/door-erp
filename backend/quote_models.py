@@ -49,7 +49,7 @@ class AccessoryImport(BaseModel):
 class QuoteItemRequest(BaseModel):
     """报价明细行"""
     accessoryId: Optional[int] = None
-    pricingRole: Literal["", "mainDoor", "extraTrim"] = ""
+    pricingRole: Literal["", "mainDoor", "extraTrim", "frameTrim"] = ""
     category: str = ""
     productName: str
     width: Optional[float] = None
@@ -84,7 +84,7 @@ class QuoteCreate(BaseModel):
 class QuoteItemResponse(BaseModel):
     """报价明细响应"""
     id: int
-    pricingRole: Literal["", "mainDoor", "extraTrim"] = ""
+    pricingRole: Literal["", "mainDoor", "extraTrim", "frameTrim"] = ""
     accessoryId: Optional[int] = None
     category: str = ""
     productName: str
