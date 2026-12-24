@@ -9,7 +9,7 @@ import {
   TRIM_STYLES, DOOR_STYLES, DOOR_PANEL_STYLES, DOOR_PANEL_PRESETS, PANEL_FILL_OPTIONS, GLASS_LINE_STYLES,
 } from "@/lib/types";
 import { loadDropdownOptions } from "@/lib/api";
-import { calculateDoorAreas } from "@/lib/doorAreas";
+import { calculateDoorAreas, openingDimensions } from "@/lib/doorAreas";
 import { GLASS_LINE_STYLE_LABELS, panelGlassControlScope } from "@/lib/glassPatternControls";
 import LubanRulerModal from "@/components/LubanRulerModal";
 import DiscPanelFields from "@/components/DiscPanelFields";
@@ -25,20 +25,40 @@ interface Props {
   children?: React.ReactNode;
 }
 
-function maxSectionValue(value: string | number, fallback = 0) {
-  const values = String(value ?? "")
-    .split("/")
-    .map((part) => Number(part.trim()))
-    .filter(Number.isFinite);
-  return values.length ? Math.max(...values) : fallback;
-}
+const HEQI = "赫奇、98、97型材";
+const frameProfiles: Record<string, string> = {
+  [HEQI]: "53/85",
+  "46型材": "47/64",
+  "王华常规型材": "45/65",
+};
 
-function sectionValues(value: string | number, fallback = 0) {
-  const values = String(value ?? "")
-    .split("/")
-    .map((part) => Number(part.trim()))
-    .filter(Number.isFinite);
-  return values.length ? values : [fallback];
+function DimensionMarks({ kind, face, width, height, markWidth, markHeight, onChange }: {
+  kind: "见光" | "内空"; face: string; width: number; height: number;
+  markWidth: boolean; markHeight: boolean; onChange: (width: boolean, height: boolean) => void;
+}) {
+  return (
+    <div className="mt-3 border-t border-[#E5E5EA] pt-2.5 text-[13px]">
+      <div className="flex items-center justify-between gap-2">
+        <label className="flex cursor-pointer items-center gap-2 font-medium">
+          <input type="checkbox" className="size-4" checked={markWidth && markHeight}
+            ref={el => { if (el) el.indeterminate = markWidth !== markHeight; }}
+            onChange={e => onChange(e.target.checked, e.target.checked)} />
+          标注{kind}尺寸
+        </label>
+        <span className="text-xs text-[#636366]">{face}</span>
+      </div>
+      <div className="mt-1.5 grid grid-cols-2 gap-3">
+        {[width, height].map((value, index) => (
+          <label key={index} className="flex cursor-pointer flex-wrap items-center gap-x-1.5 py-1">
+            <input type="checkbox" className="size-4" checked={index ? markHeight : markWidth}
+              onChange={e => index ? onChange(markWidth, e.target.checked) : onChange(e.target.checked, markHeight)} />
+            {kind}{index ? "高" : "宽"}
+            <span className="ml-auto font-medium tabular-nums">{value > 0 ? Number(value.toFixed(2)) + " mm" : "--"}</span>
+          </label>
+        ))}
+      </div>
+    </div>
+  );
 }
 
 function LubanInlineResult({ label, value, kind }: { label: string; value: number; kind: LubanRulerKind }) {
@@ -219,31 +239,13 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
     frontTrimArea,
     backTrimArea,
   } = calculateDoorAreas(data);
-  const calculatedLightWidth = data.use_light_size
-    ? Number(data.light_w || 0)
-    : Math.max(0, frameWidth - maxSectionValue(data.fw_left_str) - maxSectionValue(data.fw_right_str));
-  const calculatedThreshold = data.threshold_type === "吊脚"
-    ? 0
-    : data.threshold_type === "平底槛"
-      ? Number(data.pdk || 0)
-      : maxSectionValue(data.th_str);
-  const calculatedLightHeight = data.use_light_size
-    ? Number(data.light_h || 0)
-    : Math.max(0, Number(data.dh || 0) - maxSectionValue(data.fw_top_str) - calculatedThreshold);
-  const showLubanInline = Boolean(data.use_light_size || data.mark_light_size);
-  const legacyMidClearWidth = (() => {
-    const leafWidth = Number(data.mid_door_width || 0);
-    const gap = Number(data.middle_gap || 0);
-    if (!data.has_pillar) return Math.max(0, leafWidth * 2 + gap);
-    const pillarValues = sectionValues(data.pillar_width_str, 55);
-    const pillarSmall = Math.min(...pillarValues);
-    const pillarBig = Math.max(...pillarValues);
-    const frontPillarWidth = data.sel_nk.includes("内开") ? pillarBig : pillarSmall;
-    return Math.max(0, pillarSmall + leafWidth * 2 + gap * 3 - frontPillarWidth);
-  })();
-  const displayedMidClearWidth = Number(data.mid_clear_width || 0) > 0
-    ? Number(data.mid_clear_width)
-    : legacyMidClearWidth;
+  const openings = openingDimensions(data);
+  const { lightWidth: calculatedLightWidth, lightHeight: calculatedLightHeight } = openings;
+  const fourLeaf = ["四开门", "折叠四开门"].includes(data.door_type);
+  const legacyLight = Boolean((data.use_light_size && !fourLeaf) || data.mark_light_size);
+  const markLightWidth = data.mark_light_width ?? legacyLight;
+  const markLightHeight = data.mark_light_height ?? legacyLight;
+  const markScope = fourLeaf ? "中门 · " : "";
   const panelStyle = data.door_panel_style || "无造型";
   const simpleProducts = ["牌匾", "铝艺栅栏", "雨棚", "其他"];
   const isSimpleProduct = simpleProducts.includes(data.product_name);
@@ -357,13 +359,16 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
     });
   };
   const applyFrameDefaults = (next: DoorFormData): DoorFormData => {
-    if (next.frame_process === "老工艺") {
+    const profile = frameProfiles[next.frame_process];
+    if (profile && next.frame_process === data.frame_process && next.product_name === data.product_name) return next;
+    if (profile || next.frame_process === "老工艺") {
+      const section = profile || "55/70";
       return {
         ...next,
-        fw_left_str: "55/70",
-        fw_right_str: "55/70",
-        fw_top_str: "55/70",
-        th_str: "55/70",
+        fw_left_str: section,
+        fw_right_str: section,
+        fw_top_str: section,
+        th_str: section,
         threshold_type: "高低槛",
         has_dj: false,
       };
@@ -383,24 +388,20 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
     }
     return next;
   };
-  const frameSettingKeys = [
-    "fw_left_str", "fw_right_str", "fw_top_str", "threshold_type", "th_str", "pdk", "has_dj", "dj_height",
-  ] as const;
-  const snapshotFrameSettings = () => Object.fromEntries(frameSettingKeys.map((key) => [key, data[key]]));
   const switchFrameProcess = (nextProcess: string) => {
     if (nextProcess === data.frame_process) return;
-    const currentStoreKey = data.frame_process === "老工艺" ? "old_frame_settings" : "new_frame_settings";
-    const targetStoreKey = nextProcess === "老工艺" ? "old_frame_settings" : "new_frame_settings";
-    const savedTarget = data[targetStoreKey] || {};
-    let next: DoorFormData = {
-      ...data,
-      [currentStoreKey]: snapshotFrameSettings(),
-      frame_process: nextProcess,
-    };
-    if (Object.keys(savedTarget).length) {
-      next = { ...next, ...savedTarget } as DoorFormData;
+    // 工艺切换时只记忆三边框，旧草稿中的下槛设置也不应覆盖目标工艺的下框。
+    const next = applyFrameDefaults({ ...data, frame_process: nextProcess, threshold_type: "高低槛", has_dj: false, dj_height: 0 });
+    const settings = { fw_left_str: data.fw_left_str, fw_right_str: data.fw_right_str, fw_top_str: data.fw_top_str };
+    if (frameProfiles[data.frame_process]) {
+      next.profile_settings = { ...data.profile_settings, [data.frame_process]: settings };
     } else {
-      next = applyFrameDefaults(next);
+      next[data.frame_process === "老工艺" ? "old_frame_settings" : "new_frame_settings"] = settings;
+    }
+    const saved = frameProfiles[nextProcess] ? data.profile_settings?.[nextProcess]
+      : nextProcess === "老工艺" ? data.old_frame_settings : data.new_frame_settings;
+    for (const key of ["fw_left_str", "fw_right_str", "fw_top_str"] as const) {
+      if (typeof saved?.[key] === "string") next[key] = saved[key];
     }
     onChange(next);
   };
@@ -975,9 +976,6 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
         <Card title="尺寸输入中心">
           <div className="flex flex-wrap gap-4">
             <Checkbox label="切换为见光尺寸" checked={data.use_light_size} onChange={(v) => set("use_light_size", v)} />
-            {!data.use_light_size && (
-              <Checkbox label="标注见光尺寸" checked={data.mark_light_size} onChange={(v) => set("mark_light_size", v)} />
-            )}
             <div className="flex items-center gap-1.5">
               <span className="text-[12px] font-medium text-[#8E8E93]">鲁班尺版本</span>
               <select
@@ -1003,33 +1001,45 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
               <>
                 <div>
                   <Input label="见光宽(W)" value={data.light_w} type="number" onChange={(v) => set("light_w", Number(v))} />
-                  {showLubanInline && <LubanInlineResult label="见光宽" value={calculatedLightWidth} kind={lubanKind} />}
                 </div>
                 <div>
                   <Input label="见光高(H)" value={data.light_h} type="number" onChange={(v) => set("light_h", Number(v))} />
-                  {showLubanInline && <LubanInlineResult label="见光高" value={calculatedLightHeight} kind={lubanKind} />}
                 </div>
               </>
             ) : (
               <>
                 <div>
                   <Input label="总宽(W)" required value={data.dw} type="number" onChange={(v) => set("dw", Number(v))} />
-                  {showLubanInline && <LubanInlineResult label="见光宽" value={calculatedLightWidth} kind={lubanKind} />}
                 </div>
                 <div>
                   <Input label="总高(H)" required value={data.dh} type="number" onChange={(v) => set("dh", Number(v))} />
-                  {showLubanInline && <LubanInlineResult label="见光高" value={calculatedLightHeight} kind={lubanKind} />}
                 </div>
               </>
             )}
           </div>
+          {fourLeaf && (
+            <Input label="中门宽（正面）" value={openings.middleFrontWidth ?? 0} type="number"
+              onChange={(v) => set("mid_clear_width", Number(v))} />
+          )}
+          <DimensionMarks kind="见光" face={markScope + openings.lightFace} width={calculatedLightWidth} height={calculatedLightHeight}
+            markWidth={markLightWidth} markHeight={markLightHeight}
+            onChange={(width, height) => onChange({ ...data, mark_light_width: width, mark_light_height: height, mark_light_size: width && height })} />
+          {(markLightWidth || markLightHeight || data.use_light_size) && (
+            <div className="grid grid-cols-2 gap-3">
+              <div>{(markLightWidth || data.use_light_size) && <LubanInlineResult label="见光宽" value={calculatedLightWidth} kind={lubanKind} />}</div>
+              <div>{(markLightHeight || data.use_light_size) && <LubanInlineResult label="见光高" value={calculatedLightHeight} kind={lubanKind} />}</div>
+            </div>
+          )}
+          <DimensionMarks kind="内空" face={markScope + openings.innerFace} width={openings.innerWidth} height={openings.innerHeight}
+            markWidth={!!data.mark_inner_width} markHeight={!!data.mark_inner_height}
+            onChange={(width, height) => onChange({ ...data, mark_inner_width: width, mark_inner_height: height })} />
           {data.door_type === "子母门" && (
             <Input label="母门单扇宽" value={data.mother_door_width} type="number" onChange={(v) => set("mother_door_width", Number(v))} />
           )}
-          {["四开门", "折叠四开门", "两定两开"].includes(data.door_type) && (
+          {data.door_type === "两定两开" && (
             <Input
               label="中门内空宽"
-              value={displayedMidClearWidth}
+              value={openings.middleFrontWidth ?? 0}
               type="number"
               onChange={(v) => set("mid_clear_width", Number(v))}
             />
@@ -1061,8 +1071,8 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
         <Card title="边框与下槛截面">
           <div className="mb-3">
             <div className="mb-1 text-[13px] font-medium text-[#8E8E93]">门框工艺</div>
-            <div className="flex flex-wrap gap-6">
-              {["新工艺", "老工艺"].map((option) => (
+            <div className="flex flex-wrap gap-x-4 gap-y-2">
+              {["新工艺", "老工艺", ...Object.keys(frameProfiles)].map((option) => (
                 <label key={option} className="flex cursor-pointer items-center gap-1.5 text-[13px] font-medium text-[#8E8E93]">
                   <input
                     type="radio"
@@ -1084,7 +1094,19 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
             }} />
           </div>
           {data.threshold_type === "高低槛" ? (
-            <Input label="下槛高度 (低/高)" value={data.th_str} onChange={(v) => set("th_str", v)} />
+            <>
+              <Input label="下槛高度 (低/高)" value={data.th_str} onChange={(v) => set("th_str", v)} />
+              {data.frame_process === HEQI && (
+                <div className="mt-2 flex flex-wrap gap-4 text-[13px]">
+                  {["53/85", "18/50"].map(value => (
+                    <label key={value} className="flex cursor-pointer items-center gap-1.5">
+                      <input type="radio" name="heqi_threshold" checked={data.th_str === value} onChange={() => set("th_str", value)} />
+                      下框 {value}
+                    </label>
+                  ))}
+                </div>
+              )}
+            </>
           ) : data.threshold_type === "平底槛" ? (
             <Input label="平底槛厚度(mm)" value={data.pdk} onChange={(v) => set("pdk", v)} />
           ) : (

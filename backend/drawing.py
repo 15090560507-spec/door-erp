@@ -587,7 +587,7 @@ def draw_door_in_frame(
     door_open_value = str(p.get('kx') or '')
     inner_outer_value = str(p.get('nk') or '')
     door_open_dir = '左开' if '左开' in door_open_value else '右开'
-    nk_choice = '内开' if '内开' in inner_outer_value else '外开'
+    nk_choice = '内开' if inner_outer_value == '内外开' or '内开' in inner_outer_value else '外开'
     inner_open_selected = inner_outer_value == '内外开' or '内开' in inner_outer_value
     outer_open_selected = inner_outer_value == '内外开' or '外开' in inner_outer_value
     should_draw_mid_clear_dimension = (
@@ -1095,7 +1095,7 @@ def draw_door_in_frame(
         layout_pillar_width = pillar_small
 
     panel_positions = []
-    pillar_inner_light_edges = None
+    middle_edges = None
 
     panel_arch_geom = None
     if is_arch_door:
@@ -1235,13 +1235,8 @@ def draw_door_in_frame(
         draw_panel_body_rect(rx1, rx2)
 
         panel_positions.extend([(lx1, lx2), (lmx1, lmx2), (rmx1, rmx2), (rx1, rx2)])
-        if has_pillar and current_pillar_width > 0:
-            pillar_inner_light_edges = (lpx2_draw, rpx1_draw)
-
-        if should_draw_mid_clear_dimension:
-            mid_dim_y = panel_y_bot - 150 - DIMENSION_SPACING_DELTA
-            mid_dim_x1, mid_dim_x2 = pillar_inner_light_edges or (lmx1, rmx2)
-            drawer.draw_dim(off((mid_dim_x1, mid_dim_y)), off((mid_dim_x2, mid_dim_y)), off(((mid_dim_x1 + mid_dim_x2) / 2, mid_dim_y - 50)), 0, 'YQ_DIM', "中门内空宽 <>")
+        # 四开门只通过见光/内空勾选出标注；无立柱时取中间两扇外沿。
+        middle_edges = (lpx2_draw, rpx1_draw) if current_pillar_width > 0 else (lmx1, rmx2)
 
     elif door_type == "两定两开":
         total_door_width = dw - ref_left - ref_right - left_gap - right_gap
@@ -1301,11 +1296,10 @@ def draw_door_in_frame(
         draw_panel_body_rect(rx1, rx2, fixed_panel_bottom)
 
         panel_positions.extend([(lx1, lx2), (lmx1, lmx2), (rmx1, rmx2), (rx1, rx2)])
-        if has_pillar and current_pillar_width > 0:
-            pillar_inner_light_edges = (lpx2_draw, rpx1_draw)
+        middle_edges = (lpx2_draw, rpx1_draw) if current_pillar_width > 0 else (lx2, rx1)
         if should_draw_mid_clear_dimension:
             mid_dim_y = panel_y_bot - 150 - DIMENSION_SPACING_DELTA
-            mid_dim_x1, mid_dim_x2 = pillar_inner_light_edges or (lmx1, rmx2)
+            mid_dim_x1, mid_dim_x2 = middle_edges if current_pillar_width > 0 else (lmx1, rmx2)
             drawer.draw_dim(off((mid_dim_x1, mid_dim_y)), off((mid_dim_x2, mid_dim_y)), off(((mid_dim_x1 + mid_dim_x2) / 2, mid_dim_y - 50)), 0, 'YQ_DIM', "中门内空宽 <>")
 
     # ===================== 尺寸标注 =====================
@@ -1340,18 +1334,21 @@ def draw_door_in_frame(
             dims_h.append(("门套宽", ox1, ix1, -200, not has_outer_portal, None))
             dims_h.append(("门柱宽", ox1, ix1, -200, has_outer_portal, None))
 
-    should_mark_light = p.get("mark_light_size", False) or use_light_size
-    should_draw_light_view = (nk_choice == "内开" and not is_back) or (nk_choice == "外开" and is_back)
-    if should_mark_light and should_draw_light_view:
-        light_x1 = left_width
-        light_x2 = dw - right_width
-        if pillar_inner_light_edges:
-            light_x1, light_x2 = pillar_inner_light_edges
-        elif door_type in ("两定两开", "四开门") and len(panel_positions) >= 4:
-            light_x1 = panel_positions[0][1]
-            light_x2 = panel_positions[-1][0]
-        light_text = f"见光宽 {light_w}" if use_light_size and light_w > 0 else "见光宽 <>"
-        dims_h.append(("见光宽", light_x1, light_x2, -200, True, light_text))
+    four_leaf = door_type == "四开门"
+    legacy_light = p.get("mark_light_size", False) or (use_light_size and not four_leaf)
+    mark_light_width = legacy_light if p.get("mark_light_width") is None else p["mark_light_width"]
+    mark_light_height = legacy_light if p.get("mark_light_height") is None else p["mark_light_height"]
+    single_view = p.get("front_only", False)
+    light_view = (nk_choice == "外开") == is_back
+    inner_view = single_view or not light_view
+    frame_edges = (left_width, dw - right_width)
+    if mark_light_width and (single_view or light_view):
+        edges = middle_edges if middle_edges and (four_leaf or not use_light_size) else frame_edges
+        dims_h.append(("见光宽", *edges, -200, True, "见光宽 <>"))
+    if inner_view and p.get("mark_inner_width"):
+        offset = -100 if single_view and mark_light_width else -200
+        edges = middle_edges if four_leaf and middle_edges else frame_edges
+        dims_h.append(("内空宽", *edges, offset, True, "内空宽 <>"))
 
     dims_h.append(("洞口宽", 0, dw, -300, True, None))
 
@@ -1383,11 +1380,12 @@ def draw_door_in_frame(
     if is_arch_door:
         dims_v.append(("起弧高度", 0, arch_spring_height, 200, True, fmt_dim(arch_spring_height)))
 
-    if should_mark_light and should_draw_light_view:
-        light_text_h = f"见光高 {light_h}" if use_light_size and light_h > 0 else "见光高 <>"
-        light_y1 = th
-        light_y2 = mid_frame_bottom if qc_h > 0 else dh - fw_top
-        dims_v.append(("见光高", light_y1, light_y2, 100, True, light_text_h))
+    opening_top = mid_frame_bottom if qc_h > 0 else dh - fw_top
+    if mark_light_height and (single_view or light_view):
+        dims_v.append(("见光高", th, opening_top, 100, True, "见光高 <>"))
+    if inner_view and p.get("mark_inner_height"):
+        offset = 0 if single_view and mark_light_height else 100
+        dims_v.append(("内空高", th, opening_top, offset, True, "内空高 <>"))
 
     dims_v.append(("洞口高", 0, total_h, 300, True, None))
 

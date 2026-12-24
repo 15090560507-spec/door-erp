@@ -51,6 +51,10 @@ export interface DoorFormData {
   sel_nk: string;
   use_light_size: boolean;
   mark_light_size: boolean;
+  mark_light_width?: boolean | null;
+  mark_light_height?: boolean | null;
+  mark_inner_width?: boolean;
+  mark_inner_height?: boolean;
   dw: number;
   dh: number;
   light_w: number;
@@ -63,6 +67,7 @@ export interface DoorFormData {
   fw_right_str: string;
   fw_top_str: string;
   frame_process: string;
+  profile_settings?: Record<string, Record<string, string | number | boolean>>;
   new_frame_settings: Record<string, string | number | boolean>;
   old_frame_settings: Record<string, string | number | boolean>;
   threshold_type: string;
@@ -417,5 +422,6 @@ export const DEFAULT_FORM_DATA: DoorFormData = {
   left_gap: 2, right_gap: 2, top_gap: 3, bottom_gap: 5, middle_gap: 2,
   enable_occlusion: false,
   use_light_size: false, mark_light_size: false, light_w: 0, light_h: 0,
+  mark_inner_width: false, mark_inner_height: false,
   pdk: "60", sel_bz: "全包",
 };

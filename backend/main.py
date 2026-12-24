@@ -208,12 +208,22 @@ def _numeric(value: object, fallback: float = 0) -> float:
         return fallback
 
 
-def _selected_section(value: object, opening: object, fallback: float = 0) -> float:
-    values = [_numeric(part, math.nan) for part in str(value or "").split("/")]
-    values = [number for number in values if math.isfinite(number)]
-    if not values:
-        return fallback
-    return max(values) if _opening_selected(opening, "内开") else min(values)
+def _frame_sections(params: Dict):
+    product = str(params.get("product_name") or "").strip()
+    left, right, top = (params.get(key) for key in ("fw_left_str", "fw_right_str", "fw_top_str"))
+    if product in {"平移门", "地弹簧门", "天弹簧门"}:
+        left = right = "55/55"
+        top = "235/235" if product == "平移门" else "55/55"
+        bottom = "0"
+    else:
+        if params.get("door_type") in {"对开门", "子母门", "两定两开", "四开门", "折叠四开门"} and (left, right) == ("55/85", "55/62"):
+            left = "55/62"
+        bottom = params.get("th_str")
+        if params.get("threshold_type") == "吊脚" or params.get("has_dj"):
+            bottom = "0"
+        elif params.get("threshold_type") == "平底槛":
+            bottom = str(max(0, _numeric(params.get("pdk"))))
+    return [sorted(parse_dim_str(str(value), 60, 60)) for value in (left, right, top, bottom)]
 
 
 def _resolve_frame_dimensions(params: Dict) -> tuple[float, float]:
@@ -227,17 +237,8 @@ def _resolve_frame_dimensions(params: Dict) -> tuple[float, float]:
     if light_width <= 0 or light_height <= 0:
         return stored_width, stored_height
 
-    opening = params.get("sel_nk")
-    left = _selected_section(params.get("fw_left_str"), opening)
-    right = _selected_section(params.get("fw_right_str"), opening)
-    top = _selected_section(params.get("fw_top_str"), opening)
-    threshold_type = str(params.get("threshold_type") or "")
-    if threshold_type == "吊脚" or params.get("has_dj"):
-        bottom = 0
-    elif threshold_type == "平底槛":
-        bottom = _numeric(params.get("pdk"))
-    else:
-        bottom = _selected_section(params.get("th_str"), opening)
+    # 开向只改变见光所在的视图，见光始终扣大边。
+    left, right, top, bottom = (section[1] for section in _frame_sections(params))
     return max(300, light_width + left + right), max(600, light_height + top + bottom)
 
 
@@ -549,24 +550,7 @@ def build_cad_params(req: CADRequest):
     resolved_mid_door_width = _resolve_mid_door_width(req, door_type)
 
     # --- 框宽解析 ---
-    fw_left_str = "55/55" if (is_sliding_door or is_spring_door) else req.fw_left_str
-    fw_right_str = "55/55" if (is_sliding_door or is_spring_door) else req.fw_right_str
-    if door_type in ("对开门", "子母门", "两定两开", "四开门") and fw_left_str == "55/85" and fw_right_str == "55/62":
-        fw_left_str = "55/62"
-        fw_right_str = "55/62"
-
-    parts_left = parse_dim_str(fw_left_str, 60, 60)
-    left_small, left_big = min(parts_left[0], parts_left[1]), max(parts_left[0], parts_left[1])
-
-    parts_right = parse_dim_str(fw_right_str, 60, 60)
-    right_small, right_big = min(parts_right[0], parts_right[1]), max(parts_right[0], parts_right[1])
-
-    fw_top_str = "235/235" if is_sliding_door else ("55/55" if is_spring_door else req.fw_top_str)
-    parts_top = parse_dim_str(fw_top_str, 60, 60)
-    fw_top_small, fw_top_big = min(parts_top[0], parts_top[1]), max(parts_top[0], parts_top[1])
-
-    parts_th = parse_dim_str(req.th_str, 60, 60)
-    th_small, th_big = min(parts_th[0], parts_th[1]), max(parts_th[0], parts_th[1])
+    (left_small, left_big), (right_small, right_big), (fw_top_small, fw_top_big), (th_small, th_big) = _frame_sections(req.model_dump())
 
     # --- 框宽按开向分配：输入值只表示小/大，不再表示外/内 ---
     if _opening_selected(req.sel_nk, "内开"):
@@ -591,14 +575,6 @@ def build_cad_params(req: CADRequest):
 
     is_hanging_threshold = is_sliding_door or is_spring_door or req.threshold_type == "吊脚" or req.has_dj
     effective_dj_height = 10 if (is_sliding_door or is_spring_door) else req.dj_height
-
-    if is_hanging_threshold:
-        thf = 0
-        thb = 0
-    elif req.threshold_type == "平底槛":
-        flat_threshold_height = max(0, _numeric(req.pdk))
-        thf = flat_threshold_height
-        thb = flat_threshold_height
 
     # --- 下槛处理 ---
     dj_val = ""
@@ -875,6 +851,10 @@ def build_cad_params(req: CADRequest):
         "middle_gap": req.middle_gap,
         "use_light_size": req.use_light_size,
         "mark_light_size": req.mark_light_size,
+        "mark_light_width": req.mark_light_width,
+        "mark_light_height": req.mark_light_height,
+        "mark_inner_width": req.mark_inner_width,
+        "mark_inner_height": req.mark_inner_height,
         "light_w": req.light_w, "light_h": req.light_h,
         "zmls": req.zmls, "fmls": req.fmls,
         "zmks": req.zmks,

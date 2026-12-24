@@ -46,6 +46,10 @@ class CADRequest(DrawingInputOptions):
     sel_nk: str = ""                    # 内外开向：内开/外开/内外开
     use_light_size: bool = False        # 是否使用见光尺寸
     mark_light_size: bool = False       # 是否在洞口输入时标注见光尺寸
+    mark_light_width: Optional[bool] = None
+    mark_light_height: Optional[bool] = None
+    mark_inner_width: bool = False
+    mark_inner_height: bool = False
     dw: int = 900                       # 洞口总宽
     dh: int = 2100                      # 洞口总高
     light_w: int = 0                    # 见光宽
@@ -57,7 +61,8 @@ class CADRequest(DrawingInputOptions):
     fw_left_str: str = "55/85"          # 左框宽 (小/大，按开向分配)
     fw_right_str: str = "55/62"         # 右框宽 (小/大，按开向分配)
     fw_top_str: str = "55/75"           # 上框宽 (小/大，按开向分配)
-    frame_process: str = "新工艺"        # 新工艺/老工艺
+    frame_process: str = "新工艺"
+    profile_settings: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
     new_frame_settings: Dict[str, Any] = Field(default_factory=dict)
     old_frame_settings: Dict[str, Any] = Field(default_factory=dict)
     threshold_type: str = "高低槛"      # 下槛方案

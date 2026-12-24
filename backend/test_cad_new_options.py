@@ -1450,11 +1450,7 @@ def test_middle_door_dimension_text_and_transom_light_height():
     if middle_buffer:
         middle_doc = ezdxf.read(io.StringIO(middle_buffer.getvalue()))
         middle_texts = [entity.dxf.text for entity in middle_doc.modelspace().query("DIMENSION")]
-        check(
-            "middle door dimension text names inner clear width",
-            "\u4e2d\u95e8\u5185\u7a7a\u5bbd <>" in middle_texts,
-            middle_texts,
-        )
+        assert "中门内空宽 <>" not in middle_texts
 
     fixed_req = CADRequest(door_type="\u4e24\u5b9a\u4e24\u5f00", sel_nk="内开")
     fixed_info, fixed_checks, fixed_draw_params = build_cad_params(fixed_req)
@@ -1571,6 +1567,37 @@ def test_transom_pillar_lintel_label_and_view_gap():
     )
 
 
+def test_profile_dimension_faces_and_independent_marks():
+    profile = dict(fw_left_str="53/85", fw_right_str="53/85", fw_top_str="53/85",
+                   th_str="18/50", threshold_type="高低槛", has_outer=False)
+
+    def dimensions(**kwargs):
+        req = CADRequest(**profile, **kwargs)
+        args = build_cad_params(req)
+        assert (args[2]["dw"], args[2]["dh"]) == (900, 2100)
+        message, buffer = run_integrated_system(*args)
+        assert buffer, message
+        doc = ezdxf.read(io.StringIO(buffer.getvalue()))
+        marks = [d for d in doc.modelspace().query("DIMENSION")
+                 if d.dxf.text.startswith(("见光", "内空"))]
+        result = {d.dxf.text.split()[0]: (round(d.get_measurement()), d.dxf.defpoint2.x) for d in marks}
+        assert len(marks) == len(result)
+        return result
+
+    for opening in ("内开", "外开"):
+        marks = dimensions(sel_nk=opening, use_light_size=True, light_w=730, light_h=1965,
+                           mark_inner_width=True, mark_inner_height=True)
+        assert {name: dim[0] for name, dim in marks.items()} == {
+            "见光宽": 730, "见光高": 1965, "内空宽": 794, "内空高": 2029,
+        }
+        for axis in ("宽", "高"):
+            assert (marks["见光" + axis][1] < marks["内空" + axis][1]) == (opening == "内开")
+
+    selected = dimensions(sel_nk="内开", dw=900, dh=2100, mark_light_size=True,
+                          mark_light_width=False, mark_inner_width=True, sel_qc="玻璃", qc_height=400)
+    assert {name: dim[0] for name, dim in selected.items()} == {"见光高": 1965, "内空宽": 794}
+
+
 def test_light_width_uses_pillar_inner_edges():
     req = CADRequest(
         door_type="\u4e24\u5b9a\u4e24\u5f00",
@@ -1619,34 +1646,39 @@ def test_light_width_uses_pillar_inner_edges():
             ((middle_x1, middle_x2), (x1, x2)),
         )
 
-    four_req = CADRequest(
-        door_type="四开门",
-        has_pillar=True,
-        pillar_width_str="55/85",
-        mark_light_size=True,
-        sel_nk="内开",
-    )
-    four_info, four_checks, four_draw_params = build_cad_params(four_req)
-    four_msg, four_buffer = run_integrated_system(four_info, four_checks, four_draw_params)
-    check("four-door pillar clear-width CAD generation returns buffer", four_buffer is not None, four_msg)
-    if four_buffer:
-        four_doc = ezdxf.read(io.StringIO(four_buffer.getvalue()))
-        four_light_dims = [
-            entity for entity in four_doc.modelspace().query("DIMENSION")
-            if entity.dxf.text.startswith("见光宽") and abs(float(entity.dxf.angle)) < 0.01
-        ]
-        four_middle_dims = [
-            entity for entity in four_doc.modelspace().query("DIMENSION")
-            if entity.dxf.text == "中门内空宽 <>" and abs(float(entity.dxf.angle)) < 0.01
-        ]
-        check(
-            "four-door middle and light dimensions use the same pillar inner edges",
-            len(four_light_dims) == 1
-            and len(four_middle_dims) == 1
-            and round(float(four_light_dims[0].dxf.defpoint2.x), 2) == round(float(four_middle_dims[0].dxf.defpoint2.x), 2)
-            and round(float(four_light_dims[0].dxf.defpoint3.x), 2) == round(float(four_middle_dims[0].dxf.defpoint3.x), 2),
-            (len(four_light_dims), len(four_middle_dims)),
-        )
+
+def test_four_leaf_marks_measure_only_the_middle_opening():
+    for pillar in (False, True):
+        for opening in ("内开", "外开"):
+            req = CADRequest(door_type="四开门", dw=2400, dh=2100, mid_clear_width=900,
+                             sel_qc="玻璃", qc_height=400, sel_nk=opening,
+                             has_pillar=pillar, pillar_width_str="55/85",
+                             fw_top_str="53/85", th_str="18/50", threshold_type="高低槛",
+                             mark_light_width=True, mark_light_height=True,
+                             mark_inner_width=True, mark_inner_height=True)
+            msg, buffer = run_integrated_system(*build_cad_params(req))
+            assert buffer, msg
+            doc = ezdxf.read(io.StringIO(buffer.getvalue()))
+            marks = [d for d in doc.modelspace().query("DIMENSION")
+                     if d.dxf.text.startswith(("中门", "见光", "内空"))]
+            assert len(marks) == 4
+            delta = 30 if pillar else 0
+            assert {d.dxf.text: round(d.get_measurement(), 2) for d in marks} == {
+                "见光宽 <>": 900 if opening == "内开" else 900 - delta,
+                "内空宽 <>": 900 if opening == "外开" else 900 + delta,
+                "见光高 <>": 1965, "内空高 <>": 2029,
+            }
+            xs = {d.dxf.text: d.dxf.defpoint2.x for d in marks}
+            assert (xs["见光宽 <>"] < xs["内空宽 <>"]) == (opening == "内开")
+
+    req = CADRequest(door_type="四开门", use_light_size=True, light_w=2200, light_h=1980,
+                     mid_clear_width=900, has_pillar=False, sel_nk="外开",
+                     mark_inner_width=True, mark_light_height=True)
+    msg, buffer = run_integrated_system(*build_cad_params(req))
+    assert buffer, msg
+    doc = ezdxf.read(io.StringIO(buffer.getvalue()))
+    assert sorted((d.dxf.text, round(d.get_measurement(), 2)) for d in doc.modelspace().query("DIMENSION")
+                  if d.dxf.text.startswith(("中门", "见光", "内空"))) == [("内空宽 <>", 900), ("见光高 <>", 1980)]
 
 
 def test_middle_clear_width_input_and_new_hidden_hinges():
@@ -1666,15 +1698,9 @@ def test_middle_clear_width_input_and_new_hidden_hinges():
     info, checks, params = build_cad_params(no_pillar_req)
     check("resolved no-pillar leaf width reaches CAD params", params["mid_door_width"] == 498, params)
     message, buffer = run_integrated_system(info, checks, params)
-    check("no-pillar middle clear-width CAD generation returns buffer", buffer is not None, message)
-    if buffer:
-        doc = ezdxf.read(io.StringIO(buffer.getvalue()))
-        dims = [
-            entity for entity in doc.modelspace().query("DIMENSION")
-            if entity.dxf.text == "中门内空宽 <>" and abs(float(entity.dxf.angle)) < 0.01
-        ]
-        measured = abs(float(dims[0].dxf.defpoint3.x) - float(dims[0].dxf.defpoint2.x)) if dims else 0
-        check("no-pillar middle clear dimension equals input", len(dims) == 1 and abs(measured - 1000) < 0.01, measured)
+    assert buffer, message
+    doc = ezdxf.read(io.StringIO(buffer.getvalue()))
+    assert not any(d.dxf.text.startswith(("中门", "见光", "内空")) for d in doc.modelspace().query("DIMENSION"))
 
     two_fixed_req = CADRequest(
         door_type="两定两开",
@@ -1707,15 +1733,9 @@ def test_middle_clear_width_input_and_new_hidden_hinges():
     )
     info, checks, params = build_cad_params(pillar_req)
     message, buffer = run_integrated_system(info, checks, params)
-    check("pillar middle clear-width CAD generation returns buffer", buffer is not None, message)
-    if buffer:
-        doc = ezdxf.read(io.StringIO(buffer.getvalue()))
-        dims = [
-            entity for entity in doc.modelspace().query("DIMENSION")
-            if entity.dxf.text == "中门内空宽 <>" and abs(float(entity.dxf.angle)) < 0.01
-        ]
-        measured = abs(float(dims[0].dxf.defpoint3.x) - float(dims[0].dxf.defpoint2.x)) if dims else 0
-        check("pillar middle clear dimension equals input", len(dims) == 1 and abs(measured - 900) < 0.01, measured)
+    assert buffer, message
+    doc = ezdxf.read(io.StringIO(buffer.getvalue()))
+    assert not any(d.dxf.text.startswith(("中门", "见光", "内空")) for d in doc.modelspace().query("DIMENSION"))
 
     hinge_options = _DEFAULT_DROPDOWN_OPTIONS["HINGES"]
     for hinge_name in ("半钢暗合页", "全钢暗合页"):
@@ -1744,7 +1764,7 @@ def test_middle_clear_width_dimension_follows_opening_side():
             if entity.dxf.text == "中门内空宽 <>" and abs(float(entity.dxf.angle)) < 0.01
         )
 
-    for door_type in ("四开门", "两定两开"):
+    for door_type in ("两定两开",):
         inner_centers = dimension_centers(door_type, "内开")
         outer_centers = dimension_centers(door_type, "外开")
         both_centers = dimension_centers(door_type, "内外开")
@@ -2792,6 +2812,7 @@ if __name__ == "__main__":
     test_middle_door_dimension_text_and_transom_light_height()
     test_transom_pillar_lintel_label_and_view_gap()
     test_light_width_uses_pillar_inner_edges()
+    test_four_leaf_marks_measure_only_the_middle_opening()
     test_middle_clear_width_input_and_new_hidden_hinges()
     test_middle_clear_width_dimension_follows_opening_side()
     test_new_defaults_fingerprint_and_transom_shape()
