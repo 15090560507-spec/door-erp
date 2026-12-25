@@ -12,7 +12,8 @@ import main as app_module  # noqa: E402
 
 app_module.app.router.on_startup.clear()
 client = TestClient(app_module.app)
-login = client.post("/api/login", json={"uid": "A", "pwd": "123"})
+login = client.post("/api/login", json={"uid": "A", "pwd": "123654"})
+assert login.json()["success"], "绘图流程测试账号登录失败"
 HEADERS = {"Authorization": f"Bearer {login.json()['token']}"}
 
 VALID_PARAMS = {

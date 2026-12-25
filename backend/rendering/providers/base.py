@@ -17,6 +17,7 @@ class RenderProviderRequest:
     style_reference: dict | None
     assets: list[dict]
     temp_assets: list[dict]
+    labeled_prompt: bool = False
 
     @property
     def all_references(self) -> list[dict]:

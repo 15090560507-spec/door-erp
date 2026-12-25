@@ -11,6 +11,7 @@ import {
 import { loadDropdownOptions } from "@/lib/api";
 import { calculateDoorAreas, openingDimensions } from "@/lib/doorAreas";
 import { GLASS_LINE_STYLE_LABELS, panelGlassControlScope } from "@/lib/glassPatternControls";
+import DoorIntake from "@/components/DoorIntake";
 import LubanRulerModal from "@/components/LubanRulerModal";
 import DiscPanelFields from "@/components/DiscPanelFields";
 import ReferencePatternField from "@/components/patterns/ReferencePatternField";
@@ -21,6 +22,7 @@ import { lubanResult, LUBAN_RULER_VERSIONS, DEFAULT_LUBAN_RULER_KIND, type Luban
 interface Props {
   data: DoorFormData;
   onChange: (data: DoorFormData) => void;
+  assist?: boolean;
   readOnly?: boolean;
   children?: React.ReactNode;
 }
@@ -75,8 +77,8 @@ function LubanInlineResult({ label, value, kind }: { label: string; value: numbe
   );
 }
 
-const Input = memo(function Input({ label, value, onChange, placeholder, type = "text", required }: {
-  label: string; value: string | number; onChange: (v: string) => void;
+const Input = memo(function Input({ field, label, value, onChange, placeholder, type = "text", required }: {
+  field?: keyof DoorFormData; label: string; value: string | number; onChange: (v: string) => void;
   placeholder?: string; type?: string; required?: boolean;
 }) {
   return (
@@ -85,6 +87,7 @@ const Input = memo(function Input({ label, value, onChange, placeholder, type = 
         {required && <span className="text-[#FF3B30] mr-0.5">*</span>}{label}
       </label>
       <input
+        data-door-field={field}
         type={type}
         value={value}
         onChange={(e) => onChange(e.target.value)}
@@ -95,8 +98,8 @@ const Input = memo(function Input({ label, value, onChange, placeholder, type = 
   );
 });
 
-const Select = memo(function Select({ label, value, options, optionLabels, onChange, required }: {
-  label: string; value: string; options: string[]; onChange: (v: string) => void; required?: boolean;
+const Select = memo(function Select({ field, label, value, options, optionLabels, onChange, required }: {
+  field?: keyof DoorFormData; label: string; value: string; options: string[]; onChange: (v: string) => void; required?: boolean;
   optionLabels?: Record<string, string>;
 }) {
   return (
@@ -105,6 +108,7 @@ const Select = memo(function Select({ label, value, options, optionLabels, onCha
         {required && <span className="text-[#FF3B30] mr-0.5">*</span>}{label}
       </label>
       <select
+        data-door-field={field}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         className="w-full px-3 py-2 text-sm rounded-md bg-[#FAFAFC] border border-[#C7C7CC] outline-none transition-all duration-200 focus:border-[#007AFF] focus:bg-white focus:shadow-[0_0_0_3px_rgba(0,122,255,0.15)]"
@@ -135,8 +139,8 @@ const Card = memo(function Card({ title, children }: { title: string; children: 
   );
 });
 
-const Combobox = memo(function Combobox({ label, value, options, onChange, required }: {
-  label: string; value: string; options: string[]; onChange: (v: string) => void; required?: boolean;
+const Combobox = memo(function Combobox({ field, label, value, options, onChange, required }: {
+  field?: keyof DoorFormData; label: string; value: string; options: string[]; onChange: (v: string) => void; required?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [inputValue, setInputValue] = useState(value);
@@ -167,6 +171,7 @@ const Combobox = memo(function Combobox({ label, value, options, onChange, requi
         {required && <span className="text-[#FF3B30] mr-0.5">*</span>}{label}
       </label>
       <input
+        data-door-field={field}
         ref={inputRef}
         type="text"
         value={inputValue}
@@ -190,7 +195,7 @@ const Combobox = memo(function Combobox({ label, value, options, onChange, requi
   );
 });
 
-const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: Props) {
+const DoorForm = memo(function DoorForm({ assist, data, onChange, readOnly, children }: Props) {
   const [opts, setOpts] = useState<Record<string, string[]> | null>(null);
   const [lubanOpen, setLubanOpen] = useState(false);
   const [lubanKind, setLubanKind] = useState<LubanRulerKind>(DEFAULT_LUBAN_RULER_KIND);
@@ -251,9 +256,9 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
   const isSimpleProduct = simpleProducts.includes(data.product_name);
   const usesLengthDimension = ["雨棚", "牌匾", "其他"].includes(data.product_name);
   const blankOpeningProducts = ["平移门", "地弹簧门", "天弹簧门", ...simpleProducts];
-  const applyProductName = (product_name: string) => {
+  const withProductName = (product_name: string): DoorFormData => {
     if (product_name === "平移门") {
-      onChange({
+      return {
         ...data,
         product_name,
         sel_kx: "", sel_nk: "",
@@ -262,46 +267,41 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
         fw_left_str: "55/55", fw_right_str: "55/55", fw_top_str: "235/235",
         threshold_type: "吊脚", has_dj: true, dj_height: 10,
         sliding_overlap: Number(data.sliding_overlap || 45),
-      });
-      return;
+      };
     }
     if (["地弹簧门", "天弹簧门"].includes(product_name)) {
-      onChange({
+      return {
         ...data,
         product_name,
         sel_kx: "", sel_nk: "",
         fw_left_str: "55/55", fw_right_str: "55/55", fw_top_str: "55/55",
         threshold_type: "吊脚", has_dj: true, dj_height: 10,
         sel_hys: product_name === "天弹簧门" ? "天弹簧" : "地弹簧",
-      });
-      return;
+      };
     }
     if (product_name === "庭院门") {
-      onChange({
+      return {
         ...data,
         product_name,
         sel_kx: data.sel_kx, sel_nk: data.sel_nk,
         left_gap: 0, right_gap: 0, top_gap: 0, bottom_gap: 0,
         fw_top_str: "0", threshold_type: "吊脚", has_dj: true, dj_height: Number.isFinite(data.dj_height) ? data.dj_height : 30,
-      });
-      return;
+      };
     }
     if (simpleProducts.includes(product_name)) {
-      onChange({ ...data, product_name, sel_kx: "", sel_nk: "" });
-      return;
+      return { ...data, product_name, sel_kx: "", sel_nk: "" };
     }
     if (["庭院门", ...blankOpeningProducts].includes(data.product_name)) {
       // 离开专用产品时恢复普通门的开向、门缝和门框参数。
-      onChange(applyFrameDefaults({
+      return applyFrameDefaults({
         ...data,
         product_name,
         sel_kx: data.sel_kx, sel_nk: data.sel_nk,
         left_gap: 2, right_gap: 2, top_gap: 3, bottom_gap: 5, middle_gap: 2,
         threshold_type: "高低槛", th_str: "55/75", has_dj: false, dj_height: 0,
-      }));
-      return;
+      });
     }
-    onChange({ ...data, product_name });
+    return { ...data, product_name };
   };
   const panelPreset = data.panel_preset || "";
   const hasChildPanel = ["子母门", "两定两开", "四开门", "折叠四开门"].includes(data.door_type);
@@ -388,6 +388,21 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
     }
     return next;
   };
+  const prepareIntake = (fields: Partial<DoorFormData>) => {
+    const base = fields.product_name && fields.product_name !== data.product_name ? withProductName(fields.product_name) : data;
+    let next = { ...base, ...fields };
+    if (fields.light_w && fields.light_h) next.use_light_size = true;
+    if (fields.dw && fields.dh) next.use_light_size = false;
+    if (fields.has_outer) {
+      next.has_outer_portal = next.has_outer_portal2 = next.has_outer_landscape = false;
+    }
+    if ((next.door_type !== data.door_type || next.sel_kx !== data.sel_kx)
+      && !["庭院门", ...blankOpeningProducts].includes(next.product_name)) {
+      next = applyFrameDefaults(next);
+    }
+    return applyTrimRecommendations(data, next);
+  };
+
   const switchFrameProcess = (nextProcess: string) => {
     if (nextProcess === data.frame_process) return;
     // 工艺切换时只记忆三边框，旧草稿中的下槛设置也不应覆盖目标工艺的下框。
@@ -668,16 +683,16 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
   const hardwareSection = (
         <Card title="五金锁具">
           <div className="grid grid-cols-2 gap-3">
-            <Combobox label="正面拉手" required value={data.zmls} options={o("HANDLES", HANDLES)} onChange={(v) => set("zmls", v)} />
-            <Combobox label="反面拉手" required value={data.fmls} options={o("HANDLES", HANDLES).filter((handle) => !frontOnlyHandles.has(handle))} onChange={(v) => set("fmls", v)} />
-            <Combobox label="锁体类型" required value={data.st_val} options={o("LOCKS", LOCKS)} onChange={(v) => set("st_val", v)} />
-            <Combobox label="指纹锁" required value={data.fingerprint_lock} options={o("FINGERPRINT_LOCKS", FINGERPRINT_LOCKS)} onChange={(v) => set("fingerprint_lock", v)} />
-            <Input label="拉手尺寸" value={data.handle_size} placeholder="如 40*800" onChange={(v) => set("handle_size", v)} />
-            <Combobox label="开启机构" required value={data.sel_hys} options={o("HINGES", HINGES)} onChange={(v) => set("sel_hys", v)} />
+            <Combobox field="zmls" label="正面拉手" required value={data.zmls} options={o("HANDLES", HANDLES)} onChange={(v) => set("zmls", v)} />
+            <Combobox field="fmls" label="反面拉手" required value={data.fmls} options={o("HANDLES", HANDLES).filter((handle) => !frontOnlyHandles.has(handle))} onChange={(v) => set("fmls", v)} />
+            <Combobox field="st_val" label="锁体类型" required value={data.st_val} options={o("LOCKS", LOCKS)} onChange={(v) => set("st_val", v)} />
+            <Combobox field="fingerprint_lock" label="指纹锁" required value={data.fingerprint_lock} options={o("FINGERPRINT_LOCKS", FINGERPRINT_LOCKS)} onChange={(v) => set("fingerprint_lock", v)} />
+            <Input field="handle_size" label="拉手尺寸" value={data.handle_size} placeholder="如 40*800" onChange={(v) => set("handle_size", v)} />
+            <Combobox field="sel_hys" label="开启机构" required value={data.sel_hys} options={o("HINGES", HINGES)} onChange={(v) => set("sel_hys", v)} />
           </div>
           <div className="mt-3 grid grid-cols-2 items-end gap-3">
-            <Combobox label="配置数量" value={data.hysl} options={o("HYSL_OPTIONS", HYSL_OPTIONS)} onChange={(v) => set("hysl", v)} />
-            <Combobox label="锁芯离地高度(mm)" value={String(data.lock_core_height ?? 1050)} options={["950", "1050", "1150"]} onChange={(v) => set("lock_core_height", v)} />
+            <Combobox field="hysl" label="配置数量" value={data.hysl} options={o("HYSL_OPTIONS", HYSL_OPTIONS)} onChange={(v) => set("hysl", v)} />
+            <Combobox field="lock_core_height" label="锁芯离地高度(mm)" value={String(data.lock_core_height ?? 1050)} options={["950", "1050", "1150"]} onChange={(v) => set("lock_core_height", v)} />
           </div>
         </Card>
   );
@@ -834,38 +849,39 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
 
   return (
     <div className="door-form grid grid-cols-1 gap-4 xl:grid-cols-3">
+      {assist && !readOnly && <DoorIntake data={data} onChange={onChange} prepare={prepareIntake} />}
       {/* 左列：订单信息、材质与五金 */}
       <div className="space-y-4">
         <Card title="订单基础信息">
           <div className="grid grid-cols-2 gap-3">
             <Combobox label="订货单抬头" required value={data.order_title} options={ORDER_TITLES} onChange={(v) => set("order_title", v)} />
-            <Input label="订单号" value={data.ddh} onChange={(v) => set("ddh", v)} />
-            <Input label="订货单位" required value={data.dhdw} onChange={(v) => set("dhdw", v)} />
-            <Input label="项目名称" value={data.gdmc} onChange={(v) => set("gdmc", v)} />
-            <Input label="交期" type="date" value={(data.dhrq || "").replace(/\./g, "-")} onChange={(v) => set("dhrq", v)} />
-            <Input label="数量(樘)" required value={data.sl} onChange={(v) => set("sl", v)} />
+            <Input field="ddh" label="订单号" value={data.ddh} onChange={(v) => set("ddh", v)} />
+            <Input field="dhdw" label="订货单位" required value={data.dhdw} onChange={(v) => set("dhdw", v)} />
+            <Input field="gdmc" label="项目名称" value={data.gdmc} onChange={(v) => set("gdmc", v)} />
+            <Input field="dhrq" label="交期" type="date" value={(data.dhrq || "").replace(/\./g, "-")} onChange={(v) => set("dhrq", v)} />
+            <Input field="sl" label="数量(樘)" required value={data.sl} onChange={(v) => set("sl", v)} />
             <Input label="制单人" value={data.hhxd} onChange={(v) => set("hhxd", v)} />
           </div>
         </Card>
 
         <Card title="材质与外观">
           <div className="grid grid-cols-2 gap-3">
-            <Combobox label="产品名称" required value={data.product_name} options={o("PRODUCT_NAMES", PRODUCT_NAMES)} onChange={applyProductName} />
-            <Combobox label="材料" value={data.material} options={o("MATERIAL_THICKNESSES", MATERIAL_THICKNESSES)} onChange={(v) => set("material", v)} />
+            <Combobox field="product_name" label="产品名称" required value={data.product_name} options={o("PRODUCT_NAMES", PRODUCT_NAMES)} onChange={v => onChange(withProductName(v))} />
+            <Combobox field="material" label="材料" value={data.material} options={o("MATERIAL_THICKNESSES", MATERIAL_THICKNESSES)} onChange={(v) => set("material", v)} />
             {!isSimpleProduct && <>
-              <Combobox label="正面款式" required value={data.zmks} options={o("DOOR_STYLES", DOOR_STYLES)} onChange={(v) => set("zmks", v)} />
-              <Combobox label="反面款式" required value={data.fmks} options={o("DOOR_STYLES", DOOR_STYLES)} onChange={(v) => set("fmks", v)} />
-              <Combobox label="颜色" required value={data.ys} options={o("COLOR_PRESETS", COLOR_PRESETS)} onChange={(v) => set("ys", v)} />
-              <Combobox
+              <Combobox field="zmks" label="正面款式" required value={data.zmks} options={o("DOOR_STYLES", DOOR_STYLES)} onChange={(v) => set("zmks", v)} />
+              <Combobox field="fmks" label="反面款式" required value={data.fmks} options={o("DOOR_STYLES", DOOR_STYLES)} onChange={(v) => set("fmks", v)} />
+              <Combobox field="ys" label="颜色" required value={data.ys} options={o("COLOR_PRESETS", COLOR_PRESETS)} onChange={(v) => set("ys", v)} />
+              <Combobox field="mshd"
                 label="门扇厚度(mm)"
                 required
                 value={String(data.mshd ?? "")}
                 options={["80", "100"]}
                 onChange={(v) => set("mshd", v)}
               />
-              <Input label="墙厚(mm)" value={data.qh} onChange={(v) => set("qh", v)} />
+              <Input field="qh" label="墙厚(mm)" value={data.qh} onChange={(v) => set("qh", v)} />
             </>}
-            {isSimpleProduct && <Combobox label="颜色" required value={data.ys} options={o("COLOR_PRESETS", COLOR_PRESETS)} onChange={(v) => set("ys", v)} />}
+            {isSimpleProduct && <Combobox field="ys" label="颜色" required value={data.ys} options={o("COLOR_PRESETS", COLOR_PRESETS)} onChange={(v) => set("ys", v)} />}
           </div>
           {!isSimpleProduct && <div className="mt-3 flex gap-6">
             {o("BZ_OPTIONS", BZ_OPTIONS).map((opt) => (
@@ -877,8 +893,8 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
           </div>}
           {isSimpleProduct && <>
             <div className="mt-3 grid grid-cols-2 gap-3">
-              <Input label="宽度(mm)" required value={data.dw} type="number" onChange={(v) => set("dw", Number(v))} />
-              <Input label={`${usesLengthDimension ? "长度" : "高度"}(mm)`} required value={data.dh} type="number" onChange={(v) => set("dh", Number(v))} />
+              <Input field="dw" label="宽度(mm)" required value={data.dw} type="number" onChange={(v) => set("dw", Number(v))} />
+              <Input field="dh" label={`${usesLengthDimension ? "长度" : "高度"}(mm)`} required value={data.dh} type="number" onChange={(v) => set("dh", Number(v))} />
             </div>
             <p className="mt-3 text-[12px] text-[#8E8E93]">牌匾、铝艺栅栏、雨棚、其他只需录入产品名称、材料、颜色、数量和尺寸；其余订货单字段自动以“/”占位。</p>
           </>}
@@ -889,18 +905,18 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
       {/* 中列：结构 + 尺寸 */}
       {!isSimpleProduct && <div className="space-y-4">
         <Card title="结构与开向">
-          <Select
+          <Select field="door_type"
             label="门型"
             value={data.door_type}
             options={o("DOOR_TYPES", DOOR_TYPES)}
             onChange={(v) => onChange(applyFrameDefaults({ ...data, door_type: v }))}
           />
           <div className="mt-3 grid grid-cols-2 gap-3">
-            <Select label="框套是否分体" value={data.frame_assembly ?? ""} options={["", "框套一体", "框套分体"]} onChange={(v) => set("frame_assembly", v)} />
-            <Select label="安装方式" value={data.installation_method ?? ""} options={["", "拉片安装", "膨胀螺丝安装"]} onChange={(v) => set("installation_method", v)} />
+            <Select field="frame_assembly" label="框套是否分体" value={data.frame_assembly ?? ""} options={["", "框套一体", "框套分体"]} onChange={(v) => set("frame_assembly", v)} />
+            <Select field="installation_method" label="安装方式" value={data.installation_method ?? ""} options={["", "拉片安装", "膨胀螺丝安装"]} onChange={(v) => set("installation_method", v)} />
           </div>
           <div className="mt-3 grid grid-cols-1 gap-3 border-t border-[#E5E5EA] pt-3 sm:grid-cols-2">
-            <div>
+            <div data-door-field="sel_kx">
               <div className="mb-2 text-[12px] font-medium text-[#636366]"><span className="mr-0.5 text-[#FF3B30]">*</span>左右开向</div>
               <div className="flex gap-4">
               {o("KX_OPTIONS", KX_OPTIONS).map((opt) => (
@@ -918,7 +934,7 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
               ))}
               </div>
             </div>
-            <div className="border-t border-[#E5E5EA] pt-3 sm:border-l sm:border-t-0 sm:pl-5 sm:pt-0">
+            <div data-door-field="sel_nk" className="border-t border-[#E5E5EA] pt-3 sm:border-l sm:border-t-0 sm:pl-5 sm:pt-0">
               <div className="mb-2 text-[12px] font-medium text-[#636366]"><span className="mr-0.5 text-[#FF3B30]">*</span>内外开向</div>
               <div className="flex gap-4">
               {o("NK_OPTIONS", NK_OPTIONS).map((opt) => (
@@ -935,7 +951,7 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
             </div>
           </div>
           <div className="flex flex-wrap items-end gap-3 mt-3 [&_label]:whitespace-nowrap [&_input]:shrink-0">
-            <Select label="气窗" value={data.sel_qc} options={o("QC_OPTIONS", QC_OPTIONS)} onChange={(v) => set("sel_qc", v)} />
+            <Select field="sel_qc" label="气窗" value={data.sel_qc} options={o("QC_OPTIONS", QC_OPTIONS)} onChange={(v) => set("sel_qc", v)} />
             <Checkbox label="门楣" checked={data.has_mm} onChange={(v) => set("has_mm", v)} />
             <Checkbox label="立柱" checked={data.has_pillar} onChange={(v) => onChange({ ...data, has_pillar: v, pillar_width_str: v && (!data.pillar_width_str || data.pillar_width_str === "55/70") ? "55/85" : data.pillar_width_str })} />
             <Checkbox label="连体门" checked={data.is_integrated_door} onChange={(v) => set("is_integrated_door", v)} />
@@ -943,11 +959,11 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
           </div>
           <div className="grid grid-cols-2 gap-3 mt-3">
             {data.is_arch_door && (
-              <Input label="起弧高度" value={data.arch_spring_height} type="number" onChange={(v) => set("arch_spring_height", Number(v))} />
+              <Input field="arch_spring_height" label="起弧高度" value={data.arch_spring_height} type="number" onChange={(v) => set("arch_spring_height", Number(v))} />
             )}
             {data.sel_qc !== "无" && (
               <>
-                <Input label="气窗高" value={data.qc_height} type="number" onChange={(v) => set("qc_height", Number(v))} />
+                <Input field="qc_height" label="气窗高" value={data.qc_height} type="number" onChange={(v) => set("qc_height", Number(v))} />
                 <Select label="气窗形状" value={data.qc_shape} options={QC_SHAPE_OPTIONS} onChange={(v) => onChange({ ...data, qc_shape: v, ...(v !== "矩形气窗" && data.qc_glass_style === REFERENCE_STYLE ? { qc_glass_style: "无线条" } : {}) })} />
                 {data.sel_qc === "玻璃" && data.qc_shape === "矩形气窗" && (
                   <div className="space-y-2"><Select label="矩形气窗玻璃线条" value={data.qc_glass_style || "无线条"} options={data.reference_patterns?.transom ? [...GLASS_LINE_STYLES, REFERENCE_STYLE] : GLASS_LINE_STYLES} optionLabels={GLASS_LINE_STYLE_LABELS} onChange={(v) => set("qc_glass_style", v)} />
@@ -956,7 +972,7 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
                 )}
               </>
             )}
-            <Combobox label="玻璃规格" value={data.glass_spec} options={o("GLASS_SPECS", GLASS_SPECS)} onChange={(v) => set("glass_spec", v)} />
+            <Combobox field="glass_spec" label="玻璃规格" value={data.glass_spec} options={o("GLASS_SPECS", GLASS_SPECS)} onChange={(v) => set("glass_spec", v)} />
             {data.has_mm && (
               <Input label="门楣高" value={data.mm_height} type="number" onChange={(v) => set("mm_height", Number(v))} />
             )}
@@ -966,9 +982,9 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
           )}
           {data.is_integrated_door && (
             <div className="grid grid-cols-2 gap-3 mt-3">
-              <Input label="封板高度" value={data.integrated_panel_height} type="number" onChange={(v) => set("integrated_panel_height", Number(v))} />
-              <Input label="封板压框尺寸" value={data.integrated_press_top_rail} type="number" onChange={(v) => set("integrated_press_top_rail", Number(v))} />
-              <Input label="上方玻璃高度" value={data.integrated_glass_height} type="number" onChange={(v) => set("integrated_glass_height", Number(v))} />
+              <Input field="integrated_panel_height" label="封板高度" value={data.integrated_panel_height} type="number" onChange={(v) => set("integrated_panel_height", Number(v))} />
+              <Input field="integrated_press_top_rail" label="封板压框尺寸" value={data.integrated_press_top_rail} type="number" onChange={(v) => set("integrated_press_top_rail", Number(v))} />
+              <Input field="integrated_glass_height" label="上方玻璃高度" value={data.integrated_glass_height} type="number" onChange={(v) => set("integrated_glass_height", Number(v))} />
             </div>
           )}
         </Card>
@@ -1000,25 +1016,25 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
             {data.use_light_size ? (
               <>
                 <div>
-                  <Input label="见光宽(W)" value={data.light_w} type="number" onChange={(v) => set("light_w", Number(v))} />
+                  <Input field="light_w" label="见光宽(W)" value={data.light_w} type="number" onChange={(v) => set("light_w", Number(v))} />
                 </div>
                 <div>
-                  <Input label="见光高(H)" value={data.light_h} type="number" onChange={(v) => set("light_h", Number(v))} />
+                  <Input field="light_h" label="见光高(H)" value={data.light_h} type="number" onChange={(v) => set("light_h", Number(v))} />
                 </div>
               </>
             ) : (
               <>
                 <div>
-                  <Input label="总宽(W)" required value={data.dw} type="number" onChange={(v) => set("dw", Number(v))} />
+                  <Input field="dw" label="总宽(W)" required value={data.dw} type="number" onChange={(v) => set("dw", Number(v))} />
                 </div>
                 <div>
-                  <Input label="总高(H)" required value={data.dh} type="number" onChange={(v) => set("dh", Number(v))} />
+                  <Input field="dh" label="总高(H)" required value={data.dh} type="number" onChange={(v) => set("dh", Number(v))} />
                 </div>
               </>
             )}
           </div>
           {fourLeaf && (
-            <Input label="中门宽（正面）" value={openings.middleFrontWidth ?? 0} type="number"
+            <Input field="mid_clear_width" label="中门宽（正面）" value={openings.middleFrontWidth ?? 0} type="number"
               onChange={(v) => set("mid_clear_width", Number(v))} />
           )}
           <DimensionMarks kind="见光" face={markScope + openings.lightFace} width={calculatedLightWidth} height={calculatedLightHeight}
@@ -1034,10 +1050,10 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
             markWidth={!!data.mark_inner_width} markHeight={!!data.mark_inner_height}
             onChange={(width, height) => onChange({ ...data, mark_inner_width: width, mark_inner_height: height })} />
           {data.door_type === "子母门" && (
-            <Input label="母门单扇宽" value={data.mother_door_width} type="number" onChange={(v) => set("mother_door_width", Number(v))} />
+            <Input field="mother_door_width" label="母门单扇宽" value={data.mother_door_width} type="number" onChange={(v) => set("mother_door_width", Number(v))} />
           )}
           {data.door_type === "两定两开" && (
-            <Input
+            <Input field="mid_clear_width"
               label="中门内空宽"
               value={openings.middleFrontWidth ?? 0}
               type="number"
@@ -1110,7 +1126,7 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
           ) : data.threshold_type === "平底槛" ? (
             <Input label="平底槛厚度(mm)" value={data.pdk} onChange={(v) => set("pdk", v)} />
           ) : (
-            <Input label="吊脚高度(mm)" required value={data.dj_height} type="number" onChange={(v) => {
+            <Input field="dj_height" label="吊脚高度(mm)" required value={data.dj_height} type="number" onChange={(v) => {
               onChange({ ...data, dj_height: Number(v), has_dj: true });
             }} />
           )}
@@ -1130,18 +1146,18 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
           </div>
           {data.has_outer && (
             <div className="door-form-trim-grid gap-3">
-              <Input label="外包套宽" required value={data.trim_front_in} type="number" onChange={(v) => set("trim_front_in", Number(v))} />
-              <Input label="左右压框" value={data.overlap_front_lr} type="number" onChange={(v) => set("overlap_front_lr", Number(v))} />
-              <Input label="上压框" value={data.overlap_front_top} type="number" onChange={(v) => set("overlap_front_top", Number(v))} />
-              <Combobox label="外包套款式" required value={data.trim_style_outer} options={["", ...o("TRIM_STYLES", TRIM_STYLES)]} onChange={(v) => set("trim_style_outer", v)} />
+              <Input field="trim_front_in" label="外包套宽" required value={data.trim_front_in} type="number" onChange={(v) => set("trim_front_in", Number(v))} />
+              <Input field="overlap_front_lr" label="左右压框" value={data.overlap_front_lr} type="number" onChange={(v) => set("overlap_front_lr", Number(v))} />
+              <Input field="overlap_front_top" label="上压框" value={data.overlap_front_top} type="number" onChange={(v) => set("overlap_front_top", Number(v))} />
+              <Combobox field="trim_style_outer" label="外包套款式" required value={data.trim_style_outer} options={["", ...o("TRIM_STYLES", TRIM_STYLES)]} onChange={(v) => set("trim_style_outer", v)} />
             </div>
           )}
           {data.has_outer_portal && (
             <div className="door-form-trim-grid gap-3">
-              <Input label="门柱宽度" required value={data.outer_portal_pillar_width} type="number" onChange={(v) => set("outer_portal_pillar_width", Number(v))} />
-              <Input label="门头高度" required value={data.outer_portal_header_height} type="number" onChange={(v) => set("outer_portal_header_height", Number(v))} />
-              <Input label="左右压框" value={data.overlap_front_lr} type="number" onChange={(v) => set("overlap_front_lr", Number(v))} />
-              <Input label="上压框" value={data.overlap_front_top} type="number" onChange={(v) => set("overlap_front_top", Number(v))} />
+              <Input field="outer_portal_pillar_width" label="门柱宽度" required value={data.outer_portal_pillar_width} type="number" onChange={(v) => set("outer_portal_pillar_width", Number(v))} />
+              <Input field="outer_portal_header_height" label="门头高度" required value={data.outer_portal_header_height} type="number" onChange={(v) => set("outer_portal_header_height", Number(v))} />
+              <Input field="overlap_front_lr" label="左右压框" value={data.overlap_front_lr} type="number" onChange={(v) => set("overlap_front_lr", Number(v))} />
+              <Input field="overlap_front_top" label="上压框" value={data.overlap_front_top} type="number" onChange={(v) => set("overlap_front_top", Number(v))} />
             </div>
           )}
           {data.has_outer_portal2 && (
@@ -1154,9 +1170,9 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
           )}
           {data.has_outer_landscape && (
             <div className="grid grid-cols-3 gap-3">
-              <Input label="左景宽度" required value={data.outer_landscape_left_width} type="number" onChange={(v) => set("outer_landscape_left_width", Number(v))} />
-              <Input label="右景宽度" required value={data.outer_landscape_right_width} type="number" onChange={(v) => set("outer_landscape_right_width", Number(v))} />
-              <Input label="上景高度" required value={data.outer_landscape_top_height} type="number" onChange={(v) => set("outer_landscape_top_height", Number(v))} />
+              <Input field="outer_landscape_left_width" label="左景宽度" required value={data.outer_landscape_left_width} type="number" onChange={(v) => set("outer_landscape_left_width", Number(v))} />
+              <Input field="outer_landscape_right_width" label="右景宽度" required value={data.outer_landscape_right_width} type="number" onChange={(v) => set("outer_landscape_right_width", Number(v))} />
+              <Input field="outer_landscape_top_height" label="上景高度" required value={data.outer_landscape_top_height} type="number" onChange={(v) => set("outer_landscape_top_height", Number(v))} />
               <Input label="左景压框" value={data.outer_landscape_left_overlap} type="number" onChange={(v) => set("outer_landscape_left_overlap", Number(v))} />
               <Input label="右景压框" value={data.outer_landscape_right_overlap} type="number" onChange={(v) => set("outer_landscape_right_overlap", Number(v))} />
               <Input label="上景压框" value={data.outer_landscape_top_overlap} type="number" onChange={(v) => set("outer_landscape_top_overlap", Number(v))} />
@@ -1167,10 +1183,10 @@ const DoorForm = memo(function DoorForm({ data, onChange, readOnly, children }: 
           </div>
           {data.has_inner && (
             <div className="door-form-trim-grid gap-3 mt-3">
-              <Input label="内包套宽" required value={data.trim_back_in} type="number" onChange={(v) => set("trim_back_in", Number(v))} />
-              <Input label="左右压框" value={data.overlap_back_lr} type="number" onChange={(v) => set("overlap_back_lr", Number(v))} />
-              <Input label="上压框" value={data.overlap_back_top} type="number" onChange={(v) => set("overlap_back_top", Number(v))} />
-              <Combobox label="内包套款式" required value={data.trim_style_inner} options={["", ...o("TRIM_STYLES", TRIM_STYLES)]} onChange={(v) => set("trim_style_inner", v)} />
+              <Input field="trim_back_in" label="内包套宽" required value={data.trim_back_in} type="number" onChange={(v) => set("trim_back_in", Number(v))} />
+              <Input field="overlap_back_lr" label="左右压框" value={data.overlap_back_lr} type="number" onChange={(v) => set("overlap_back_lr", Number(v))} />
+              <Input field="overlap_back_top" label="上压框" value={data.overlap_back_top} type="number" onChange={(v) => set("overlap_back_top", Number(v))} />
+              <Combobox field="trim_style_inner" label="内包套款式" required value={data.trim_style_inner} options={["", ...o("TRIM_STYLES", TRIM_STYLES)]} onChange={(v) => set("trim_style_inner", v)} />
             </div>
           )}
           <div className="mt-3 rounded-lg border border-[#E5E5EA] bg-[#FAFAFC] p-3 text-[13px] text-[#3A3A3C] space-y-1.5">

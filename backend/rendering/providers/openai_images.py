@@ -157,6 +157,8 @@ def _size_from_ratio(aspect_ratio: str, resolution: str) -> tuple[int, int]:
 
 
 def _prompt_with_labels(request: RenderProviderRequest) -> str:
+    if request.labeled_prompt:
+        return request.prompt
     lines = []
     if request.style_reference:
         lines.append("参考款式图: 用于整体门板风格、颜色、纹理和效果")

@@ -5,6 +5,7 @@ export type RenderMode = "quick" | "precise";
 export type RenderReferenceRole = "panel" | "trim" | "frame" | "glass" | "hardware";
 
 export interface RenderReferenceBinding {
+  reuseIds?: string[];
   assetIds: string[];
   files?: RenderTaskFile[];
 }
@@ -93,6 +94,7 @@ export interface RenderGeometryManifest {
 }
 
 export interface RenderTask {
+  chat?: { threadId: string; parentId: string; imageIndex: number; message: string; references?: string[] } | null;
   id: string;
   status: "pending" | "running" | "completed" | "failed" | string;
   modelConfigId: string;
@@ -243,12 +245,13 @@ export async function deleteRenderAsset(id: string): Promise<void> {
 }
 
 export async function createRenderTask(input: {
+  chat?: { parentId: string; imageIndex: number; referenceOrder: string[] };
   modelConfigId: string;
   prompt: string;
   size: string;
   count: number;
   selectedAssetIds: string[];
-  lineArt: File;
+  lineArt: File | null;
   styleReference?: File | null;
   tempAssets: File[];
   renderMode?: RenderMode;
@@ -264,7 +267,13 @@ export async function createRenderTask(input: {
   formData.append("modelConfigId", input.modelConfigId);
   formData.append("prompt", input.prompt);
   formData.append("size", input.size || "original");
-  formData.append("count", "1");
+  formData.append("count", String(input.chat ? input.count : 1));
+  if (input.chat) {
+    formData.append("chat", "true");
+    formData.append("parentTaskId", input.chat.parentId);
+    formData.append("parentImageIndex", String(input.chat.imageIndex));
+    formData.append("referenceOrder", JSON.stringify(input.chat.referenceOrder));
+  }
   formData.append("selectedAssetIds", JSON.stringify(input.selectedAssetIds || []));
   formData.append("renderMode", input.renderMode || "quick");
   formData.append("sourceType", input.sourceType || "image");
@@ -272,7 +281,7 @@ export async function createRenderTask(input: {
   formData.append("sourceTaskId", input.sourceTaskId || "");
   formData.append("referenceBindings", JSON.stringify(input.referenceBindings || {}));
   formData.append("segmentationId", input.segmentationId || "");
-  formData.append("lineArt", input.lineArt);
+  if (input.lineArt) formData.append("lineArt", input.lineArt);
   if (input.styleReference) formData.append("styleReference", input.styleReference);
   if (input.sourceDxf) formData.append("sourceDxf", input.sourceDxf);
   input.tempAssets.forEach((file) => formData.append("tempAssets", file));

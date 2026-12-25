@@ -610,6 +610,22 @@ textarea:focus-visible {
   line-height: 1.35;
 }
 
+.door-form [data-door-field][data-check] {
+  outline: 2px solid var(--check-color);
+  outline-offset: 1px;
+  border-radius: 6px;
+  scroll-margin-top: 100px;
+}
+.door-form [data-check="filled"] { --check-color: #3182df; }
+.door-form [data-check="warn"] { --check-color: #d3840a; }
+.door-form [data-check="error"] { --check-color: #dc4141; }
+@media (prefers-reduced-motion: no-preference) {
+  .door-form [data-check="error"] { animation: door-check-pulse .6s ease-out 2; }
+}
+@keyframes door-check-pulse {
+  50% { box-shadow: 0 0 0 5px rgb(220 65 65 / 18%); }
+}
+
 .door-form label { color: #525865; font-size: 14px; }
 .door-form input:not([type="checkbox"]):not([type="radio"]),
 .door-form select,

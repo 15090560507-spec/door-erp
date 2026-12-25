@@ -11,6 +11,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 from io import BytesIO
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
@@ -62,10 +63,20 @@ def _remembered_quote_category(item: dict) -> str:
     return "配件"
 
 
+def valid_speech_url(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+        return bool(parsed.scheme == "https" and parsed.hostname and parsed.username is None
+                    and not parsed.fragment and not re.search(r"\s", url) and parsed.port != 0)
+    except ValueError:
+        return False
+
+
 def _public_ai_config(config: dict) -> dict:
     public = dict(config or {})
     api_key = (public.pop("apiKey", "") or "").strip()
     public["hasApiKey"] = bool(api_key)
+    public["hasSpeechKey"] = bool((public.pop("speechKey", "") or "").strip())
     return public
 
 
@@ -760,9 +771,16 @@ async def analyze_drawing(file: UploadFile = File(...), current_user: dict = Dep
 @quote_router.post("/api/ai-config")
 def update_ai_config(data: AiConfigUpdate, current_user: dict = Depends(require_business_admin)):
     """更新 AI 识别配置"""
-    patch = data.model_dump()
+    patch = data.model_dump(exclude_unset=True)
     if not (patch.get("apiKey") or "").strip():
         patch.pop("apiKey", None)
+    if not (patch.get("speechKey") or "").strip():
+        patch.pop("speechKey", None)
+        old = ai_config_db.get()
+        if old.get("speechKey") and patch.get("speechUrl", old.get("speechUrl")) != old.get("speechUrl"):
+            raise HTTPException(400, "更换转写地址时，请同时填写对应的转写密钥")
+    if patch.get("speechUrl") and not valid_speech_url(patch["speechUrl"]):
+        raise HTTPException(400, "请提供有效的 HTTPS 语音转写接口地址")
     config = ai_config_db.update(patch)
     return {"config": _public_ai_config(config)}
 

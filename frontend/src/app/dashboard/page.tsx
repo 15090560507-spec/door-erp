@@ -23,6 +23,7 @@ import {
 } from "@/lib/renderApi";
 import { DEFAULT_FORM_DATA } from "@/lib/types";
 import type { TaskItem, DoorFormData, UserInfo, HistoryEntry, TaskOverviewData } from "@/lib/types";
+import { validateDoorForm } from "@/lib/doorChecks";
 import DoorForm from "@/components/DoorForm";
 import DrawingFormActions from "@/components/DrawingFormActions";
 import DrawingFormWorkspace from "@/components/DrawingFormWorkspace";
@@ -477,73 +478,6 @@ export default function DashboardPage() {
     }
   };
 
-  const validateDoorForm = (data: DoorFormData): string | null => {
-    const missing: string[] = [];
-    const isSimpleProduct = ["牌匾", "铝艺栅栏", "雨棚", "其他"].includes(data.product_name);
-    if (!data.dhdw.trim()) missing.push("订货单位");
-    if (!data.sl.trim()) missing.push("数量(樘)");
-    if (!data.product_name.trim()) missing.push("产品名称");
-    if (!data.ys.trim()) missing.push("颜色");
-    if (isSimpleProduct) {
-      if (!data.dw || data.dw <= 0) missing.push("宽度");
-      if (!data.dh || data.dh <= 0) missing.push("高度");
-      return missing.length > 0 ? `请填写以下必填项：${missing.join("、")}` : null;
-    }
-    if (!data.mshd || Number(data.mshd) <= 0) missing.push("门扇厚度");
-    if (!data.sel_kx.trim()) missing.push("左右开向");
-    if (!data.sel_nk.trim()) missing.push("内外开向");
-    if (!data.zmks.trim()) missing.push("正面款式");
-    if (!data.fmks.trim()) missing.push("反面款式");
-    if (!data.zmls.trim()) missing.push("正面拉手");
-    if (!data.fmls.trim()) missing.push("反面拉手");
-    if (!data.st_val.trim()) missing.push("锁体类型");
-    if (!data.sel_hys.trim()) missing.push("开启机构");
-    if (!data.fingerprint_lock.trim()) missing.push("指纹锁");
-    if (data.use_light_size) {
-      if (!data.light_w || data.light_w <= 0) missing.push("见光宽(W)");
-      if (!data.light_h || data.light_h <= 0) missing.push("见光高(H)");
-    } else {
-      if (!data.dw || data.dw <= 0) missing.push("门框总宽(W)");
-      if (!data.dh || data.dh <= 0) missing.push("门框总高(H)");
-    }
-    if (data.is_arch_door) {
-      if (!data.arch_spring_height || data.arch_spring_height <= 0) missing.push("起弧高度");
-      if (data.dh && data.arch_spring_height >= data.dh) missing.push("起弧高度需小于门框总高");
-    }
-    if (data.has_outer) {
-      if (!data.trim_front_in || data.trim_front_in <= 0) missing.push("外包套宽");
-      if (!data.trim_style_outer.trim()) missing.push("外包套款式");
-    }
-    if (data.has_outer_portal) {
-      if (!data.outer_portal_pillar_width || data.outer_portal_pillar_width <= 0) missing.push("门柱宽度");
-      if (!data.outer_portal_header_height || data.outer_portal_header_height <= 0) missing.push("门头高度");
-    }
-    if (data.has_outer_landscape) {
-      if (!data.outer_landscape_left_width || data.outer_landscape_left_width <= 0) missing.push("左景宽度");
-      if (!data.outer_landscape_right_width || data.outer_landscape_right_width <= 0) missing.push("右景宽度");
-      if (!data.outer_landscape_top_height || data.outer_landscape_top_height <= 0) missing.push("上景高度");
-    }
-    if (data.has_inner) {
-      if (!data.trim_back_in || data.trim_back_in <= 0) missing.push("内包套宽");
-      if (!data.trim_style_inner.trim()) missing.push("内包套款式");
-    }
-    if (data.threshold_type === "吊脚" && (!Number.isFinite(data.dj_height) || data.dj_height < 0)) {
-      missing.push("吊脚高度");
-    }
-    if (data.is_integrated_door) {
-      if (!data.integrated_panel_height || data.integrated_panel_height <= 0) missing.push("封板高度");
-      if (!data.integrated_press_top_rail || data.integrated_press_top_rail <= 0) missing.push("封板压框尺寸");
-      if (!data.integrated_glass_height || data.integrated_glass_height <= 0) missing.push("上方玻璃高度");
-    }
-    if (data.handle_size && !/^\s*\d+(\.\d+)?\s*[*xX×]\s*\d+(\.\d+)?\s*$/.test(data.handle_size)) {
-      return "拉手尺寸格式请填写为 40*800 或 800*40";
-    }
-    if (!Number.isFinite(Number(data.lock_core_height)) || Number(data.lock_core_height) <= 0) {
-      return "锁芯离地高度请输入大于0的有效数值（mm）";
-    }
-    return missing.length > 0 ? `请填写以下必填项：${missing.join("、")}` : null;
-  };
-
   // ===================== 录入模块 =====================
   const persistCurrentTask = async (showSuccess = true): Promise<TaskItem | null> => {
     if (savePromiseRef.current) return savePromiseRef.current;
@@ -896,6 +830,12 @@ export default function DashboardPage() {
           {savedAt && ` · 上次保存 ${savedAt}`}
         </span>
         {hasUnsavedChanges && draft.status && <span>{draft.status}</span>}
+        <button type="button" disabled={submitting || quickRenderLoading || quoteOpening}
+          className="font-medium text-blue-700 hover:underline disabled:opacity-50"
+          onClick={async () => {
+            const task = await persistCurrentTask(false);
+            if (task) router.push(`/render?taskId=${encodeURIComponent(task.id)}`);
+          }}>保存并进入对话渲染</button>
         <span>{previewLoading ? "正在生成预览" : !cadPreviewSvg ? "暂无预览" :
           cadPreviewKey === previewFingerprint(formData) ? "预览已同步" : "预览待更新"}</span>
         {activeModule === "图纸信息录入" && <div className="ml-auto">
@@ -1143,7 +1083,7 @@ export default function DashboardPage() {
           {/* 表单 */}
           {activeModule === "图纸绘制" ? (
             <DrawingFormWorkspace key={activeTaskId} data={formData} actions={workspaceActions} svg={cadPreviewSvg} renderedKey={cadPreviewKey} manualLoading={previewLoading} onPreview={acceptPreview}>
-              <DoorForm data={formData} onChange={setFormData} />
+              <DoorForm assist data={formData} onChange={setFormData} />
             </DrawingFormWorkspace>
           ) : <DoorForm data={formData} onChange={setFormData} />}
 
@@ -1363,7 +1303,7 @@ export default function DashboardPage() {
               </div>
 
               <DrawingFormWorkspace key={`entry-${entryFormRevision}`} data={formData} actions={workspaceActions} svg={cadPreviewSvg} renderedKey={cadPreviewKey} manualLoading={previewLoading} onPreview={acceptPreview}>
-                <DoorForm data={formData} onChange={setFormData} />
+                <DoorForm assist data={formData} onChange={setFormData} />
               </DrawingFormWorkspace>
 
               <div className="mt-6 space-y-4">

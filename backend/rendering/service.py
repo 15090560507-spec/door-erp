@@ -162,7 +162,7 @@ async def create_render_task_request(
     size: str,
     count: int,
     selected_asset_ids: list[str],
-    line_art: UploadFile,
+    line_art: UploadFile | None,
     style_reference: UploadFile | None,
     temp_assets: Iterable[UploadFile],
     render_mode: str = "quick",
@@ -173,6 +173,10 @@ async def create_render_task_request(
     reference_uploads: dict[str, Iterable[UploadFile]] | None = None,
     segmentation_id: str = "",
     source_dxf: UploadFile | None = None,
+    chat: bool = False,
+    parent_id: str = "",
+    parent_index: int = -1,
+    reference_order: list[str] | None = None,
 ) -> tuple[dict, RenderProviderRequest]:
     config = render_db.get_model_config(model_config_id, include_secret=True)
     if not config:
@@ -182,9 +186,37 @@ async def create_render_task_request(
     if not config.get("apiKey"):
         raise HTTPException(status_code=400, detail="模型配置缺少 API Key")
 
-    line_info = await save_upload_info(line_art, "line_art", "temp")
+    if chat and (render_mode != "quick" or config.get("apiType") == "openai_images_generations"):
+        raise HTTPException(400, "对话渲染需要支持多图输入的图片编辑模型")
+    if chat and (style_reference or temp_assets):
+        raise HTTPException(400, "请按部件选择对话参考图")
+    if chat and (count not in (1, 2) or not prompt.strip() or len(prompt) > 4000):
+        raise HTTPException(400, "请输入 1 至 4000 字的要求，选择 1 或 2 张效果图")
+    parent = render_db.get_task(parent_id) if chat and parent_id else None
+    if parent_id and not parent:
+        raise HTTPException(404, "上一版任务已不存在，请新建对话")
+    previous = None
+    if parent:
+        if line_art or source_dxf:
+            raise HTTPException(400, "更换结构线稿请新建对话")
+        source_type, source_side = parent["sourceType"], parent["sourceSide"]
+        source_task_id = parent.get("sourceTaskId", "")
+        line_info = next((f for f in parent["files"] if f.get("role") == "line_art"), None)
+        if not line_info or not os.path.isfile(line_info.get("filePath", "")):
+            raise HTTPException(409, "原始线稿已失效，请重新上传")
+        if parent_index >= 0:
+            images = parent.get("images") or []
+            if parent_index >= len(images) or not os.path.isfile(images[parent_index].get("filePath") or ""):
+                raise HTTPException(409, "该版效果图未保存到本地，无法继续编辑，请从原线稿生成")
+            path = images[parent_index]["filePath"]
+            previous = {"role": "previous", "filePath": path, "mimeType": _guess_mime(path),
+                        "originalName": "previous.png", "url": images[parent_index]["src"]}
+    elif line_art:
+        line_info = await save_upload_info(line_art, "line_art", "temp")
+    else:
+        raise HTTPException(400, "请先选择结构线稿")
     style_info = await save_upload_info(style_reference, "style_reference", "temp") if style_reference else None
-    dxf_info = None
+    dxf_info = next((f for f in parent["files"] if f.get("role") == "source_dxf"), None) if parent else None
     if source_dxf:
         dxf_content = await source_dxf.read()
         if not dxf_content:
@@ -204,13 +236,15 @@ async def create_render_task_request(
     all_asset_ids = list(dict.fromkeys(selected_asset_ids + list(bound_asset_roles)))
     for asset_id in all_asset_ids:
         asset = render_db.get_asset(asset_id)
+        if chat and (not asset or not os.path.isfile(asset.get("filePath", ""))):
+            raise HTTPException(409, "选中的素材已不可用，请移除后重选")
         if asset:
             target_role = bound_asset_roles.get(asset_id) or _role_for_category(asset.get("category", ""))
             library_assets.append({
                 **asset,
                 "role": "reference",
                 "targetRole": target_role,
-                "category": _role_label(target_role),
+                "category": asset.get("category") if chat else _role_label(target_role),
                 "assetId": asset["id"],
                 "mimeType": _guess_mime(asset.get("filePath", "")),
                 "originalName": asset.get("name", "asset"),
@@ -222,16 +256,35 @@ async def create_render_task_request(
             temp_infos.append(await save_upload_info(upload, "temp_asset", "temp", category=f"临时配件{index + 1}"))
 
     bound_upload_infos: list[dict] = []
+    ordered_refs = {f"asset:{item['assetId']}": item for item in library_assets}
+    if parent:
+        # A client may reuse only references belonging to the selected turn, never arbitrary paths.
+        available = {f["id"]: f for f in parent["files"] if f.get("id") and
+                     f.get("role") in ("component_reference", "temp_asset", "style_reference")}
+        for role, binding in normalized_bindings.items():
+            spec = (reference_bindings or {}).get(role, {})
+            ids = spec.get("reuseIds", []) if isinstance(spec, dict) else []
+            if not isinstance(ids, list):
+                raise HTTPException(400, "临时参考图列表无效")
+            for file_id in ids:
+                item = available.pop(str(file_id), None)
+                if not item or not os.path.isfile(item.get("filePath", "")):
+                    raise HTTPException(409, "上次的临时参考图已失效，请重新选择")
+                info = {**item, "targetRole": role, "role": "component_reference", "category": _role_label(role)}
+                binding["files"].append(info)
+                bound_upload_infos.append(info)
+                ordered_refs[f"stored:{file_id}"] = info
     for role, uploads in (reference_uploads or {}).items():
         if role not in normalized_bindings:
             continue
-        for upload in uploads or []:
+        for index, upload in enumerate(uploads or []):
             if not upload or not upload.filename:
                 continue
             info = await save_upload_info(upload, "component_reference", "temp", category=_role_label(role))
             info["targetRole"] = role
             bound_upload_infos.append(info)
             normalized_bindings[role]["files"].append(info)
+            ordered_refs[f"new:{role}:{index}"] = info
 
     if style_info:
         style_info["targetRole"] = "panel"
@@ -248,12 +301,31 @@ async def create_render_task_request(
     normalized_mode = render_mode if render_mode in {"quick", "precise"} else "quick"
     resolved_size = _resolve_render_size(normalized_mode, size)
     effective_prompt = _effective_prompt(prompt, normalized_mode)
+    chat_info = None
+    if chat:
+        # Multipart groups uploads by role, while users refer to the displayed image numbers.
+        if reference_order and (len(reference_order) != len(ordered_refs) or set(reference_order) != set(ordered_refs)):
+            raise HTTPException(400, "参考图顺序已变化，请检查后重新提交")
+        references = [ordered_refs[k] for k in reference_order] if reference_order else list(ordered_refs.values())
+        chat_info = {"message": prompt.strip(), "parentId": parent_id, "imageIndex": parent_index,
+                     "references": [r.get("assetId") or r["id"] for r in references],
+                     "threadId": ((parent.get("chat") or {}).get("threadId") or parent_id) if parent else ""}
+        labels = ["图1：结构线稿，门框覆盖门扇线条，保持门框、分区、比例与开向。"]
+        if previous:
+            labels.append("图2：用户选中的上一版效果。只修改本轮要求的部分，其他外观和构图保持不变。")
+        for ref in references:
+            label = {"panel": "门扇", "frame": "门框", "trim": "门套", "glass": "玻璃", "hardware": "五金"}[ref["targetRole"]]
+            name = ref.get("name") or ref["originalName"]
+            labels.append(f"图{len(labels)+1}：{ref['category']}「{name}」，只参考{label}区域。")
+        effective_prompt = "\n".join(labels) + "\n本轮要求：" + effective_prompt
+    output_count = count if chat else OUTPUT_IMAGE_COUNT
     task = render_db.create_task({
         "modelConfigId": model_config_id,
         "modelConfigSnapshot": _config_snapshot(config),
         "prompt": effective_prompt,
         "size": resolved_size,
-        "count": OUTPUT_IMAGE_COUNT,
+        "chat": chat_info,
+        "count": output_count,
         "selectedAssetIds": selected_asset_ids,
         "files": [line_info] + ([dxf_info] if dxf_info else []) + ([style_info] if style_info else []) + temp_infos + bound_upload_infos,
         "renderMode": normalized_mode,
@@ -267,11 +339,12 @@ async def create_render_task_request(
         config=config,
         prompt=effective_prompt,
         size=resolved_size,
-        count=OUTPUT_IMAGE_COUNT,
+        count=output_count,
         line_art=line_info,
-        style_reference=style_info,
-        assets=library_assets,
-        temp_assets=bound_upload_infos + temp_infos,
+        style_reference=previous or style_info,
+        assets=references if chat else library_assets,
+        temp_assets=[] if chat else bound_upload_infos + temp_infos,
+        labeled_prompt=chat,
     )
     return task, provider_request
 
@@ -317,7 +390,9 @@ def execute_render_task(task_id: str, provider_request: RenderProviderRequest) -
     render_db.update_task(task_id, {"status": "running", "startedAt": utc_now_iso()})
     try:
         response = get_provider(provider_request.config.get("provider")).render(provider_request)
-        images = _persist_results(task_id, response.get("images", []))
+        images = _persist_results(task_id, response.get("images", []), provider_request.count)
+        if not images:
+            raise ProviderError("模型未返回效果图，请检查模型和参考图")
         return render_db.update_task(task_id, {
             "status": "completed",
             "images": images,
@@ -671,9 +746,9 @@ def _decode_dxf(content: bytes) -> str:
         return content.decode("gb18030", errors="ignore")
 
 
-def _persist_results(task_id: str, images: list[dict]) -> list[dict]:
+def _persist_results(task_id: str, images: list[dict], count: int = OUTPUT_IMAGE_COUNT) -> list[dict]:
     results = []
-    for index, image in enumerate((images or [])[:OUTPUT_IMAGE_COUNT]):
+    for index, image in enumerate((images or [])[:count]):
         image_type = image.get("type")
         src = image.get("src", "")
         file_path = ""

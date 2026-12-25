@@ -101,7 +101,11 @@ def delete_asset(asset_id: str, current_user: dict = Depends(get_current_user)):
 @render_router.post("/api/render/tasks")
 async def create_render_task(
     background_tasks: BackgroundTasks,
-    lineArt: UploadFile = File(...),
+    lineArt: UploadFile | None = File(None),
+    chat: bool = Form(False),
+    parentTaskId: str = Form(""),
+    parentImageIndex: int = Form(-1),
+    referenceOrder: str = Form("[]"),
     styleReference: UploadFile | None = File(None),
     tempAssets: list[UploadFile] | None = File(None),
     modelConfigId: str = Form(...),
@@ -147,6 +151,10 @@ async def create_render_task(
             },
             segmentation_id=segmentationId,
             source_dxf=sourceDxf,
+            chat=chat,
+            parent_id=parentTaskId,
+            parent_index=parentImageIndex,
+            reference_order=_parse_string_list(referenceOrder),
         )
         executor = execute_precise_render_task if task.get("renderMode") == "precise" else execute_render_task
         background_tasks.add_task(executor, task["id"], provider_request)

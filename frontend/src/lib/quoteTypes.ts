@@ -134,6 +134,10 @@ export interface QuoteListResponse {
 }
 
 export interface AiConfig {
+  speechUrl?: string;
+  speechModel?: string;
+  speechKey?: string;
+  hasSpeechKey?: boolean;
   baseUrl: string;
   endpointPath: string;
   apiKey?: string;

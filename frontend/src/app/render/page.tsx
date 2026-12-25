@@ -1,10 +1,12 @@
 "use client";
 
 import { ClipboardEvent, useEffect, useMemo, useRef, useState } from "react";
-import { ImagePlus, Trash2 } from "lucide-react";
+import { ImagePlus, Trash2, X } from "lucide-react";
+import RenderChat from "@/components/RenderChat";
+import "./chat.css";
 import dynamic from "next/dynamic";
 import TaskProjectCombobox from "@/components/TaskProjectCombobox";
-import { downloadFileFromUrl, getTasks } from "@/lib/api";
+import { downloadFileFromUrl, getTask, getTasks } from "@/lib/api";
 import type { TaskItem } from "@/lib/types";
 import {
   RENDER_CATEGORIES,
@@ -37,7 +39,7 @@ import { clipboardImageFiles, isClipboardTextTarget } from "@/lib/clipboardImage
 
 const DEFAULT_PROMPT = "基于图纸生成清晰、真实的门类产品效果图。严格保持门型结构、比例和部件位置，以参考款式图为整体风格参考，配件素材仅用于对应部件、材质、颜色和细节。最终成图不显示 CAD 线稿、尺寸线、文字、标注箭头或辅助轮廓，玻璃和五金位于门扇表面上方，接缝表现为真实窄黑缝。";
 const ASSET_PAGE_SIZE = 24;
-const TASK_LIST_LIMIT = 20;
+const TASK_LIST_LIMIT = 100;
 const REFERENCE_ROLE_OPTIONS: Array<{ role: RenderReferenceRole; label: string; description: string; required?: boolean }> = [
   { role: "panel", label: "门扇款式", description: "控制门扇内部款式、颜色和质感", required: true },
   { role: "trim", label: "门套款式", description: "控制门套的造型与材质" },
@@ -106,6 +108,7 @@ function buildRenderPrompt(prompt: string, guidance: string) {
 }
 
 export default function RenderPage() {
+  const [dialog, setDialog] = useState<"settings" | "source" | "advanced" | null>(null);
   const [configs, setConfigs] = useState<RenderModelConfig[]>([]);
   const [selectedConfigId, setSelectedConfigId] = useState("");
   const [configForm, setConfigForm] = useState<ModelConfigInput>(EMPTY_CONFIG);
@@ -176,7 +179,22 @@ export default function RenderPage() {
         setSelectedConfigId(defaultConfig?.id || "");
         setEditingConfigId(defaultConfig?.id || "");
         if (defaultConfig) setConfigForm(formFromConfig(defaultConfig));
-        setActiveTask(nextTasks[0] || null);
+        const linkedId = new URLSearchParams(location.search).get("taskId");
+        if (linkedId) {
+          setLineArtBusy(true);
+          setLineArtSource("task");
+          setSelectedDrawingTaskId(linkedId);
+          try {
+            const [item, extraction] = await Promise.all([getTask(linkedId), extractTaskLineArt(linkedId)]);
+            if (cancelled) return;
+            setDrawingTasks(current => [item, ...current.filter(t => t.id !== item.id)]);
+            setLineArtExtraction(extraction);
+          } catch {
+            if (!cancelled) setMessage("关联图纸读取失败，请重新选择线稿");
+          } finally {
+            if (!cancelled) setLineArtBusy(false);
+          }
+        }
         try {
           const initialAssets = await listRenderAssets({ category: "门扇款式", limit: ASSET_PAGE_SIZE }, controller.signal);
           if (cancelled || assetRequestId.current !== 0) return;
@@ -363,7 +381,7 @@ export default function RenderPage() {
     setConfigs(nextConfigs);
     setSelectedConfigId(saved.id);
     setEditingConfigId(saved.id);
-    setConfigForm({ ...formFromConfig(saved), apiKey: apiKeyDraft });
+    setConfigForm(formFromConfig(saved));
     if (!options.silent) setMessage(`模型配置已保存：${saved.model}，API Key ${apiKeyDraft || saved.hasApiKey ? "已保存" : "未填写"}`);
     return saved;
   }
@@ -784,14 +802,28 @@ export default function RenderPage() {
   }
 
   return (
-    <div className="space-y-4">
-      <header className="flex items-start justify-between gap-4">
-        <div>
-          <h1 className="text-[18px] font-semibold text-[#1C1C1E]">效果渲染</h1>
-          <p className="mt-1 text-[12px] text-[#8E8E93]">线稿图、参考款式图、素材库配件和模型配置全部通过后端统一管理。</p>
-        </div>
-        {message && <span className="max-w-[520px] rounded-full bg-[#007AFF]/10 px-3 py-1 text-[12px] font-medium text-[#007AFF]">{message}</span>}
-      </header>
+    <div className="render-workspace">
+      <RenderChat
+        dialog={dialog} configs={configs} configId={selectedConfigId} selectConfig={handleSelectConfig}
+        tasks={tasks} setTasks={setTasks} preview={(src,title) => setPreviewImage({ src, title })}
+        open={(target, source) => {
+          setMessage("");
+          if (target === "settings") setModelConfigOpen(true);
+          if (source && source !== lineArtSource) { setLineArtSource(source); setLineArtExtraction(null); }
+          setDialog(target);
+        }}
+        message={message} dismiss={() => setMessage("")}
+        drawing={lineArtSource === "task" && lineArtExtraction ? drawingTasks.find(t => t.id === selectedDrawingTaskId) : undefined}
+        source={{ type: lineArtSource, side: selectedLineArtSide, dxf: dxfFile, busy: lineArtBusy,
+          file: lineArtSource === "direct" ? lineArt : null,
+          url: lineArtSource !== "direct" ? lineArtExtraction?.[selectedLineArtSide]?.url : undefined,
+          resolve: selectedLineArtFile,
+          set: file => {
+            setLineArtSource("direct"); receiveDirectLineArt(file); setMessage("");
+            setOrderSheet(null); setDxfFile(null); setSelectedDrawingTaskId("");
+            if (location.search.includes("taskId=")) window.history.replaceState(null, "", "/render");
+          } }}
+      />
       {errorDialog && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 px-4">
           <div className="w-full max-w-xl rounded-2xl bg-white p-5 shadow-xl">
@@ -851,7 +883,14 @@ export default function RenderPage() {
         </div>
       )}
 
-      <section className="rounded-2xl border border-[#E5E5EA]/60 bg-white p-4">
+      {dialog && <div className="rc-overlay" onMouseDown={e => { if (e.target === e.currentTarget && !lineArtBusy) setDialog(null); }}>
+      <div role="dialog" aria-modal="true" className="rc-options space-y-4" aria-label="渲染设置">
+        <div className="rc-options-title">
+          <strong>{dialog === "settings" ? "模型设置" : dialog === "source" ? "结构线稿" : "专业工具与历史记录"}</strong>
+          <button type="button" disabled={lineArtBusy} aria-label="关闭设置" onClick={() => setDialog(null)}><X size={19}/></button>
+        </div>
+        {message && <p role="status" className="text-sm break-all text-blue-700">{message}</p>}
+      {dialog !== "source" && <section className="rounded-2xl border border-[#E5E5EA]/60 bg-white p-4">
         <div className="mb-3 flex items-center justify-between">
           <button type="button" onClick={() => setModelConfigOpen((value) => !value)} className="text-left">
             <h2 className="text-[15px] font-semibold text-[#1C1C1E]">{modelConfigOpen ? "▼" : "▶"} 模型配置</h2>
@@ -888,9 +927,9 @@ export default function RenderPage() {
             </span>
           ))}
         </div>}
-      </section>
+      </section>}
 
-      <section aria-label="图纸上传" tabIndex={0} onPaste={pasteSourceImage} className="rounded-lg border border-[#E5E5EA]/60 bg-white p-4 outline-none focus-within:border-[#007AFF]/40">
+      {dialog !== "settings" && <section aria-label="图纸上传" tabIndex={0} onPaste={pasteSourceImage} className="rounded-lg border border-[#E5E5EA]/60 bg-white p-4 outline-none focus-within:border-[#007AFF]/40">
         <div className="mb-3 flex flex-wrap items-center gap-2">
           <div className="mr-2">
             <h2 className="text-[15px] font-semibold text-[#1C1C1E]">图纸 / 线稿 *</h2>
@@ -953,8 +992,9 @@ export default function RenderPage() {
             </div>
           </div>
         )}
-      </section>
-
+      </section>}
+      {dialog === "source" && <button className="ui-button ui-button--primary" disabled={lineArtBusy || !(lineArtSource === "direct" ? lineArt : lineArtExtraction)} onClick={() => {setMessage(""); setDialog(null);}}>使用线稿</button>}
+      {dialog === "advanced" && <>
       <section
         aria-label="参考素材"
         tabIndex={0}
@@ -1208,7 +1248,8 @@ export default function RenderPage() {
           </div>
         </div>
       </section>
-
+      </>}
+      </div></div>}
     </div>
   );
 }

@@ -147,6 +147,9 @@ class AiConfigUpdate(BaseModel):
     baseUrl: str = ""
     endpointPath: str = "/chat/completions"
     apiKey: str = ""
+    speechUrl: str = ""
+    speechModel: str = ""
+    speechKey: str = ""
     model: str = ""
     prompt: str = ""
 
@@ -157,6 +160,9 @@ class AiConfigResponse(BaseModel):
     baseUrl: str = ""
     endpointPath: str = "/chat/completions"
     hasApiKey: bool = False
+    speechUrl: str = ""
+    speechModel: str = ""
+    hasSpeechKey: bool = False
     model: str = ""
     prompt: str = ""
     updatedAt: str = ""

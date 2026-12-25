@@ -2,7 +2,7 @@ import type { DoorFormData } from "./types";
 
 type RuleData = Pick<DoorFormData, "sel_hys" | "sel_nk" | "has_outer" | "has_inner" | "overlap_front_lr" | "overlap_front_top" | "overlap_back_lr" | "overlap_back_top" | "trim_auto_fields" | "trim_manual_fields">;
 
-function activeSides(data: RuleData) {
+export function activeSides(data: RuleData) {
   const detachable = data.sel_hys.trim() === "可拆卸合页";
   return { front: detachable && data.sel_nk.includes("外开") && data.has_outer,
     back: detachable && (data.sel_nk === "内外开" || data.sel_nk.includes("内开")) && data.has_inner };

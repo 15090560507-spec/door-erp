@@ -211,6 +211,7 @@ class RenderDatabase:
             "modelConfigId": data.get("modelConfigId"),
             "modelConfigSnapshot": data.get("modelConfigSnapshot", {}),
             "prompt": data.get("prompt", ""),
+            "chat": data.get("chat"),
             "size": data.get("size", "original"),
             "count": int(data.get("count", 1) or 1),
             "files": data.get("files", []),

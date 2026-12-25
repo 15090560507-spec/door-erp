@@ -59,6 +59,9 @@ export default function AiConfigModal({ open, onClose }: Props) {
         baseUrl: config.baseUrl,
         endpointPath: config.endpointPath,
         apiKey: config.apiKey,
+        speechUrl: config.speechUrl?.trim(),
+        speechModel: config.speechModel?.trim(),
+        speechKey: config.speechKey?.trim(),
         model: config.model,
         prompt: config.prompt,
       });
@@ -83,7 +86,7 @@ export default function AiConfigModal({ open, onClose }: Props) {
         <div className="ui-dialog__header">
           <div>
             <h3 className="ui-dialog__title">AI 模型配置</h3>
-            <p className="ui-dialog__description">配置报价识别所使用的模型连接与提示词。</p>
+            <p className="ui-dialog__description">报价识别与图纸开单共用模型连接，提示词只用于报价。</p>
           </div>
           <button onClick={onClose} disabled={saving} className="ui-dialog__close" aria-label="关闭">
             <X size={18} />
@@ -146,6 +149,22 @@ export default function AiConfigModal({ open, onClose }: Props) {
               className="mt-1 w-full resize-y border border-[#D7D7DE] px-3 py-2 text-sm focus:border-[#007AFF] focus:outline-none"
             />
           </label>
+          <details className="border-t border-[#E5E5EA] pt-3">
+            <summary className="cursor-pointer text-sm font-semibold">语音转写（可选）</summary>
+            {([
+              ["speechUrl", "转写接口完整地址", "https://…/v1/audio/transcriptions"],
+              ["speechModel", "转写模型名", "语音服务商提供的模型名"],
+              ["speechKey", "转写 API Key", config.hasSpeechKey ? "密钥已保存，留空不修改" : "语音服务商提供的独立密钥"],
+            ] as const).map(([key, label, placeholder]) => (
+              <label key={key} className="mt-3 block text-[13px] font-medium text-[#62626B]">
+                {label}
+                <input type={key === "speechKey" ? "password" : "text"} autoComplete="off"
+                  value={config[key] ?? ""} placeholder={placeholder}
+                  onChange={e => setConfig({ ...config, [key]: e.target.value })}
+                  className="mt-1 w-full border border-[#D7D7DE] px-3 py-2 text-sm focus:border-[#007AFF] focus:outline-none" />
+              </label>
+            ))}
+          </details>
           </fieldset>
         </div>
 
