@@ -1,8 +1,11 @@
 """Exercise AI review endpoints without sending any data outside the test process."""
+import base64
+import io
 import json
 from unittest.mock import AsyncMock
 
 import pytest
+from PIL import Image
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -51,6 +54,40 @@ def test_only_grounded_allowed_fields_are_proposed(intake):
     assert "secret" not in response.text
     provider.return_value = {"choices": [{"message": {"content": "not JSON"}}]}
     assert client.post("/api/door-intake/extract", json={"text": "右开"}).status_code == 502
+
+
+def test_short_answer_uses_context_but_requires_fresh_evidence(intake):
+    client, _, provider, _ = intake
+    result = {"fields": {"dh": {"value": 2400, "quote": "2400"}, "dw": {"value": 1800, "quote": "宽1800"}},
+              "reply": "收到高度。"}
+    provider.return_value = {"choices": [{"message": {"content": json.dumps(result)}}]}
+    payload = {"context": "宽1800，门框高多少？", "text": "2400"}
+    response = client.post("/api/door-intake/extract", json=payload).json()
+    assert [f["key"] for f in response["fields"]] == ["dh"]
+    assert response["reply"] == result["reply"]
+    assert json.loads(provider.call_args.kwargs["json"]["messages"][-1]["content"]) == payload
+
+
+def test_image_only_and_source_boundaries(intake):
+    client, _, provider, _ = intake
+    url = "/api/door-intake/extract"
+    buf = io.BytesIO()
+    Image.new("RGB", (12, 8)).save(buf, "PNG")
+    image = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+    for images in [[], ["https://example.invalid/picture"], ["data:image/png;base64,YWJj"]]:
+        assert client.post(url, json={"images": images, "context": "旧订单"}).status_code == 400
+    assert client.post(url, json={"images": [image] * 4}).status_code == 422
+    provider.assert_not_called()
+    result = {"fields": {
+        "dw": {"quote": "宽1800", "value": 1800, "image": 1},
+        "dh": {"quote": "高2400", "value": 2400, "image": 2},
+        "ys": {"quote": "灰色", "value": "灰色"},
+    }}
+    provider.return_value = {"choices": [{"message": {"content": json.dumps(result)}}]}
+    response = client.post(url, json={"images": [image]}).json()
+    assert [(f["key"], f["image"]) for f in response["fields"]] == [("dw", 1)]
+    parts = provider.call_args.kwargs["json"]["messages"][-1]["content"]
+    assert parts[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
 
 
 def test_consent_format_and_separate_speech_key(intake):

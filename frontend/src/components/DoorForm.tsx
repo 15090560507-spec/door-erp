@@ -12,6 +12,7 @@ import { loadDropdownOptions } from "@/lib/api";
 import { calculateDoorAreas, openingDimensions } from "@/lib/doorAreas";
 import { GLASS_LINE_STYLE_LABELS, panelGlassControlScope } from "@/lib/glassPatternControls";
 import DoorIntake, { type IntakeSource } from "@/components/DoorIntake";
+import { PartField, type ReferenceEditor } from "@/components/DoorReferences";
 import LubanRulerModal from "@/components/LubanRulerModal";
 import DiscPanelFields from "@/components/DiscPanelFields";
 import ReferencePatternField from "@/components/patterns/ReferencePatternField";
@@ -139,7 +140,8 @@ const Card = memo(function Card({ title, children }: { title: string; children: 
   );
 });
 
-const Combobox = memo(function Combobox({ field, label, value, options, onChange, required }: {
+const Combobox = memo(function Combobox({ field, label, value, options, onChange, required, editor }: {
+  editor?: ReferenceEditor;
   field?: keyof DoorFormData; label: string; value: string; options: string[]; onChange: (v: string) => void; required?: boolean;
 }) {
   const [open, setOpen] = useState(false);
@@ -165,7 +167,7 @@ const Combobox = memo(function Combobox({ field, label, value, options, onChange
     ? options.filter((o) => o.toLowerCase().includes(inputValue.toLowerCase()))
     : options;
 
-  return (
+  const control = (
     <div ref={wrapperRef} className="relative">
       <label className="block text-[13px] font-medium text-[#8E8E93] mb-0.5">
         {required && <span className="text-[#FF3B30] mr-0.5">*</span>}{label}
@@ -193,6 +195,9 @@ const Combobox = memo(function Combobox({ field, label, value, options, onChange
       )}
     </div>
   );
+  return editor && (field === "zmks" || field === "fmks" || field === "zmls")
+    ? <PartField editor={editor} part={field}>{control}</PartField>
+    : control;
 });
 
 const DoorForm = memo(function DoorForm({ intake, data, onChange, readOnly, children }: Props) {
@@ -683,7 +688,7 @@ const DoorForm = memo(function DoorForm({ intake, data, onChange, readOnly, chil
   const hardwareSection = (
         <Card title="五金锁具">
           <div className="grid grid-cols-2 gap-3">
-            <Combobox field="zmls" label="正面拉手" required value={data.zmls} options={o("HANDLES", HANDLES)} onChange={(v) => set("zmls", v)} />
+            <Combobox editor={intake?.references} field="zmls" label="正面拉手" required value={data.zmls} options={o("HANDLES", HANDLES)} onChange={(v) => set("zmls", v)} />
             <Combobox field="fmls" label="反面拉手" required value={data.fmls} options={o("HANDLES", HANDLES).filter((handle) => !frontOnlyHandles.has(handle))} onChange={(v) => set("fmls", v)} />
             <Combobox field="st_val" label="锁体类型" required value={data.st_val} options={o("LOCKS", LOCKS)} onChange={(v) => set("st_val", v)} />
             <Combobox field="fingerprint_lock" label="指纹锁" required value={data.fingerprint_lock} options={o("FINGERPRINT_LOCKS", FINGERPRINT_LOCKS)} onChange={(v) => set("fingerprint_lock", v)} />
@@ -869,8 +874,8 @@ const DoorForm = memo(function DoorForm({ intake, data, onChange, readOnly, chil
             <Combobox field="product_name" label="产品名称" required value={data.product_name} options={o("PRODUCT_NAMES", PRODUCT_NAMES)} onChange={v => onChange(withProductName(v))} />
             <Combobox field="material" label="材料" value={data.material} options={o("MATERIAL_THICKNESSES", MATERIAL_THICKNESSES)} onChange={(v) => set("material", v)} />
             {!isSimpleProduct && <>
-              <Combobox field="zmks" label="正面款式" required value={data.zmks} options={o("DOOR_STYLES", DOOR_STYLES)} onChange={(v) => set("zmks", v)} />
-              <Combobox field="fmks" label="反面款式" required value={data.fmks} options={o("DOOR_STYLES", DOOR_STYLES)} onChange={(v) => set("fmks", v)} />
+              <Combobox editor={intake?.references} field="zmks" label="正面款式" required value={data.zmks} options={o("DOOR_STYLES", DOOR_STYLES)} onChange={(v) => set("zmks", v)} />
+              <Combobox editor={intake?.references} field="fmks" label="反面款式" required value={data.fmks} options={o("DOOR_STYLES", DOOR_STYLES)} onChange={(v) => set("fmks", v)} />
               <Combobox field="ys" label="颜色" required value={data.ys} options={o("COLOR_PRESETS", COLOR_PRESETS)} onChange={(v) => set("ys", v)} />
               <Combobox field="mshd"
                 label="门扇厚度(mm)"

@@ -117,8 +117,8 @@ export default function IntakeAudio({ disabled, onText, onBusy }: {
     }
   }
 
-  return <div className="space-y-2">
-    <div className="flex flex-wrap items-center gap-2">
+  return <div className="min-w-0 max-w-full space-y-1">
+    <div className="flex flex-wrap items-center gap-1">
       {phase === "recording" ?
         <button type="button" className="ui-button ui-button--secondary !text-red-700" onClick={() => recorder.current?.stop()}>
           <Square size={15} />停止录音 {Math.floor(seconds/60)}:{String(seconds%60).padStart(2,"0")}
@@ -129,11 +129,13 @@ export default function IntakeAudio({ disabled, onText, onBusy }: {
             <AudioLines size={16}/>{phase === "uploading" ? "转写中…" : "同意上传并转写"}
           </button>
         </> : <>
-          <button type="button" className="ui-button ui-button--secondary" disabled={busy} onClick={record}>
-            <Mic size={16}/>{phase === "opening" ? "等待麦克风…" : "开始录音"}
+          <button type="button" className="rounded-md p-2 text-zinc-700 hover:bg-zinc-100" disabled={busy}
+            title="开始录音（最多 30 分钟）" aria-label="开始录音" onClick={record}>
+            <Mic size={19}/>{phase === "opening" && "等待麦克风…"}
           </button>
-          <button type="button" className="ui-button ui-button--secondary" disabled={busy} onClick={() => fileInput.current?.click()}>
-            <FileAudio size={16}/>选择录音
+          <button type="button" className="rounded-md p-2 text-zinc-700 hover:bg-zinc-100" disabled={busy}
+            title="选择录音（最大 20 MB）" aria-label="选择录音" onClick={() => fileInput.current?.click()}>
+            <FileAudio size={19}/>
           </button>
           <input type="file" hidden ref={fileInput} accept=".wav,.mp3,.mp4,.m4a,.webm,.ogg,.flac" onChange={e => {
             const file = e.target.files?.[0];
@@ -141,7 +143,6 @@ export default function IntakeAudio({ disabled, onText, onBusy }: {
             e.target.value = "";
           }}/>
         </>}
-      <span className="text-xs text-zinc-500">单次录音 30 分钟以内 · 最大 20 MB</span>
     </div>
     {error && <p role="alert" className="text-red-700">{error}</p>}
   </div>;

@@ -31,6 +31,7 @@ import { previewFingerprint } from "@/lib/liveCadPreview";
 import TaskCard from "@/components/TaskCard";
 import StatusBadge from "@/components/StatusBadge";
 import ClipboardUpload from "@/components/ClipboardUpload";
+import { PhotoList, parts, readPhotos, type Photo } from "@/components/DoorReferences";
 import { Thumbnail } from "@/components/ImageModal";
 import { TaskListSkeleton } from "@/components/Skeleton";
 import DropdownOptionsManager from "@/components/DropdownOptionsManager";
@@ -103,7 +104,13 @@ export default function DashboardPage() {
   const [taskLoading, setTaskLoading] = useState(false);
   const [formData, setFormData] = useState<DoorFormData>(DEFAULT_FORM_DATA);
   const [refText, setRefText] = useState("");
-  const [refImages, setRefImages] = useState<string[]>([]);
+  const [photos, setPhotos] = useState<Photo[]>([]);
+  const refImages = useMemo(() => photos.map(p => p.b64), [photos]);
+  // Keep role metadata beside the form, never in the binary image array.
+  const orderData = useMemo<DoorFormData>(() => {
+    if (!formData.ref_image_roles && !photos.some(p => p.part !== "other")) return formData;
+    return { ...formData, ref_image_roles: photos.map(p => p.part) };
+  }, [photos, formData]);
   const [uploadImgB64, setUploadImgB64] = useState<string | null>(null);
   const [reviewFeedback, setReviewFeedback] = useState("");
   const [cadBlob, setCadBlob] = useState<Blob | null>(null);
@@ -157,8 +164,8 @@ export default function DashboardPage() {
   }, []);
 
   const currentEditSnapshot = useMemo(
-    () => drawingEditSnapshot(formData, refText, refImages),
-    [formData, refImages, refText],
+    () => drawingEditSnapshot(orderData, refText, refImages),
+    [orderData, refImages, refText],
   );
   const hasUnsavedChanges = Boolean(
     ((activeTaskId && activeTask && savedEditSnapshot) || activeModule === "图纸信息录入") &&
@@ -175,7 +182,7 @@ export default function DashboardPage() {
     const restored = JSON.parse(snapshot);
     setFormData({ ...DEFAULT_FORM_DATA, ...restored.data });
     setRefText(restored.refText);
-    setRefImages(restored.refImages);
+    setPhotos(readPhotos(restored.refImages, restored.data));
   });
   const dismissValidation = () => {
     setValidationError(null);
@@ -293,7 +300,7 @@ export default function DashboardPage() {
       if (activeModule === "图纸信息录入") setFormData({ ...DEFAULT_FORM_DATA });
       setTaskLoading(false);
       setRefText("");
-      setRefImages([]);
+      setPhotos([]);
       setUploadImgB64(null);
       setReviewFeedback("");
       setCadBlob(null);
@@ -344,7 +351,7 @@ export default function DashboardPage() {
         setSavedAt("");
         setFormData(loadedFormData);
         setRefText(loadedRefText);
-        setRefImages(loadedRefImages);
+        setPhotos(readPhotos(loadedRefImages, loadedFormData));
         setSavedEditSnapshot(drawingEditSnapshot(loadedFormData, loadedRefText, loadedRefImages));
         setUploadImgB64(t.drawing_img_b64 || null);
         setReviewFeedback(t.review_feedback || "");
@@ -377,7 +384,7 @@ export default function DashboardPage() {
     setEntryTaskId(null);
     setFormData({ ...DEFAULT_FORM_DATA });
     setRefText("");
-    setRefImages([]);
+    setPhotos([]);
     setUploadImgB64(null);
     setReviewFeedback("");
     setCadBlob(null);
@@ -489,7 +496,7 @@ export default function DashboardPage() {
       return null;
     }
     const taskId = activeTaskId || entryTaskId;
-    const payload = { params: formData, ref_text: refText, ref_images: refImages };
+    const payload = { params: orderData, ref_text: refText, ref_images: refImages };
     const snapshot = currentEditSnapshot;
     setSubmitting(true);
     const saving = (async () => {
@@ -662,8 +669,10 @@ export default function DashboardPage() {
       setValidationError(validation);
       return;
     }
-    if (!refImages.length) {
-      setQuickRenderError("请先在“参考图上传”中上传至少一张参考图");
+    const front = photos.filter(p => p.part === "zmks" || p.part === "other");
+    const hardware = photos.filter(p => p.part === "zmls");
+    if (!front.length && !hardware.length) {
+      setQuickRenderError("请先在正面款式或正面拉手旁添加参考图");
       return;
     }
     renderLookup.current++;
@@ -683,7 +692,8 @@ export default function DashboardPage() {
         .sort((a, b) => String(b.updatedAt || b.createdAt || "").localeCompare(String(a.updatedAt || a.createdAt || "")))[0];
       if (!config) throw new Error("没有可用的效果渲染模型，请先在效果渲染页面配置并启用模型");
       const lineArt = await lineArtViewToFile(extraction.front, `${taskId}-front-line-art.png`);
-      const references = refImages.map(base64ImageToFile);
+      const panelFiles = front.map((p, i) => base64ImageToFile(p.b64, i));
+      const handleFiles = hardware.map((p, i) => base64ImageToFile(p.b64, front.length + i));
       const task = await createRenderTask({
         modelConfigId: config.id,
         prompt: QUICK_RENDER_PROMPT,
@@ -697,8 +707,8 @@ export default function DashboardPage() {
         sourceType: "task",
         sourceSide: "front",
         sourceTaskId: taskId,
-        referenceBindings: { panel: { assetIds: [] } },
-        referenceFiles: { panel: references },
+        referenceBindings: { panel: { assetIds: [] }, hardware: { assetIds: [] } },
+        referenceFiles: { panel: panelFiles, hardware: handleFiles },
       });
       setQuickRenderTask(task);
       if (task.status === "completed") {
@@ -720,7 +730,7 @@ export default function DashboardPage() {
       await updateTask(activeTaskId, {
         drawing_img_b64: uploadImgB64,
         status: "待初审",
-        params: formData,
+        params: orderData,
         ref_text: refText,
         ref_images: refImages,
       });
@@ -790,7 +800,7 @@ export default function DashboardPage() {
     setSavedAt("");
     setFormData({ ...DEFAULT_FORM_DATA });
     setRefText("");
-    setRefImages([]);
+    setPhotos([]);
     setUploadImgB64(null);
     setReviewFeedback("");
     setCadBlob(null);
@@ -814,24 +824,7 @@ export default function DashboardPage() {
     setPage(0);
   };
 
-  const references = (
-    <>
-      <ClipboardUpload onImages={setRefImages} images={refImages} className="lg:max-h-60 lg:flex-1" />
-      {refImages.length > 0 && (
-        <div className="mt-3 flex flex-wrap gap-2">
-          {refImages.map((img, idx) => (
-            <div key={idx} className="relative group">
-              <Thumbnail b64={img} width={120} />
-              <button type="button" aria-label={`删除参考图 ${idx + 1}`}
-                onClick={() => setRefImages(refImages.filter((_, i) => i !== idx))}
-                className="absolute top-0.5 right-0.5 w-5 h-5 rounded-full bg-red-500 text-white text-xs transition-opacity md:opacity-0 group-hover:opacity-100 focus:opacity-100"
-              >x</button>
-            </div>
-          ))}
-        </div>
-      )}
-    </>
-  );
+  const references = { photos, update: setPhotos };
   const intake = { checksRef: showFormChecks, text: refText, onTextChange: setRefText, references };
 
   const drawingActions = (
@@ -870,7 +863,7 @@ export default function DashboardPage() {
                         setSavedEditSnapshot(null);
                         setSavedAt("");
                         setFormData({ ...DEFAULT_FORM_DATA });
-                        setRefText(""); setRefImages([]);
+                        setRefText(""); setPhotos([]);
                         setCadPreviewSvg(null); setCadBlob(null); setCadBlobFingerprint("");
                         setQuickRenderTask(null); setQuickRenderError("");
                       }}
@@ -1075,7 +1068,8 @@ export default function DashboardPage() {
                   rows={3}
                   className="w-full px-3 py-2 text-sm rounded-md bg-[#FAFAFC] border border-[#C7C7CC] outline-none resize-none focus:border-[#007AFF] focus:bg-white"
                 />
-                {references}
+                <ClipboardUpload onImage={b64 => setPhotos(prev => [...prev, { part: "other", b64 }])} />
+                <PhotoList editor={references}/>
                 <p className="text-[12px] text-[#8E8E93]">修改后点击上方“保存修改”。</p>
               </div>
             </details>
@@ -1131,8 +1125,11 @@ export default function DashboardPage() {
                     <details className="mt-3">
                       <summary className="text-[#007AFF] text-sm cursor-pointer">查看参考图 ({activeTask.ref_images.length}张)</summary>
                       <div className="mt-2 flex flex-wrap gap-2">
-                        {activeTask.ref_images.map((img: string, idx: number) => (
-                          <Thumbnail key={idx} b64={img} width={150} />
+                        {readPhotos(activeTask.ref_images, activeTask.params).map(({ b64, part }, idx) => (
+                          <figure key={idx}>
+                            <Thumbnail b64={b64} width={150} />
+                            <figcaption className="text-xs">{part === "other" ? "通用参考图" : parts[part]}</figcaption>
+                          </figure>
                         ))}
                       </div>
                     </details>

@@ -2,19 +2,19 @@
 
 import { useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { Sparkles } from "lucide-react";
-import { api } from "@/lib/api";
 import { inspectDoor } from "@/lib/doorChecks";
 import { DEFAULT_FORM_DATA, type DoorFormData } from "@/lib/types";
-import IntakeAudio from "./IntakeAudio";
+import DoorChat from "./DoorChat";
+import { PhotoList, type ReferenceEditor } from "./DoorReferences";
 
 type Key = keyof DoorFormData;
-type Candidate = { key: Key; value: string | number | boolean; label: string; quote: string };
-type Result = { fields: Candidate[]; questions: string[] };
+type Candidate = { key: Key; value: string | number | boolean; label: string; quote: string; image?: number; turn?: number };
+export type IntakeResult = { fields: Candidate[]; questions: string[]; reply?: string };
 export type IntakeSource = {
   checksRef: React.Ref<() => void>;
   text: string;
   onTextChange: (text: string) => void;
-  references: React.ReactNode;
+  references: ReferenceEditor;
 };
 type Props = IntakeSource & {
   data: DoorFormData;
@@ -29,19 +29,14 @@ function display(value: unknown) {
 
 export default function DoorIntake({ checksRef, data, prepare, onChange, text, onTextChange, references }: Props) {
   const root = useRef<HTMLElement>(null);
-  const [conversation, setConversation] = useState(false);
-  const [audioBusy, setAudioBusy] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [review, setReview] = useState<Result | null>(null);
+  const [review, setReview] = useState<IntakeResult | null>(null);
+  const [confirmed, setConfirmed] = useState<Partial<DoorFormData>>({});
   const [excluded, setExcluded] = useState<Key[]>([]);
   const [checked, setChecked] = useState(false);
   useImperativeHandle(checksRef, () => () => setChecked(true), []);
   const [change, setChange] = useState<{ after: DoorFormData; keys: Key[] } | null>(null);
-  const [questions, setQuestions] = useState<string[]>([]);
   const [notice, setNotice] = useState("");
-  const pending = useRef<AbortController | null>(null);
-  useEffect(() => () => pending.current?.abort(), []);
 
   const issues = useMemo(() => checked ? inspectDoor(data) : [], [checked, data]);
   const fields = review?.fields.filter(f => !excluded.includes(f.key)) ?? [];
@@ -49,9 +44,10 @@ export default function DoorIntake({ checksRef, data, prepare, onChange, text, o
   const proposed = fields.length ? prepare(patch) : data;
   const changed = (Object.keys(proposed) as Key[]).filter(k => proposed[k] !== data[k] && !k.startsWith("trim_auto") && !k.startsWith("trim_manual"));
   const linked = changed.filter(key => !Object.hasOwn(patch, key));
-  const reviewIssues = review ? inspectDoor(proposed).filter(issue => changed.includes(issue.key)) : [];
-  const defaults = review && !proposed.use_light_size
-    ? (["dw", "dh"] as const).filter(k => proposed[k] === DEFAULT_FORM_DATA[k] && patch[k] === undefined)
+  const proposedIssues = inspectDoor(proposed);
+  const reviewIssues = review ? proposedIssues.filter(issue => changed.includes(issue.key)) : [];
+  const defaults = !proposed.use_light_size
+    ? (["dw", "dh"] as const).filter(k => proposed[k] === DEFAULT_FORM_DATA[k] && patch[k] === undefined && confirmed[k] !== proposed[k])
     : [];
   const conflicts: string[] = [];
   const hasLight = patch.light_w !== undefined || patch.light_h !== undefined;
@@ -88,89 +84,66 @@ export default function DoorIntake({ checksRef, data, prepare, onChange, text, o
     });
   }, [data, issues, change]);
 
-  function edit(value: string) {
-    onTextChange(value);
-    setQuestions([]);
-    setReview(null);
-    setError("");
+  const known = Object.fromEntries(Object.entries(confirmed).filter(([key, value]) => data[key as Key] === value));
+  const missing = proposedIssues.find(i => !i.warning);
+  const defaultType = proposed.door_type === DEFAULT_FORM_DATA.door_type && !patch.door_type && !known.door_type;
+  const question = conflicts[0] || review?.questions[0] || reviewIssues.find(i => !i.warning)?.message ||
+    (defaults.length ? "门框" + defaults.map(k => k === "dw" ? "总宽" : "高度").join("和") + "是多少毫米？" :
+      missing?.key === "dhdw" ? "这单的订货单位或客户怎么称呼？" :
+      defaultType ? "门型是单门、对开门，还是其他类型？" :
+      missing ? (followUps[missing.key] || "还需核对：" + missing.message + "。可以补充一下吗？") :
+      changed.length ? "必填项已齐，请核对后确认填入。" : "表单必填项已齐，还有要调整的吗？");
+
+  function merge(result: IntakeResult, turn: number) {
+    const merged = new Map(review?.fields.map(f => [f.key, f]));
+    for (const field of result.fields) merged.set(field.key, { ...field, turn });
+    setReview({ ...result, fields: Array.from(merged.values()) });
+    setExcluded(excluded.filter(key => !result.fields.some(f => f.key === key)));
     setNotice("");
   }
 
-  async function extract() {
-    const controller = new AbortController();
-    pending.current = controller;
-    setBusy(true);
-    setError("");
-    setReview(null);
-    try {
-      const response = await api.post<Result>("/door-intake/extract", { text, conversation },
-        { timeout: 115000, signal: controller.signal });
-      if (controller.signal.aborted) return;
-      setReview(response.data);
-      setExcluded([]);
-    } catch (err) {
-      setError((err as {userMessage?:string}).userMessage || "整理失败，请重试");
-    } finally { setBusy(false); }
-  }
-
   function apply() {
-    if (!changed.length || conflicts.length) return;
+    if (!fields.length || conflicts.length) return;
     setChange({ after: proposed, keys: changed });
     onChange(proposed);
-    setNotice("已填入 " + changed.length + " 项");
-    setQuestions(review?.questions ?? []);
+    setNotice(changed.length ? "已填入 " + changed.length + " 项" : "已确认与表单一致");
+    setConfirmed({ ...known, ...patch });
     setChecked(true);
-    setReview(null);
+    setReview(review?.questions.length ? { fields: [], questions: review.questions } : null);
   }
 
   return <section ref={root} className="col-span-full min-w-0 text-sm" aria-label="自动识别">
-    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+    <div className="min-w-0">
       <div className="door-form-section min-w-0 space-y-3">
-        <div className="door-form-section__title flex flex-wrap items-center justify-between gap-2">
+        <div className="door-form-section__title flex flex-wrap items-center gap-2">
           <h4 className="flex items-center gap-2"><Sparkles size={17} className="text-blue-600"/>自动识别</h4>
           {notice && <span role="status" className="text-xs font-normal text-blue-700">{notice}</span>}
         </div>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="inline-flex rounded-md bg-zinc-100 p-1">
-            {["个人口述", "客户对话"].map((name, index) => <button type="button" key={name} disabled={busy || audioBusy}
-              aria-pressed={conversation === !!index} className="rounded px-3 py-1 aria-pressed:bg-white aria-pressed:text-blue-700 aria-pressed:shadow-sm"
-              onClick={() => { setConversation(!!index); setReview(null); }}>{name}</button>)}
-          </div>
-          <span className="text-xs text-zinc-500">原文随表单保存，整理时发送至报价 AI</span>
-        </div>
-        <IntakeAudio onBusy={setAudioBusy} disabled={busy} onText={t => edit([text.trim(), t].filter(Boolean).join("\n"))}/>
-        <textarea value={text} disabled={busy || audioBusy} aria-label="开单原文" rows={3} className="block w-full resize-y rounded-md border border-zinc-300 p-3 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100"
-          placeholder={conversation ? "粘贴双方对话，保留最终确认的参数…" : "例如：杭州张老板，对开门，宽1800高2400，右外开，外包套160，工字形包套…"}
-          onChange={e => edit(e.target.value)}/>
-        <div className="flex flex-wrap items-center gap-3">
-          <button type="button" className="ui-button ui-button--primary" disabled={busy || audioBusy || !text.trim() || text.length > 24000} onClick={extract}>
-            <Sparkles size={16}/>{busy ? "整理中…" : "整理参数"}
-          </button>
-          <button type="button" disabled={busy || audioBusy} className="text-zinc-600" onClick={() => edit("")}>清空原文</button>
-          {text.length > 24000 && <span role="alert">超过 24000 字，请分段整理</span>}
-          {error && <span role="alert" className="text-red-700">{error}</span>}
-        </div>
-        {review && <div className="space-y-2">
+        <DoorChat editor={references} text={text} onTextChange={onTextChange} question={question} known={{ ...known, ...patch }}
+          busy={busy} setBusy={setBusy} onResult={merge}
+          onReset={() => { setReview(null); setExcluded([]); setNotice(""); setConfirmed({}); }}/>
+        {!!review?.fields.length && <div className="space-y-2">
+          <div className="max-h-52 overflow-y-auto">
           {review.fields.map(f => <label key={f.key} className="flex cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 border-b border-zinc-100 py-2">
-            <input type="checkbox" checked={!excluded.includes(f.key)}
+            <input type="checkbox" disabled={busy} checked={!excluded.includes(f.key)}
               onChange={e => setExcluded(e.target.checked ? excluded.filter(k => k !== f.key) : [...excluded, f.key])}/>
             <span className="w-28">{f.label}</span>
             <span className="break-all text-zinc-500">{display(data[f.key])} → <strong className="text-blue-700">{display(f.value)}</strong></span>
-            <span className="min-w-0 break-all text-xs text-zinc-500">“{f.quote}”</span>
+            <span className="min-w-0 break-all text-xs text-zinc-500">{f.image && <strong className="text-amber-800">第 {f.turn} 轮图 {f.image} · 请核对 </strong>}“{f.quote}”</span>
           </label>)}
+          </div>
           {linked.length > 0 && <p className="text-xs text-blue-800">联动调整：{linked.map(k => (linkedLabels[k] || k) + " " + display(proposed[k])).join("、")}</p>}
           {defaults.length > 0 && <p className="text-amber-800">请核对未选取的默认尺寸：{defaults.map(k => (k === "dw" ? "总宽 " : "总高 ") + proposed[k] + " mm").join("、")}</p>}
           {reviewIssues.map(i => <p key={i.message} className={i.warning ? "text-amber-800" : "text-red-700"}>{i.message}</p>)}
           {conflicts.map(message => <p key={message} role="alert" className="text-red-700">{message}</p>)}
-          {!!review.fields.length && <button type="button" className="ui-button ui-button--primary" disabled={audioBusy || !!conflicts.length || !changed.length}
-            onClick={apply}>{changed.length ? "确认填入 " + changed.length + " 项" : "无待填入的改动"}</button>}
+          <button type="button" className="ui-button ui-button--primary" disabled={busy || !!conflicts.length || !fields.length}
+            onClick={apply}>{changed.length ? "确认填入 " + changed.length + " 项" : fields.length ? "确认与表单一致" : "未选择参数"}</button>
         </div>}
-        {(review ? review.questions : questions).map((q, i) => <p key={i} className="break-words text-amber-800">待确认：{q}</p>)}
       </div>
-      <div className="door-form-section min-w-0 lg:flex lg:flex-col">
-        <h4 className="door-form-section__title">参考图上传</h4>
-        {references}
-      </div>
+      {references.photos.some(p => p.part === "other") && <details className="mt-2">
+        <summary className="cursor-pointer text-blue-700">通用参考图（{references.photos.filter(p => p.part === "other").length}）</summary>
+        <PhotoList editor={references} part="other"/>
+      </details>}
     </div>
     {checked && <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 text-[13px]">
       <strong>{issues.length ? issues.length + " 项待核对" : "未发现必填缺项或规则异常"}</strong>
@@ -179,6 +152,17 @@ export default function DoorIntake({ checksRef, data, prepare, onChange, text, o
     </div>}
   </section>;
 }
+
+const followUps: Partial<Record<Key, string>> = {
+  ys: "门要做什么颜色？",
+  sl: "这种规格一共需要几樘？",
+  mshd: "门扇厚度是多少毫米？",
+  sel_kx: "门是左开还是右开？",
+  sel_nk: "是向内开还是向外开？",
+  zmks: "正面做什么款式？",
+  fmks: "反面做什么款式？",
+  fingerprint_lock: "需要指纹锁吗？需要的话，请给我型号。",
+};
 
 const linkedLabels: Partial<Record<Key, string>> = {
   fw_left_str:"左框",fw_right_str:"右框",fw_top_str:"上框",th_str:"下框",threshold_type:"下槛方案",

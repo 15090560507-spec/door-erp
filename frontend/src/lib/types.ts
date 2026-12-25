@@ -27,6 +27,7 @@ export interface VerifyResponse {
 
 // ===================== 表单数据 =====================
 export interface DoorFormData {
+  ref_image_roles?: ("zmks" | "fmks" | "zmls" | "other")[];
   reference_patterns?: Partial<Record<PatternSlot, AppliedPattern>>;
   reference_pattern_jobs?: Partial<Record<PatternSlot, string>>;
   dhdw: string;
