@@ -121,6 +121,7 @@ export default function DashboardPage() {
   const [submitting, setSubmitting] = useState(false);
   const [toast, setToast] = useState<{ text: string; type: "success" | "error" } | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
+  const showFormChecks = useRef<(() => void) | null>(null);
   const [cadError, setCadError] = useState<{ title: string; message: string; retry: () => void } | null>(null);
   const [saveSuccessOpen, setSaveSuccessOpen] = useState(false);
   const [filterDate, setFilterDate] = useState("");
@@ -483,6 +484,7 @@ export default function DashboardPage() {
     if (savePromiseRef.current) return savePromiseRef.current;
     const validation = validateDoorForm(formData);
     if (validation) {
+      showFormChecks.current?.();
       setValidationError(validation);
       return null;
     }
@@ -661,7 +663,7 @@ export default function DashboardPage() {
       return;
     }
     if (!refImages.length) {
-      setQuickRenderError("请先在“沟通记录与参考图”中上传至少一张参考图");
+      setQuickRenderError("请先在“参考图上传”中上传至少一张参考图");
       return;
     }
     renderLookup.current++;
@@ -811,6 +813,26 @@ export default function DashboardPage() {
     setSearchQ(query);
     setPage(0);
   };
+
+  const references = (
+    <>
+      <ClipboardUpload onImages={setRefImages} images={refImages} className="lg:max-h-60 lg:flex-1" />
+      {refImages.length > 0 && (
+        <div className="mt-3 flex flex-wrap gap-2">
+          {refImages.map((img, idx) => (
+            <div key={idx} className="relative group">
+              <Thumbnail b64={img} width={120} />
+              <button type="button" aria-label={`删除参考图 ${idx + 1}`}
+                onClick={() => setRefImages(refImages.filter((_, i) => i !== idx))}
+                className="absolute top-0.5 right-0.5 w-5 h-5 rounded-full bg-red-500 text-white text-xs transition-opacity md:opacity-0 group-hover:opacity-100 focus:opacity-100"
+              >x</button>
+            </div>
+          ))}
+        </div>
+      )}
+    </>
+  );
+  const intake = { checksRef: showFormChecks, text: refText, onTextChange: setRefText, references };
 
   const drawingActions = (
     <DrawingFormActions previewLoading={previewLoading} cadLoading={cadLoading}
@@ -1040,38 +1062,24 @@ export default function DashboardPage() {
             )}
           </div>
 
-          {/* 客户沟通记录与参考图：任务进入绘制后也允许继续补充/删除 */}
-          <details className="mb-4 bg-white rounded-xl border border-black/5 shadow-sm overflow-hidden" open={activeModule === "图纸绘制"}>
-            <summary className="px-5 py-3 font-medium text-[#007AFF] cursor-pointer select-none">
-              沟通记录与参考图（可修改）
-            </summary>
-            <div className="px-5 pb-4 space-y-3">
-              <textarea
-                value={refText}
-                onChange={(e) => setRefText(e.target.value)}
-                placeholder="补充或修改沟通要求"
-                rows={3}
-                className="w-full px-3 py-2 text-sm rounded-md bg-[#FAFAFC] border border-[#C7C7CC] outline-none resize-none transition-all duration-200 focus:border-[#007AFF] focus:bg-white focus:shadow-[0_0_0_3px_rgba(0,122,255,0.15)]"
-              />
-              <ClipboardUpload onImages={setRefImages} images={refImages} />
-              {refImages.length > 0 && (
-                <div className="flex flex-wrap gap-2">
-                  {refImages.map((img: string, idx: number) => (
-                    <div key={idx} className="relative group">
-                      <Thumbnail b64={img} width={150} />
-                      <button
-                        onClick={() => setRefImages(refImages.filter((_, i) => i !== idx))}
-                        className="absolute top-0.5 right-0.5 w-5 h-5 rounded-full bg-red-500 text-white text-xs flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
-                      >x</button>
-                    </div>
-                  ))}
-                </div>
-              )}
-              <p className="text-[12px] text-[#8E8E93]">
-                修改后点击{activeModule === "图纸绘制" ? "生成操作栏右侧“保存表单”" : "上方“保存修改”"}。
-              </p>
-            </div>
-          </details>
+          {activeModule !== "图纸绘制" && (
+            <details className="mb-4 bg-white rounded-xl border border-black/5 shadow-sm overflow-hidden">
+              <summary className="px-5 py-3 font-medium text-[#007AFF] cursor-pointer select-none">
+                沟通记录与参考图（可修改）
+              </summary>
+              <div className="px-5 pb-4 space-y-3">
+                <textarea
+                  value={refText}
+                  onChange={(e) => setRefText(e.target.value)}
+                  placeholder="补充或修改沟通要求"
+                  rows={3}
+                  className="w-full px-3 py-2 text-sm rounded-md bg-[#FAFAFC] border border-[#C7C7CC] outline-none resize-none focus:border-[#007AFF] focus:bg-white"
+                />
+                {references}
+                <p className="text-[12px] text-[#8E8E93]">修改后点击上方“保存修改”。</p>
+              </div>
+            </details>
+          )}
 
           {/* 驳回意见 */}
           {activeTask.status === "待修改" && activeTask.review_feedback && (
@@ -1083,7 +1091,7 @@ export default function DashboardPage() {
           {/* 表单 */}
           {activeModule === "图纸绘制" ? (
             <DrawingFormWorkspace key={activeTaskId} data={formData} actions={workspaceActions} svg={cadPreviewSvg} renderedKey={cadPreviewKey} manualLoading={previewLoading} onPreview={acceptPreview}>
-              <DoorForm assist data={formData} onChange={setFormData} />
+              <DoorForm intake={intake} data={formData} onChange={setFormData} />
             </DrawingFormWorkspace>
           ) : <DoorForm data={formData} onChange={setFormData} />}
 
@@ -1268,42 +1276,9 @@ export default function DashboardPage() {
                 </button>
                 <h4 className="text-lg font-semibold text-[#1C1C1E]">{entryTaskId ? "图纸信息录入" : "新建图纸信息"}</h4>
               </div>
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
-                <div className="bg-white rounded-xl p-5 border border-black/5 shadow-[0_4px_20px_rgba(0,0,0,0.03)]">
-                  <h4 className="text-[17px] font-semibold text-[#1C1C1E] mb-3 pb-2.5 border-b border-[#F2F2F7]">
-                    客户沟通记录
-                  </h4>
-                  <textarea
-                    value={refText}
-                    onChange={(e) => setRefText(e.target.value)}
-                    placeholder="在此打字或粘贴沟通要求"
-                    rows={3}
-                    className="w-full px-3 py-2 text-sm rounded-md bg-[#FAFAFC] border border-[#C7C7CC] outline-none resize-none transition-all duration-200 focus:border-[#007AFF] focus:bg-white focus:shadow-[0_0_0_3px_rgba(0,122,255,0.15)]"
-                  />
-                </div>
-                <div className="bg-white rounded-xl p-5 border border-black/5 shadow-[0_4px_20px_rgba(0,0,0,0.03)]">
-                  <h4 className="text-[17px] font-semibold text-[#1C1C1E] mb-3 pb-2.5 border-b border-[#F2F2F7]">
-                    参考图上传
-                  </h4>
-                  <ClipboardUpload onImages={setRefImages} images={refImages} />
-                  {refImages.length > 0 && (
-                    <div className="mt-3 flex flex-wrap gap-2">
-                      {refImages.map((img, idx) => (
-                        <div key={idx} className="relative group">
-                          <Thumbnail b64={img} width={120} />
-                          <button
-                            onClick={() => setRefImages(refImages.filter((_, i) => i !== idx))}
-                            className="absolute top-0.5 right-0.5 w-5 h-5 rounded-full bg-red-500 text-white text-xs flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
-                          >x</button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </div>
 
               <DrawingFormWorkspace key={`entry-${entryFormRevision}`} data={formData} actions={workspaceActions} svg={cadPreviewSvg} renderedKey={cadPreviewKey} manualLoading={previewLoading} onPreview={acceptPreview}>
-                <DoorForm assist data={formData} onChange={setFormData} />
+                <DoorForm intake={intake} data={formData} onChange={setFormData} />
               </DrawingFormWorkspace>
 
               <div className="mt-6 space-y-4">

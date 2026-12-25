@@ -9,7 +9,6 @@ const limit = 20 * 1024 * 1024;
 export default function IntakeAudio({ disabled, onText, onBusy }: {
   disabled: boolean; onBusy: (value: boolean) => void; onText: (text: string) => void;
 }) {
-  const [consent, setConsent] = useState(false);
   const [phase, setPhase] = useState<"idle" | "opening" | "recording" | "uploading">("idle");
   const [clip, setClip] = useState<File | null>(null);
   const [seconds, setSeconds] = useState(0);
@@ -97,7 +96,7 @@ export default function IntakeAudio({ disabled, onText, onBusy }: {
   }
 
   async function transcribe() {
-    if (!clip || !consent) return;
+    if (!clip || busy) return;
     const controller = new AbortController();
     request.current = controller;
     setPhase("uploading");
@@ -110,7 +109,6 @@ export default function IntakeAudio({ disabled, onText, onBusy }: {
       if (!controller.signal.aborted) {
         onText(data.text);
         setClip(null);
-        setConsent(false);
       }
     } catch (e) {
       setError((e as { userMessage?: string }).userMessage || "转写失败，录音仍在本页");
@@ -120,10 +118,6 @@ export default function IntakeAudio({ disabled, onText, onBusy }: {
   }
 
   return <div className="space-y-2">
-    <label className="flex items-center gap-2">
-      <input type="checkbox" checked={consent} disabled={busy} onChange={e => setConsent(e.target.checked)} />
-      已获录音及发送至语音服务转写的同意
-    </label>
     <div className="flex flex-wrap items-center gap-2">
       {phase === "recording" ?
         <button type="button" className="ui-button ui-button--secondary !text-red-700" onClick={() => recorder.current?.stop()}>
@@ -131,14 +125,14 @@ export default function IntakeAudio({ disabled, onText, onBusy }: {
         </button> : clip ? <>
           <span className="max-w-full truncate">{clip.name} · {(clip.size/1048576).toFixed(2)} MB</span>
           <button type="button" title="丢弃录音" aria-label="丢弃录音" disabled={busy} onClick={() => {setClip(null);setError("");}}><X size={16}/></button>
-          <button type="button" className="ui-button ui-button--secondary" disabled={!consent || busy} onClick={transcribe}>
-            <AudioLines size={16}/>{phase === "uploading" ? "转写中…" : "上传并转写"}
+          <button type="button" className="ui-button ui-button--secondary" disabled={busy} onClick={transcribe}>
+            <AudioLines size={16}/>{phase === "uploading" ? "转写中…" : "同意上传并转写"}
           </button>
         </> : <>
-          <button type="button" className="ui-button ui-button--secondary" disabled={busy || !consent} onClick={record}>
+          <button type="button" className="ui-button ui-button--secondary" disabled={busy} onClick={record}>
             <Mic size={16}/>{phase === "opening" ? "等待麦克风…" : "开始录音"}
           </button>
-          <button type="button" className="ui-button ui-button--secondary" disabled={busy || !consent} onClick={() => fileInput.current?.click()}>
+          <button type="button" className="ui-button ui-button--secondary" disabled={busy} onClick={() => fileInput.current?.click()}>
             <FileAudio size={16}/>选择录音
           </button>
           <input type="file" hidden ref={fileInput} accept=".wav,.mp3,.mp4,.m4a,.webm,.ogg,.flac" onChange={e => {

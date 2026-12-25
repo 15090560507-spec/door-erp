@@ -11,7 +11,7 @@ import {
 import { loadDropdownOptions } from "@/lib/api";
 import { calculateDoorAreas, openingDimensions } from "@/lib/doorAreas";
 import { GLASS_LINE_STYLE_LABELS, panelGlassControlScope } from "@/lib/glassPatternControls";
-import DoorIntake from "@/components/DoorIntake";
+import DoorIntake, { type IntakeSource } from "@/components/DoorIntake";
 import LubanRulerModal from "@/components/LubanRulerModal";
 import DiscPanelFields from "@/components/DiscPanelFields";
 import ReferencePatternField from "@/components/patterns/ReferencePatternField";
@@ -22,7 +22,7 @@ import { lubanResult, LUBAN_RULER_VERSIONS, DEFAULT_LUBAN_RULER_KIND, type Luban
 interface Props {
   data: DoorFormData;
   onChange: (data: DoorFormData) => void;
-  assist?: boolean;
+  intake?: IntakeSource;
   readOnly?: boolean;
   children?: React.ReactNode;
 }
@@ -195,7 +195,7 @@ const Combobox = memo(function Combobox({ field, label, value, options, onChange
   );
 });
 
-const DoorForm = memo(function DoorForm({ assist, data, onChange, readOnly, children }: Props) {
+const DoorForm = memo(function DoorForm({ intake, data, onChange, readOnly, children }: Props) {
   const [opts, setOpts] = useState<Record<string, string[]> | null>(null);
   const [lubanOpen, setLubanOpen] = useState(false);
   const [lubanKind, setLubanKind] = useState<LubanRulerKind>(DEFAULT_LUBAN_RULER_KIND);
@@ -849,7 +849,7 @@ const DoorForm = memo(function DoorForm({ assist, data, onChange, readOnly, chil
 
   return (
     <div className="door-form grid grid-cols-1 gap-4 xl:grid-cols-3">
-      {assist && !readOnly && <DoorIntake data={data} onChange={onChange} prepare={prepareIntake} />}
+      {intake && !readOnly && <DoorIntake {...intake} data={data} onChange={onChange} prepare={prepareIntake} />}
       {/* 左列：订单信息、材质与五金 */}
       <div className="space-y-4">
         <Card title="订单基础信息">
