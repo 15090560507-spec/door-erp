@@ -93,5 +93,5 @@ export function useDrawingDraft(key: string | null, snapshot: string, base: stri
     };
   }, [key, ready, dirty, snapshot, base, clear]);
   const writing = dirty && writtenSnapshot !== snapshot && (!status || status === "本机草稿已保存");
-  return { status: writing ? "正在保存本机草稿…" : status, clear };
+  return { ready: !!key && ready === key, status: writing ? "正在保存本机草稿…" : status, clear };
 }

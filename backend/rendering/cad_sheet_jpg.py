@@ -23,7 +23,7 @@ from cad_preview import Primitive, _bbox, _collect_entity
 ORDER_FORM_NAMES = {"ORDERFORM", "ORDER_FORM"}
 DEFAULT_OUTPUT_SIZE = (5940, 4200)
 DEFAULT_DPI = 100
-PLOT_CONFIG_VERSION = "autocad-monochrome-5940x4200-v1"
+PLOT_CONFIG_VERSION = "autocad-monochrome-5940x4200-v3"
 FONT_FILES = (
     "C:/Windows/Fonts/simsun.ttc",
     "C:/Windows/Fonts/msyh.ttc",
@@ -85,7 +85,7 @@ def _bbox_area(bbox: tuple[float, float, float, float]) -> float:
 def _fit_plot_window(
     bbox: tuple[float, float, float, float],
     output_size: tuple[int, int],
-    margin_ratio: float = 0.006,
+    margin_ratio: float = 0.0008,
 ) -> tuple[float, float, float, float]:
     """Expand the CAD window to the page aspect ratio without stretching it."""
     min_x, max_x, min_y, max_y = bbox
@@ -122,9 +122,28 @@ def _plot(
         matplotlib.use("Agg")
         from matplotlib import pyplot as plt
         from matplotlib import font_manager
+        from matplotlib.patches import PathPatch
         from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
+        from ezdxf.npshapes import to_matplotlib_path
     except ImportError as exc:
         raise RuntimeError("CAD 打印后端未安装，请安装 matplotlib") from exc
+
+    class SheetBackend(MatplotlibBackend):
+        def draw_filled_polygon(self, points, properties):
+            # Monochrome applies to ink, not WIPEOUT masks between the door and hardware.
+            if self.current_entity is not None and self.current_entity.dxftype() == "WIPEOUT":
+                properties = properties._replace(color="#ffffff")
+            super().draw_filled_polygon(points, properties)
+
+        def draw_filled_paths(self, paths, properties):
+            # Font contours already encode holes. Hatch-style nesting can invert CJK strokes.
+            if self.current_entity is None or self.current_entity.dxftype() not in {"TEXT", "MTEXT", "ATTRIB", "ATTDEF"}:
+                return super().draw_filled_paths(paths, properties)
+            if paths:
+                self.ax.add_patch(PathPatch(
+                    to_matplotlib_path(paths, detect_holes=False),
+                    facecolor=properties.color, edgecolor="none", zorder=self._get_z(),
+                ))
 
     width_px, height_px = output_size
     figure = plt.figure(
@@ -138,13 +157,15 @@ def _plot(
 
     _configure_cad_fonts(doc, font_manager)
     context = RenderContext(doc)
-    backend = MatplotlibBackend(axes, adjust_figure=False)
+    backend = SheetBackend(axes, adjust_figure=False)
     config = Configuration(
         color_policy=ColorPolicy.BLACK,
         background_policy=BackgroundPolicy.WHITE,
         line_policy=LinePolicy.ACCURATE,
         lineweight_policy=LineweightPolicy.ABSOLUTE,
-        min_lineweight=0.1,
+        # Matplotlib strokes are in points. Keep fine lines legible after phone downsampling.
+        lineweight_scaling=72 / 25.4,
+        min_lineweight=2 * 72 / DEFAULT_DPI,
         max_flattening_distance=0.1,
     )
     try:

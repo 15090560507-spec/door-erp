@@ -2,12 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { registerBridge } from "./index.mjs";
 
-function fixture() {
+function fixture(result = "门要做什么颜色？", runtime) {
   const hooks = {};
   const messages = [];
-  registerBridge({ on(key, handler) { hooks[key] = handler; } }, async msg => {
+  registerBridge({ runtime, on(key, handler) { hooks[key] = handler; } }, async msg => {
     messages.push(msg);
-    return "门要做什么颜色？";
+    return result;
   });
   const context = (accountId, peer) => ({
     channelId: "openclaw-weixin", messageProvider: "openclaw-weixin", accountId,
@@ -28,6 +28,21 @@ test("only original direct messages, with distinct peer keys across accounts", a
   assert.notEqual(messages[0].peer, messages[1].peer);
   assert.equal(messages[0].mid, "12");
   assert.equal(await hooks.before_agent_reply({ cleanedBody: "hello" }, { channel: "webchat" }), undefined);
+});
+
+test("a printed draft is sent from the host outbound media store", async () => {
+  const jpg = Buffer.from([255, 216, 255, 217]);
+  const runtime = { channel: { media: { async saveMediaBuffer(buffer, mime, folder) {
+    assert.equal(buffer, jpg);
+    assert.equal(mime, "image/jpeg");
+    assert.equal(folder, "outbound");
+    return { path: "/media/outbound/printed.jpg" };
+  } } } };
+  const { hooks, context } = fixture(jpg, runtime);
+  const ctx = context("a", "owner");
+  hooks.message_received({ from: "owner", content: "生成线稿", messageId: "14" }, ctx);
+  const result = await hooks.before_agent_reply({ cleanedBody: "生成线稿" }, ctx);
+  assert.deepEqual(result, { handled: true, reply: { mediaUrl: "/media/outbound/printed.jpg" } });
 });
 
 test("a pending digit or image cannot replace a new order message", async () => {

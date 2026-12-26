@@ -57,4 +57,4 @@ if (!simple) {
   if (proposed.door_type === "子母门") ask("mother_door_width", "母门单扇宽", "mm");
   if (["四开门", "折叠四开门", "两定两开"].includes(proposed.door_type)) ask("mid_clear_width", "中门宽");
 }
-process.stdout.write(JSON.stringify({ issues: Object.fromEntries(issues), defaults, checks: conflicts, optional }));
+process.stdout.write(JSON.stringify({ issues: Object.fromEntries(issues), defaults, checks: conflicts, optional, proposed }));

@@ -143,6 +143,7 @@ CAD_CACHE_TTL_SECONDS = 15 * 60
 CAD_CACHE_MAX_ITEMS = 12
 _cad_cache: "OrderedDict[str, dict]" = OrderedDict()
 _cad_cache_lock = threading.Lock()
+_sheet_plot_lock = threading.Lock()
 
 
 def shanghai_now() -> datetime.datetime:
@@ -390,7 +391,9 @@ def _cached_cad_sheet_jpg(key: str, dxf_bytes: bytes) -> tuple[dict, bool]:
         if entry and entry.get(cache_field):
             return entry[cache_field], True
     started = time.perf_counter()
-    result = render_dxf_sheet_jpg(dxf_bytes.decode("utf-8"))
+    # A full-size plot uses a large pixel buffer and process-wide pyplot state.
+    with _sheet_plot_lock:
+        result = render_dxf_sheet_jpg(dxf_bytes.decode("utf-8"))
     with _cad_cache_lock:
         entry = _cad_cache.get(key)
         if entry:
@@ -1062,6 +1065,15 @@ def generate_cad_preview(req: CADRequest, doors_only: bool = False, current_user
             **_cad_layout_headers(key),
         },
     )
+
+
+def _weixin_sheet(form: dict) -> bytes:
+    key, source, _ = _cached_cad(CADRequest(**form))
+    result, _ = _cached_cad_sheet_jpg(key, source)
+    return result["content"]
+
+
+app.state.render_weixin_sheet = _weixin_sheet
 
 
 @app.post("/api/generate_cad_jpg")

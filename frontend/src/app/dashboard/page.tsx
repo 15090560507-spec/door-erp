@@ -1275,7 +1275,7 @@ export default function DashboardPage() {
               </div>
 
               <DrawingFormWorkspace key={`entry-${entryFormRevision}`} data={formData} actions={workspaceActions} svg={cadPreviewSvg} renderedKey={cadPreviewKey} manualLoading={previewLoading} onPreview={acceptPreview}>
-                <DoorForm intake={{ ...intake, weixin: entryTaskId ? undefined : { empty: !hasUnsavedChanges } }} data={formData} onChange={setFormData} />
+                <DoorForm intake={{ ...intake, weixin: entryTaskId ? undefined : { empty: !hasUnsavedChanges, ready: draft.ready } }} data={formData} onChange={setFormData} />
               </DrawingFormWorkspace>
 
               <div className="mt-6 space-y-4">

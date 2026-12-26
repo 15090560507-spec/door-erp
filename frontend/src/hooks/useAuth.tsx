@@ -64,7 +64,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const handle401 = () => {
       setUser(null);
       clearAuthCookie();
-      router.replace("/");
+      if (window.location.pathname !== "/") router.replace("/");
     };
     window.addEventListener("auth-401", handle401);
     return () => window.removeEventListener("auth-401", handle401);
@@ -109,12 +109,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (!cancelled && !verified) {
           S.clear();
           clearAuthCookie();
-          router.replace("/");
+          if (window.location.pathname !== "/") router.replace("/");
         }
       } catch {
         S.clear();
         clearAuthCookie();
-        if (!cancelled) router.replace("/");
+        if (!cancelled && window.location.pathname !== "/") router.replace("/");
       }
 
       if (!cancelled) setLoading(false);
@@ -135,14 +135,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         S.setModule("任务总览");
         setModule("任务总览");
         setAuthCookie(res.token);
-        router.push("/dashboard");
+        // Home handles both existing sessions and fresh logins, preserving Weixin links.
         return true;
       }
       return false;
     } catch {
       return false;
     }
-  }, [router]);
+  }, []);
 
   const logout = useCallback(() => {
     setUser(null);

@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { MessageCircle, RefreshCw, Trash2, X } from "lucide-react";
 import { api, apiErrorMessage } from "@/lib/api";
 import type { IntakeResult } from "./DoorIntake";
@@ -13,8 +13,8 @@ type Inbox = {
 };
 type Draft = IntakeResult & { text: string };
 
-export default function WeixinDrafts({ disabled, empty, onLoad }: {
-  disabled: boolean; empty: boolean; onLoad: (draft: Draft) => void;
+export default function WeixinDrafts({ disabled, ready, empty, onLoad }: {
+  disabled: boolean; ready: boolean; empty: boolean; onLoad: (draft: Draft) => void;
 }) {
   const modal = useRef<HTMLDialogElement>(null);
   const [inbox, setInbox] = useState<Inbox>();
@@ -33,12 +33,31 @@ export default function WeixinDrafts({ disabled, empty, onLoad }: {
     setInbox(data);
     if (data.bound) setCode("");
   }
+  async function loadDraft(id: string) {
+    const { data } = await api.get<Draft>(path + "/drafts/" + id);
+    if (modal.current?.open) {
+      onLoad(data);
+      modal.current.close();
+    }
+  }
+  function open(id?: string) {
+    modal.current?.showModal();
+    setInbox(undefined);
+    void run(id && empty ? () => loadDraft(id) : refresh);
+  }
+  const openFromLink = useEffectEvent(() => {
+    const target = new URLSearchParams(window.location.search).get("wx");
+    if (!target || (target !== "drafts" && !/^[a-f0-9]{24}$/.test(target))) return;
+    window.history.replaceState(window.history.state, "", "/dashboard");
+    open(target === "drafts" ? undefined : target);
+  });
+  useEffect(() => {
+    // Let the local draft restore first; never overwrite work already in the form.
+    if (ready && !disabled && !busy) openFromLink();
+  }, [ready, disabled, busy]);
   return <>
-    <button type="button" disabled={disabled || busy} onClick={() => {
-      modal.current?.showModal();
-      setInbox(undefined);
-      void run(refresh);
-    }} className="ml-auto inline-flex items-center gap-1.5 text-sm font-medium text-emerald-700 hover:underline">
+    <button type="button" disabled={disabled || busy || !ready} onClick={() => open()}
+      className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-sm font-medium text-emerald-700 hover:underline">
       <MessageCircle size={16}/>微信草稿
     </button>
     <dialog ref={modal} aria-label="微信草稿" onClose={() => setCode("")}
@@ -73,13 +92,7 @@ export default function WeixinDrafts({ disabled, empty, onLoad }: {
             <p className="mt-1 text-xs text-zinc-500">{new Date(item.updated * 1000).toLocaleString("zh-CN")} · {item.question || "待核对"}</p>
           </div>
           <button type="button" className="shrink-0 text-blue-700 disabled:text-zinc-400" disabled={busy || !empty}
-            onClick={() => void run(async () => {
-              const { data } = await api.get<Draft>(path + "/drafts/" + item.id);
-              if (modal.current?.open) {
-                onLoad(data);
-                modal.current.close();
-              }
-            })}>载入核对</button>
+            onClick={() => void run(() => loadDraft(item.id))}>载入核对</button>
           <button type="button" title="删除草稿" aria-label="删除草稿" disabled={busy} className="p-2 text-zinc-500 hover:text-red-700"
             onClick={() => {
               if (confirm("删除这份微信草稿？此操作不可撤销。")) void run(async () => {

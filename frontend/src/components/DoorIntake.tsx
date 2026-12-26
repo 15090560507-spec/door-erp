@@ -14,7 +14,7 @@ type Candidate = { key: Key; value: string | number | boolean; label: string; qu
 export type IntakeResult = { fields: Candidate[]; questions: string[]; reply?: string };
 export type IntakeSource = {
   checksRef: React.Ref<() => void>;
-  weixin?: { empty: boolean };
+  weixin?: { empty: boolean; ready: boolean };
   text: string;
   onTextChange: (text: string) => void;
   references: ReferenceEditor;
@@ -96,8 +96,7 @@ export default function DoorIntake({ checksRef, data, onChange, text, onTextChan
       <div className="door-form-section min-w-0 space-y-3">
         <div className="door-form-section__title flex flex-wrap items-center gap-2">
           <h4 className="flex items-center gap-2"><Sparkles size={17} className="text-blue-600"/>自动识别</h4>
-          {notice && <span role="status" className="text-xs font-normal text-blue-700">{notice}</span>}
-          {weixin && <WeixinDrafts disabled={busy} empty={weixin.empty && !text && !review && !images.length && !references.photos.length}
+          {weixin && <WeixinDrafts disabled={busy} ready={weixin.ready} empty={weixin.empty && !text && !review && !images.length && !references.photos.length}
             onLoad={draft => {
               setReview(draft);
               setExcluded([]);
@@ -106,6 +105,7 @@ export default function DoorIntake({ checksRef, data, onChange, text, onTextChan
               onTextChange(draft.text);
               setNotice("微信草稿 · 待核对");
             }}/>}
+          {notice && <span role="status" className="text-xs font-normal text-blue-700">{notice}</span>}
         </div>
         <DoorChat key={imported ? "weixin" : "web"} initialTranscript={imported} editor={references} text={text} onTextChange={onTextChange} question={question} known={{ ...known, ...patch }}
           images={images} setImages={setImages} busy={busy} setBusy={setBusy} onResult={merge}

@@ -1,6 +1,6 @@
 """Run npm run build:intake in frontend before the integration tests."""
 import json
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import FastAPI
@@ -28,8 +28,8 @@ def setup(tmp_path, monkeypatch):
     monkeypatch.setattr(door_intake, "request_model", model)
     client = TestClient(app)
 
-    def send(mid, text, peer="a", token=TOKEN, **kwargs):
-        return client.post(PATH + "/message", headers={"Authorization": "Bearer " + token},
+    def send(mid, text, peer="a", token=TOKEN, accept="application/json, image/jpeg", **kwargs):
+        return client.post(PATH + "/message", headers={"Authorization": "Bearer " + token, "Accept": accept},
                            json={"peer": peer * 64, "mid": mid, "text": text, **kwargs})
     return client, user, model, send
 
@@ -87,6 +87,69 @@ def test_form_questions_corrections_and_new_order(setup):
     new = client.get(PATH + "/drafts/" + items[0]["id"]).json()
     assert [f["value"] for f in new["fields"]] == ["王老板"]
     assert "1800" not in new["text"]
+
+
+def test_erp_menu_and_private_links(setup):
+    client, user, model, send = setup
+    home = wx.ERP_HOME
+    assert home + "?wx=drafts" in send("hello", "你好").json()["reply"]
+    code = client.post(PATH + "/code").json()["command"]
+    assert home in send("bind", code).json()["reply"]
+    answer(model, "张老板", dhdw="张老板")
+    first = send("first", "张老板").json()["reply"]
+    assert home in first and "请补充" in first
+    assert send("first", "张老板").json()["reply"] == first
+    assert home not in send("second", "张老板").json()["reply"]
+    item = client.get(PATH + "/drafts").json()["items"][0]
+    link = home + "?wx=" + item["id"]
+    for msg in ("菜单", "你好！", "erp"):
+        menu = send(msg, msg).json()["reply"]
+        for destination in ("entry", "drafts", "render", "quote", item["id"]):
+            assert home + "?wx=" + destination in menu
+        assert "张老板" not in menu and code not in menu
+    assert link in send("view", "查看草稿").json()["reply"]
+    assert link not in send("different", "菜单", peer="b").json()["reply"]
+    assert model.await_count == 2
+    user["uid"] = "B"
+    assert client.get(PATH + "/drafts/" + item["id"]).status_code == 404
+    with wx.db() as con:
+        con.execute("UPDATE receipts SET created=created-21601")
+    assert home in send("next", "新单").json()["reply"]
+    assert link not in send("after", "菜单").json()["reply"]
+
+
+def test_print_bound_draft_without_mutating_order(setup):
+    client, _, model, send = setup
+    plot = client.app.state.render_weixin_sheet = Mock(return_value=b"jpg bytes")
+    send("0", client.post(PATH + "/code").json()["command"])
+    assert "暂无" in send("1", "生成线稿").json()["reply"]
+    answer(model, "测试客户", dhdw="测试客户")
+    send("2", "测试客户")
+    assert "颜色" in send("3", "生成线稿").json()["reply"]
+    text = "对开门，宽1800高2400，右外开，外包套160"
+    answer(model, text, product_name="不锈钢镀铜门", sl="1", door_type="对开门", dw=1800, dh=2400,
+           sel_kx="右开", sel_nk="外开", has_outer=True, trim_front_in=160, trim_style_outer="工字形",
+           mshd=90, ys="2号色", zmks="平板", fmks="平板", zmls="标配", fmls="标配", st_val="霸王锁体",
+           sel_hys="三维可调合页", fingerprint_lock="无")
+    send("4", text)
+    assert "先在 ERP" in send("other", "生成线稿", peer="b").json()["reply"]
+    assert "更新" in send("old", "生成线稿", accept="*/*").json()["reply"]
+    plot.assert_not_called()
+    before = send("5", "查看草稿").json()
+    response = send("6", "生成线稿")
+    assert response.headers["content-type"] == "image/jpeg" and response.content == b"jpg bytes"
+    assert response.headers["cache-control"] == "no-store"
+    form = plot.call_args.args[0]
+    assert (form["dw"], form["dh"], form["fw_left_str"], form["trim_front_in"]) == (1800, 2400, "55/62", 160)
+    assert send("7", "查看草稿").json() == before
+    assert "已处理" in send("6", "生成线稿").json()["reply"]
+    plot.assert_called_once()
+    assert model.await_count == 2
+    answer(model, "改成1850", dw=1850)
+    send("8", "改成1850")
+    plot.side_effect = lambda _: wx.unbind({"uid": "A"}) or b"jpg bytes"
+    assert send("9", "重新生成线稿").status_code == 409
+    assert plot.call_args.args[0]["dw"] == 1850
 
 
 def test_optional_ask_once_keep_answers_and_new_requirements(setup):
@@ -171,8 +234,8 @@ def test_probe_and_clarification(setup):
 
 def test_conditional_checklist():
     def ask(**patch):
-        required, note, _ = wx.review([{"key": k, "value": v} for k, v in patch.items()], [])
-        return required + note
+        report = wx.review([{"key": k, "value": v} for k, v in patch.items()], [])
+        return report.required + report.note
 
     plaque = ask(product_name="牌匾", dw=900, sl="1 樘")
     assert "高度" in plaque and "颜色" in plaque and "订货单位" in plaque

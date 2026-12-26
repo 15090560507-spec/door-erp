@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join, sep } from "node:path";
 
 const channel = "openclaw-weixin";
+const maxSheetBytes = 10 * 1024 * 1024;
 const url = "http://127.0.0.1:18089/api/door-intake/weixin/message";
 const reply = text => ({ handled: true, reply: { text } });
 
@@ -29,7 +30,7 @@ async function send(message, signal) {
   const timeout = AbortSignal.timeout(119000);
   const response = await fetch(url, {
     method: "POST", redirect: "error", signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-    headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+    headers: { "Content-Type": "application/json", Accept: "application/json, image/jpeg", Authorization: "Bearer " + token },
     body: JSON.stringify(message),
   });
   if (!response.ok) {
@@ -39,8 +40,18 @@ async function send(message, signal) {
     }
     throw Error("request failed");
   }
+  if (response.headers.get("content-type")?.split(";")[0] === "image/jpeg") {
+    const size = Number(response.headers.get("content-length"));
+    if (size > maxSheetBytes) return "线稿过大，请在 ERP 中查看。";
+    const jpeg = Buffer.from(await response.arrayBuffer());
+    if (jpeg.length > maxSheetBytes || (size && jpeg.length !== size) ||
+        jpeg.length < 4 || jpeg.readUInt16BE(0) !== 0xffd8 || jpeg.readUInt16BE(jpeg.length - 2) !== 0xffd9) {
+      throw Error("invalid sheet");
+    }
+    return jpeg;
+  }
   const result = await response.json();
-  if (!result.reply) throw Error("missing reply");
+  if (typeof result.reply !== "string" || !result.reply) throw Error("missing reply");
   return result.reply;
 }
 
@@ -97,7 +108,13 @@ export function registerBridge(api, submit = send) {
       return reply("未能读取图片，请重新发送 8 MB 以内的 JPG、PNG 或 WebP。");
     }
     try {
-      return reply(await submit({ peer, mid, text, images }, ctx.hookInvocation?.signal));
+      const result = await submit({ peer, mid, text, images }, ctx.hookInvocation?.signal);
+      if (!Buffer.isBuffer(result)) return reply(result);
+      // Only the host creates the outbound path; no customer-supplied filename or public URL.
+      const saved = await api.runtime.channel.media.saveMediaBuffer(
+        result, "image/jpeg", "outbound", maxSheetBytes, "order-sheet.jpg",
+      );
+      return { handled: true, reply: { mediaUrl: saved.path } };
     } catch {
       return reply("暂时无法确认 ERP 接单结果，请先查看草稿。");
     }

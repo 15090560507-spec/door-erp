@@ -66,3 +66,37 @@ def test_sheet_jpg_requires_order_form():
 
     with pytest.raises(ValueError, match="ORDER_FORM"):
         render_dxf_sheet_jpg(_dxf_text(False), output_size=(1188, 840))
+
+
+def _square_sheet(draw):
+    doc = ezdxf.new("R2013", setup=True)
+    block = doc.blocks.new("ORDER_FORM")
+    block.add_lwpolyline([(0, 0), (1000, 0), (1000, 1000), (0, 1000)], close=True)
+    msp = doc.modelspace()
+    msp.add_blockref("ORDER_FORM", (0, 0))
+    draw(msp)
+    stream = io.StringIO()
+    doc.write(stream)
+    jpg = render_dxf_sheet_jpg(stream.getvalue(), output_size=(600, 600))["content"]
+    return cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_GRAYSCALE)
+
+
+def test_sheet_wipeout_masks_door_but_keeps_handle_detail():
+    def draw(msp):
+        msp.add_line((100, 500), (900, 500))
+        msp.add_wipeout([(300, 200), (700, 200), (700, 800), (300, 800)])
+        msp.add_line((500, 250), (500, 750))
+
+    image = _square_sheet(draw)
+    assert image[296:304, 100:150].min() < 80  # door outside mask
+    assert image[250:350, 200:275].min() > 240  # paper-white mask
+    assert image[250:350, 296:304].min() < 80  # handle above mask
+
+
+def test_sheet_cjk_strokes_do_not_fill_enclosed_spaces():
+    image = _square_sheet(lambda msp: msp.add_text("图", height=500, dxfattribs={"insert": (50, 230)}))
+    ink = (image[10:-10, 10:-10] < 128).astype(np.uint8)
+    # A solid blot in the upper left of 图 spans nearly half the glyph width.
+    _, _, width, _ = cv2.boundingRect(ink)
+    assert width > 0
+    assert cv2.distanceTransform(ink, cv2.DIST_L2, 5).max() < width * 0.12

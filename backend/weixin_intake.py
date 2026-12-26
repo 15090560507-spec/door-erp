@@ -10,8 +10,9 @@ import subprocess
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -24,6 +25,14 @@ entry = require_roles(*ENTRY_ROLES)
 DATABASE = Path(DATA_DIR) / "weixin_intake.db"
 RULES = Path(__file__).with_name("review_intake.cjs")
 RETENTION = 30 * 86400
+ERP_HOME = os.getenv("WEIXIN_ERP_URL", "https://124.223.87.161/").strip().rstrip("/") + "/"
+MENU = (
+    f"西州 ERP\n{ERP_HOME}\n"
+    f"图纸录入\n{ERP_HOME}?wx=entry\n"
+    f"微信草稿\n{ERP_HOME}?wx=drafts\n"
+    f"效果渲染\n{ERP_HOME}?wx=render\n"
+    f"报价系统\n{ERP_HOME}?wx=quote"
+)
 locks = [asyncio.Lock() for _ in range(32)]
 
 
@@ -142,7 +151,14 @@ def bind(con, peer, code):
     check_user(row["uid"])
     con.execute("INSERT INTO bindings VALUES (?,?,?,0)", (peer, row["uid"], secrets.token_hex(16)))
     con.execute("DELETE FROM codes WHERE uid=?", (row["uid"],))
-    return "已绑定。请发客户、门型和尺寸。切换订单请先发“新单”，查看当前进度可发“查看草稿”。"
+    return "已绑定。请发客户、门型和尺寸。切换订单请先发“新单”，查看当前进度可发“查看草稿”。\n\n" + MENU
+
+
+def needs_entry(con, generation, now):
+    # Reuse receipts so a gateway restart cannot repeat the welcome message.
+    last = con.execute("SELECT MAX(created) FROM receipts WHERE generation=?", (generation,)).fetchone()[0]
+    midnight = now - (now + 8 * 3600) % 86400
+    return last is None or last < midnight or now - last >= 6 * 3600
 
 
 GROUPS = {
@@ -163,6 +179,13 @@ OPTIONAL_GROUPS = {
 }
 
 
+class Review(NamedTuple):
+    required: str
+    note: str
+    new_keys: list[str]
+    form: dict
+
+
 def review(fields, questions, asked=()):
     patch = {f["key"]: f["value"] for f in fields}
     try:
@@ -170,6 +193,7 @@ def review(fields, questions, asked=()):
                                 capture_output=True, encoding="utf8", check=True, timeout=8)
         report = json.loads(result.stdout)
         issues, defaults, checks = report["issues"], report["defaults"], report["checks"]
+        form = report["proposed"]
         optional = {k: label for k, label in report["optional"].items() if k not in asked}
     except (OSError, subprocess.SubprocessError, ValueError, KeyError):
         raise HTTPException(503, "表单规则不可用，请检查接单服务构建") from None
@@ -202,7 +226,7 @@ def review(fields, questions, asked=()):
             labels = [optional[k] for k in keys if k in optional]
             if labels:
                 prompts.append(title + "：" + "、".join(labels))
-    return required, "\n".join(prompts), list(optional)
+    return Review(required, "\n".join(prompts), list(optional), form)
 
 
 def describe(fields):
@@ -213,7 +237,7 @@ def describe(fields):
 
 def summary(draft):
     return (describe(draft["fields"]) or "尚未识别到明确参数。") + "\n" + (
-        draft["question"] or "必填项已齐，请在 ERP 的微信草稿中核对。尚未正式提交。")
+        draft["question"] or "必填项已齐。可单独发“生成线稿”查看订货单，或在 ERP 的微信草稿中核对。尚未正式提交。")
 
 
 async def advance(body, draft):
@@ -250,7 +274,8 @@ async def advance(body, draft):
         return None, "草稿原文已超过 24000 字，本条未保存，请到 ERP 核对。"
     # Track prompts separately from confirmed values. Optional fields never block review.
     asked = draft.get("asked_optional", [])
-    question, note, new_keys = await run_in_threadpool(review, list(fields.values()), result["questions"], asked)
+    report = await run_in_threadpool(review, list(fields.values()), result["questions"], asked)
+    question, note, new_keys = report.required, report.note, report.new_keys
     prompt = "\n\n".join(filter(None, (question, note)))
     data = {"fields": list(fields.values()), "questions": result["questions"],
             "asked_optional": asked + new_keys, "last_prompt": prompt,
@@ -261,8 +286,9 @@ async def advance(body, draft):
 
 
 @router.post("/message", dependencies=[Depends(gateway)])
-async def receive(body: Message):
+async def receive(body: Message, request: Request):
     body.text = body.text.strip()
+    menu = not body.images and body.text.upper().strip("。！! ") in {"菜单", "你好", "您好", "ERP", "打开ERP", "网址"}
     if body.text == "接单状态" and not body.images:
         await run_in_threadpool(review, [], [])
         return {"reply": "西州 ERP 接单服务已连接，表单规则可用。"}
@@ -271,7 +297,10 @@ async def receive(body: Message):
             binding = con.execute("SELECT * FROM bindings WHERE peer=?", (body.peer,)).fetchone()
             code = re.fullmatch(r"绑定\s*([0-9a-fA-F]{12})", body.text)
             if not binding:
-                return {"reply": bind(con, body.peer, code[1]) if code else "请先在 ERP 的微信草稿中生成绑定码并发送绑定指令。"}
+                if code:
+                    return {"reply": bind(con, body.peer, code[1])}
+                return {"reply": "请先在 ERP 的微信草稿中生成绑定码并发送绑定指令。\n" +
+                        (MENU if menu else ERP_HOME + "?wx=drafts")}
             if body.text.startswith("绑定"):
                 return {"reply": "此微信已有绑定。更换账号前请先在原 ERP 账号解除绑定。"}
             uid, generation = binding["uid"], binding["generation"]
@@ -282,10 +311,31 @@ async def receive(body: Message):
             current = con.execute("SELECT * FROM drafts WHERE generation=? AND active=1", (generation,)).fetchone()
             draft = json.loads(current["content"]) if current else {"fields": [], "text": "", "question": "", "turn": 0}
         new = body.text == "新单" and not body.images
+        view = body.text == "查看草稿" and not body.images
         data = None
-        if new:
+        sheet = None
+        if menu:
+            reply = MENU + "\n\n接单指令：新单、查看草稿、生成线稿"
+        elif new:
             reply = "已切换到新单。请发客户、门型和尺寸。"
-        elif body.text == "查看草稿" and not body.images:
+        elif body.text in {"生成线稿", "生成线稿图", "重新生成线稿"}:
+            if body.images:
+                reply = "请先补充订单资料，再单独发送“生成线稿”。"
+            elif not current:
+                reply = "暂无当前草稿，请发客户、门型和尺寸。"
+            elif "image/jpeg" not in request.headers.get("accept", ""):
+                reply = "请先更新微信接单插件，再发送“生成线稿”。"
+            else:
+                report = await run_in_threadpool(review, draft["fields"], draft.get("questions", []))
+                reply = report.required
+                if not reply:
+                    try:
+                        sheet = await run_in_threadpool(request.app.state.render_weixin_sheet, report.form)
+                    except Exception:
+                        raise HTTPException(503, "线稿生成失败，请在 ERP 核对尺寸和图框。草稿已保留。") from None
+                    # A repeated message id must not reprint a different order, or store JPGs in receipts.
+                    reply = "本条出图请求已处理。如未收到图片，请重新发送“生成线稿”。"
+        elif view:
             reply = summary(draft) if current else "暂无当前草稿，请发客户、门型和尺寸。"
         else:
             data, reply = await advance(body, draft)
@@ -299,9 +349,16 @@ async def receive(body: Message):
                 raise HTTPException(409, "绑定或草稿已变化，请重试")
             if new:
                 con.execute("UPDATE drafts SET active=0 WHERE generation=?", (generation,))
+            draft_id = current["id"] if current else None
             if data:
-                draft_id = current["id"] if current else secrets.token_hex(12)
+                draft_id = draft_id or secrets.token_hex(12)
                 con.execute("INSERT OR REPLACE INTO drafts VALUES (?,?,?,1,?,?)",
                             (draft_id, uid, generation, now, json.dumps(data, ensure_ascii=False)))
+            if not menu and sheet is None and needs_entry(con, generation, now):
+                reply = f"西州 ERP（发“菜单”查看快捷入口）\n{ERP_HOME}\n\n" + reply
+            if draft_id and (view or menu or (data and not data["question"])):
+                reply += f"\n\n核对本单\n{ERP_HOME}?wx={draft_id}"
             con.execute("INSERT INTO receipts VALUES (?,?,?,?)", (generation, body.mid, now, reply))
+        if sheet is not None:
+            return Response(sheet, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
         return {"reply": reply}
