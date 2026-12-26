@@ -74,6 +74,14 @@ def _appearance(form, side):
         labels.update(fmks="反面款式", fmls="反面拉手")
         if form.get("has_inner"):
             labels["trim_style_inner"] = "内包套"
+    prefix = "back_" if side == "back" and not form.get("back_panel_same_as_front", True) else ""
+    style = form.get(prefix + "door_panel_style")
+    if style and style != "无造型":
+        labels[prefix + "door_panel_style"] = "门板布局"
+        for zone, name in zip("abc", ("A锁边", "B中间", "C合页")):
+            if style == "三列式布局":
+                labels[prefix + "panel_three_col_" + zone] = name + "宽(mm)"
+            labels[prefix + "panel_fill_" + zone] = zone.upper() + "区填充"
     return "，".join(f"{label}：{form[k]}" for k, label in labels.items() if form.get(k))
 
 

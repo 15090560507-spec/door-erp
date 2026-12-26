@@ -344,6 +344,12 @@ async def advance(body, draft, result):
             for key in (width, "trim_style_" + side):
                 fields.pop(key, None)
                 updates.pop(key, None)
+    for prefix in ("", "back_"):
+        style = prefix + "door_panel_style"
+        if style in updates and updates[style]["value"] != fields.get(style, {}).get("value"):
+            for zone in "abc":
+                fields.pop(prefix + "panel_three_col_" + zone, None)
+                fields.pop(prefix + "panel_fill_" + zone, None)
     if "door_type" in updates:
         if updates["door_type"]["value"] != "子母门":
             fields.pop("mother_door_width", None)

@@ -93,6 +93,22 @@ export function intakeDefaults(data: DoorFormData) {
   const prepareIntake = (fields: Partial<DoorFormData>) => {
     const base = fields.product_name && fields.product_name !== data.product_name ? withProductName(fields.product_name) : data;
     let next = { ...base, ...fields };
+    for (const prefix of ["", "back_"] as const) {
+      const style = `${prefix}door_panel_style` as const;
+      const a = `${prefix}panel_three_col_a` as const;
+      const b = `${prefix}panel_three_col_b` as const;
+      const c = `${prefix}panel_three_col_c` as const;
+      if (fields[style] || fields[a] || fields[b] || fields[c] ||
+          fields[`${prefix}panel_fill_a`] || fields[`${prefix}panel_fill_b`] || fields[`${prefix}panel_fill_c`]) {
+        next.panel_preset = "";
+        if (prefix) next.back_panel_same_as_front = false;
+      }
+      // CAD treats A+C as fixed before B. Do not let a default C swallow an explicit B.
+      if (next[style] === "三列式布局" && fields[b]) {
+        if (fields[c] && !fields[a]) next[a] = 0;
+        else if (!fields[c]) next[c] = 0;
+      }
+    }
     if (next.has_outer) next.trim_style_outer = normalizeTrim(next.trim_style_outer);
     if (next.has_inner) next.trim_style_inner = normalizeTrim(next.trim_style_inner);
     for (const key of ["zmls", "fmls"] as const) {
@@ -140,6 +156,21 @@ export function reviewIntake(data: DoorFormData, patch: Partial<DoorFormData>, q
     ? (["dw", "dh"] as const).filter(k => proposed[k] === DEFAULT_FORM_DATA[k] && patch[k] === undefined && confirmed[k] !== proposed[k])
     : [];
   const conflicts: string[] = [];
+  for (const [name, style] of [["正面", proposed.zmks], ["反面", proposed.fmks]]) {
+    if (/门板(?:设置|样式|布局)|[两二三23]列式|锁边\s*\d|中间板子?\s*\d/.test(style)) {
+      conflicts.push(name + "款式中混有门板设置，请重新发送该面款名和门板设置");
+    }
+  }
+  for (const prefix of ["", "back_"] as const) {
+    const side = prefix ? "反面" : "正面";
+    const style = proposed[`${prefix}door_panel_style`];
+    const widths = [patch[`${prefix}panel_three_col_a`], patch[`${prefix}panel_three_col_b`], patch[`${prefix}panel_three_col_c`]];
+    if (widths.some(Boolean) && style !== "三列式布局") conflicts.push(side + "门板分区宽度需要三列式布局");
+    if (widths.every(Boolean)) conflicts.push(side + "三列门板请只指定两个区宽，另一区自动计算");
+    if (style === "无造型" && (patch[`${prefix}panel_fill_a`] || patch[`${prefix}panel_fill_b`] || patch[`${prefix}panel_fill_c`])) {
+      conflicts.push(side + "门板有填充，请确认门板样式");
+    }
+  }
   const hasLight = patch.light_w !== undefined || patch.light_h !== undefined;
   const hasFrame = patch.dw !== undefined || patch.dh !== undefined;
   if (hasLight && hasFrame) conflicts.push("同时存在见光与总尺寸，请只选一组");

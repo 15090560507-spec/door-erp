@@ -13,12 +13,14 @@ from starlette.concurrency import run_in_threadpool
 from auth import ENTRY_ROLES, require_roles
 from quote_routes import ai_config_db, _normalize_ai_model, valid_speech_url
 from ai_routing import ASR_URL, DEEPSEEK_BASES, asr_wav, vision_config
+from intake_panels import PANEL_CHOICES, PANEL_FIELDS, PANEL_PROMPT, PANEL_WIDTHS, separate_panel_fields
 from reference_pattern_service import MAX_UPLOAD, prepare_image
 
 router = APIRouter(prefix="/api/door-intake", dependencies=[Depends(require_roles(*ENTRY_ROLES))])
 AUDIO_LIMIT = 20 * 1024 * 1024
 TEXT_LIMIT = 24000
 FIELDS = {
+    **PANEL_FIELDS,
     "dhdw": "订货单位", "gdmc": "项目名称", "ddh": "订单号", "dhrq": "交期 YYYY-MM-DD",
     "sl": "数量（如 2 樘）", "product_name": "产品名称（不含厚度）", "material": "材料厚度（如 0.8mm）",
     "ys": "颜色", "mshd": "门扇厚度", "qh": "墙厚", "zmks": "正面款式", "fmks": "反面款式",
@@ -34,6 +36,7 @@ FIELDS = {
     "frame_assembly": "框套是否分体", "installation_method": "安装方式",
 }
 CHOICES = {
+    **PANEL_CHOICES,
     "door_type": ["单门", "对开门", "子母门", "四开门", "两定两开", "折叠四开门"],
     "sel_kx": ["左开", "右开", "左右开"], "sel_nk": ["内开", "外开", "内外开"],
     "sel_qc": ["玻璃", "封闭", "无"], "frame_assembly": ["框套一体", "框套分体"],
@@ -41,7 +44,8 @@ CHOICES = {
 }
 DIMENSIONS = {"dw", "dh", "light_w", "light_h", "qc_height", "mid_clear_width", "mother_door_width",
               "trim_front_in", "trim_back_in", "lock_core_height", "mshd"}
-FLAGS = {"has_outer", "has_inner", "has_pillar"}
+DIMENSIONS.update(PANEL_WIDTHS)
+FLAGS = {"has_outer", "has_inner", "has_pillar", "back_panel_same_as_front"}
 
 
 class Intake(BaseModel):
@@ -108,6 +112,7 @@ def review_result(content, source, image_count=0, *, weixin=False):
     questions = list(dict.fromkeys(CLARIFICATIONS[q.strip()] for q in raw.get("questions", [])
                                    if isinstance(q, str) and q.strip() in CLARIFICATIONS))
     fields = []
+    separate_panel_fields(raw["fields"], source, questions)
     for key, item in raw["fields"].items():
         if key not in FIELDS:
             continue
@@ -129,11 +134,17 @@ def review_result(content, source, image_count=0, *, weixin=False):
         if image is not None:
             field["image"] = image
         fields.append(field)
+    back = next((f for f in fields if f["key"] in PANEL_FIELDS and f["key"].startswith("back_")
+                 and f["key"] != "back_panel_same_as_front"), None)
+    if back:
+        key = "back_panel_same_as_front"
+        fields = [f for f in fields if f["key"] != key]
+        fields.append({**back, "key": key, "label": FIELDS[key], "value": False})
     reply = raw.get("reply")
     result = {"fields": fields, "questions": questions, "reply": reply.strip()[:300] if isinstance(reply, str) else ""}
     if weixin and raw.get("orderIntent") in ("new", "update", "clarify"):
         result["orderIntent"] = raw["orderIntent"]
-    if weixin and not image_count and not raw["fields"] and not raw.get("questions"):
+    if weixin and not image_count and not raw["fields"] and not raw.get("questions") and not questions:
         if raw.get("drawing") in ("sheet", "effect", "view"):
             result["drawing"] = raw["drawing"]
     return result
@@ -184,6 +195,7 @@ reply 用简短中文陈述本轮，不要提问，不要宣称已填表或保�
 选填项仅提取明确提供的值。未回答、不填、不改、跳过、按常规都省略对应字段，不清空原值、不回填默认值。未明确交货日期不要填今天。
 字段字典 {json.dumps(FIELDS, ensure_ascii=False)}。枚举 {json.dumps(CHOICES, ensure_ascii=False)}。
 以下字段是正整数毫米：{sorted(DIMENSIONS)}，布尔值：{sorted(FLAGS)}，其余为字符串。"""
+    prompt += PANEL_PROMPT
     if weixin:
         prompt += """
 微信省略 reply，另返回 orderIntent。根据本轮语义和 context.known 判断用户是在开新单 new、

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import ezdxf
+from ezdxf.render.hatching import hatch_entity
 
 
 @dataclass
@@ -136,7 +137,11 @@ def _collect_entity(entity: Any, primitives: list[Primitive], depth: int = 0,
                 primitives.append(Primitive("insert", layer, [insert], {"text": name}))
             return
 
-    if kind == "LINE":
+    if kind == "HATCH" and layer == "A-DOOR-HATCH" and depth == 0:
+        # Use the pattern and clipping boundary written by CAD, including mirrored leaves.
+        for start, end in hatch_entity(entity, jiggle_origin=False):
+            primitives.append(Primitive("line", layer, [_point(start), _point(end)], {}))
+    elif kind == "LINE":
         primitives.append(Primitive("line", layer, [_point(entity.dxf.start), _point(entity.dxf.end)], {}))
     elif kind == "LWPOLYLINE":
         has_bulge = any(abs(float(point[4] or 0)) > 1e-9 for point in entity.get_points("xyseb"))

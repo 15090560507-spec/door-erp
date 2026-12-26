@@ -470,6 +470,63 @@ def test_real_order_plot_preserves_other_view_and_annotation_area(preview, setup
     assert render.call_count == 2
 
 
+def test_panel_message_draws_two_real_back_stripes_not_title_text(preview, setup, tmp_path):
+    import ezdxf
+    import main
+    from drawing import _hatch_bounds
+    from rendering.cad_line_art import door_bounds
+    from rendering.cad_sheet_jpg import _fit_plot_window
+
+    send, _, _, model = preview
+    text = "反面款式：品借款，背面门板设置：三列式，锁边180mm 中间板子100mm竖条款  指纹锁：无"
+    answer(model, text, fmks="品借款，三列式，锁边180mm 中间板子100mm竖条款", fingerprint_lock="无")
+    reply = send("panel", text).json()["reply"]
+    assert "反面款式：品借款" in reply and "反面门板B区填充：竖条" in reply
+    plot = setup[0].app.state.render_weixin_sheet = Mock(wraps=main._weixin_sheet)
+    response = send("print", "生成线稿图！")
+    assert response.headers["content-type"] == "image/jpeg", response.text[:160]
+    form = plot.call_args.args[0]
+    assert form["fmks"] == "品借款" and form["zmks"] == "平板"
+    assert not form["back_panel_same_as_front"] and form["door_panel_style"] == "无造型"
+    assert form["back_door_panel_style"] == "三列式布局"
+    assert [form["back_panel_three_col_" + k] for k in "abc"] == [180, 100, 0]
+    assert [form["back_panel_fill_" + k] for k in "abc"] == ["", "竖条", ""]
+    key, source, _ = main._cached_cad(main.CADRequest(**form))
+    sheet, _ = main._cached_cad_sheet_jpg(key, source)
+    drawing = ezdxf.read(io.StringIO(source.decode()))
+    left, right, _, _ = door_bounds(source.decode())["back"]
+    stripes = sorted(_hatch_bounds(h) for h in drawing.modelspace().query("HATCH")
+                     if h.dxf.layer == "A-DOOR-HATCH")
+    assert len(stripes) == 2
+    for x0, _, x1, _ in stripes:
+        assert left < x0 < x1 < right and x1 - x0 == pytest.approx(100)
+    image = Image.open(io.BytesIO(response.content))
+    xmin, xmax, ymin, ymax = _fit_plot_window(sheet["cadBBox"], image.size)
+    for x0, y0, x1, y1 in stripes:
+        # Exclude both panel outlines: the JPEG must contain actual vertical fill lines.
+        x = round((x0 + 8 - xmin) * image.width / (xmax - xmin))
+        end = round((x1 - 8 - xmin) * image.width / (xmax - xmin))
+        y = round((ymax - (y0 + y1) / 2) * image.height / (ymax - ymin))
+        stripe = image.crop((x, y - 60, end, y + 60)).convert("L")
+        assert min(stripe.resize((stripe.width, 1)).getdata()) < 160
+    image.thumbnail((1500, 1100))
+    image.save(tmp_path / "panel-preview.jpg", quality=95)
+    assert stripes[1][0] - stripes[0][2] == pytest.approx(362)
+
+
+def test_panel_edit_does_not_replace_product_name_and_old_fields_block_print(preview, setup):
+    send, _, _, model = preview
+    text = "正面门板设置：三列式，锁边160毫米，中间区宽80mm竖条"
+    answer(model, text, zmks="竖条款")
+    send("panel", text)
+    plot = setup[0].app.state.render_weixin_sheet = Mock(return_value=b"jpg")
+    send("print", "生成线稿")
+    form = plot.call_args.args[0]
+    assert form["zmks"] == "平板" and form["panel_fill_b"] == "竖条"
+    assert [form["panel_three_col_" + k] for k in "abc"] == [160, 80, 0]
+    assert "门板设置" in wx.review([{"key": "fmks", "value": "品借款，三列式，锁边180mm"}], []).required
+
+
 def test_effect_confirmation_and_cached_image(preview):
     send, render, front, model = preview
     offer = send("offer", "生成效果图！").json()["reply"]

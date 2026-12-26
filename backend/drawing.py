@@ -2144,7 +2144,7 @@ def draw_door_in_frame(
             if panel_style == "三列式布局":
                 widths = resolve_three_col_widths(abs(px2 - px1), settings)
                 if not widths:
-                    continue
+                    raise ValueError("三列式门板分区宽度超出门扇可用范围，请核对锁边、中间和合页区宽度")
                 a_width, _b_width, c_width = widths
                 lock_line_x = lock_edge + direction * a_width
                 hinge_line_x = hinge_edge - direction * c_width
