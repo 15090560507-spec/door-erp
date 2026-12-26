@@ -19,7 +19,6 @@ import QuoteItemsTable from "@/components/QuoteItemsTable";
 import QuoteDoorQuantity from "@/components/QuoteDoorQuantity";
 import QuotePreview from "@/components/QuotePreview";
 import AccessoryModal from "@/components/AccessoryModal";
-import AiConfigModal from "@/components/AiConfigModal";
 import AiAnalysisPanel from "@/components/AiAnalysisPanel";
 import QuoteHistoryModal from "@/components/QuoteHistoryModal";
 import TaskProjectCombobox from "@/components/TaskProjectCombobox";
@@ -28,8 +27,6 @@ import { localDateYmd } from "@/lib/dateTime";
 import { calculateDoorAreas } from "@/lib/doorAreas";
 import { DEFAULT_EXTRA_TRIM_FACTOR, editOuterQuoteRows, linkExtraTrimPrices, outerQuoteBasis } from "@/lib/quoteOuterPricing";
 import { changeTrimPrice, switchQuoteBasis } from "@/lib/quoteMode";
-import { useAuth } from "@/hooks/useAuth";
-import { isBusinessAdmin } from "@/lib/managementAccess";
 
 type QuoteFeedback = {
   tone: "success" | "error";
@@ -300,8 +297,6 @@ async function resolveAiAccessoryRows(accessories: string[]): Promise<{
 }
 
 export default function QuotePage() {
-  const { user } = useAuth();
-  const canConfigureAi = isBusinessAdmin(user);
   const taskQuoteRequestRef = useRef<Record<number, number>>({});
   const requestSequence = useRef(0);
   // Form state
@@ -316,7 +311,6 @@ export default function QuotePage() {
 
   // Modal state
   const [accessoryOpen, setAccessoryOpen] = useState(false);
-  const [aiConfigOpen, setAiConfigOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [feedback, setFeedback] = useState<QuoteFeedback | null>(null);
   const [saveConfirmation, setSaveConfirmation] = useState<{ saveAsNew: boolean; message: string } | null>(null);
@@ -806,12 +800,6 @@ export default function QuotePage() {
           >
             配件库
           </button>
-          {canConfigureAi && <button
-            onClick={() => setAiConfigOpen(true)}
-            className="px-3.5 py-1.5 text-[13px] font-medium rounded-lg bg-white border border-[#E5E5EA]/60 text-[#1C1C1E] hover:bg-[#F2F2F7] transition-colors"
-          >
-            AI 模型配置
-          </button>}
           <button
             onClick={() => setHistoryOpen(true)}
             className="px-3.5 py-1.5 text-[13px] font-medium rounded-lg bg-white border border-[#E5E5EA]/60 text-[#1C1C1E] hover:bg-[#F2F2F7] transition-colors"
@@ -1154,7 +1142,6 @@ export default function QuotePage() {
         </div>
       )}
       <AccessoryModal open={accessoryOpen} onClose={() => setAccessoryOpen(false)} />
-      {canConfigureAi && aiConfigOpen && <AiConfigModal open onClose={() => setAiConfigOpen(false)} />}
       <QuoteHistoryModal open={historyOpen} onClose={() => setHistoryOpen(false)} onLoad={handleLoadQuote} />
     </div>
   );

@@ -23,6 +23,7 @@ import {
   Pin,
   PinOff,
   Scissors,
+  Settings2,
   ShoppingCart,
   Sparkles,
   Warehouse,
@@ -47,6 +48,7 @@ const MODULE_ICONS: Record<ModuleName, ComponentType<{ size?: number; strokeWidt
   下料: Scissors,
   效果渲染: Sparkles,
   报价系统: Calculator,
+  模型配置: Settings2,
   订单确认: ClipboardList,
   生产管理: Factory,
   采购管理: ShoppingCart,
@@ -58,6 +60,7 @@ const MODULE_ICONS: Record<ModuleName, ComponentType<{ size?: number; strokeWidt
 function moduleRoute(module: ModuleName) {
   if (DRAWING_MODULES.includes(module)) return "/dashboard";
   if (module === "报价系统") return "/quote";
+  if (module === "模型配置") return "/models";
   if (module === "效果渲染") return "/render";
   if (module === "下料") return "/cutting";
   if (module === "订单确认") return "/orders";
@@ -71,6 +74,7 @@ function moduleRoute(module: ModuleName) {
 
 function moduleFromPath(pathname: string): ModuleName | null {
   if (pathname.startsWith("/quote")) return "报价系统";
+  if (pathname.startsWith("/models")) return "模型配置";
   if (pathname.startsWith("/render")) return "效果渲染";
   if (pathname.startsWith("/cutting") || pathname.startsWith("/door-cad/frame")) return "生产管理";
   if (pathname.startsWith("/orders")) return "订单确认";
@@ -100,7 +104,8 @@ export default function TopNav({ collapsed, mobileOpen, onCloseMobile, onOpenMob
   const [businessOpen, setBusinessOpen] = useState(false);
 
   const availableItems = useMemo(
-    () => MODULE_OPTIONS.filter((item) => !MANAGEMENT_MODULES.includes(item.module) || canAccessManagement(user, item.module)),
+    () => MODULE_OPTIONS.filter(({ module }) =>
+      (module !== "模型配置" && !MANAGEMENT_MODULES.includes(module)) || canAccessManagement(user, module)),
     [user],
   );
   const drawingItems = availableItems.filter((item) => !MANAGEMENT_MODULES.includes(item.module));

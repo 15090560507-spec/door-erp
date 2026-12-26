@@ -20,6 +20,7 @@ const MODULE_PERMISSIONS: Partial<Record<ModuleName, string[]>> = {
   "工资管理": ["payroll.read", "attendance.write"],
 };
 const PATH_MODULES: Record<string, ModuleName> = {
+  "/models": "模型配置",
   "/orders": "订单确认", "/cutting": "下料", "/door-cad/frame": "下料",
   "/production": "生产管理", "/purchasing": "采购管理", "/inventory": "库存管理",
   "/master-data": "基础资料", "/payroll": "工资管理",

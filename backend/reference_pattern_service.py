@@ -68,7 +68,7 @@ def infer_pattern(config: dict, image: bytes) -> dict:
         with httpx.Client(timeout=httpx.Timeout(100, connect=15), follow_redirects=False) as client:
             with client.stream("POST", url, json=payload, headers={"Authorization": f"Bearer {config['apiKey']}"}) as response:
                 if response.status_code >= 400:
-                    raise ValueError(f"模型接口返回{response.status_code}，请检查报价AI配置、余额和视觉/JSON支持")
+                    raise ValueError(f"模型接口返回{response.status_code}，请检查「对话与报价」配置、余额和视觉/JSON支持")
                 raw = bytearray()
                 for chunk in response.iter_bytes():
                     raw.extend(chunk)
@@ -129,7 +129,7 @@ class ReferencePatternService:
         image = prepare_image(raw)
         config = dict(self.config_loader())
         if not all(str(config.get(key) or "").strip() for key in ("baseUrl", "apiKey", "model")):
-            raise ValueError("请先在报价系统的AI模型配置中填写视觉模型连接")
+            raise ValueError("请管理员在「模型配置」的「对话与报价」中配置视觉模型")
         if not config["baseUrl"].startswith(("https://", "http://")):
             raise ValueError("AI服务地址无效")
         digest = hashlib.sha256(image + json.dumps({key: config.get(key) for key in ("model", "baseUrl", "endpointPath")}, sort_keys=True).encode()).hexdigest()

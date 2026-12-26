@@ -82,7 +82,7 @@ async def prepare(action, state, form, build_front):
         return Effect(PENDING)
     config = _model()
     if not config:
-        return Effect("没有可用的图生图模型。请先在 ERP 的效果渲染中配置并启用图片编辑模型。")
+        return Effect("没有可用的图生图模型。请管理员在 ERP「模型配置」中启用图片编辑模型。")
     signature = _signature(form, config)
     if action == "effect":
         return Effect(

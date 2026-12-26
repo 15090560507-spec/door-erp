@@ -1,195 +1,128 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { X } from "lucide-react";
-import { getAiConfig, updateAiConfig } from "@/lib/quoteApi";
+import { updateAiConfig } from "@/lib/quoteApi";
 import type { AiConfig } from "@/lib/quoteTypes";
+import { createRenderModelConfig, updateRenderModelConfig, type RenderModelConfig } from "@/lib/renderApi";
+
+export type ModelEditor =
+  | { kind: "chat" | "speech"; config: AiConfig }
+  | { kind: "image"; config?: RenderModelConfig };
 
 interface Props {
-  open: boolean;
+  editor: ModelEditor;
   onClose: () => void;
+  onAiSaved: (config: AiConfig) => void;
+  onImageSaved: (config: RenderModelConfig) => void;
 }
 
-export default function AiConfigModal({ open, onClose }: Props) {
-  const [config, setConfig] = useState<AiConfig>({
-    baseUrl: "",
-    endpointPath: "/chat/completions",
-    apiKey: "",
-    hasApiKey: false,
-    model: "",
-    prompt: "",
-    updatedAt: "",
-  });
-  const [status, setStatus] = useState<{ tone: "success" | "error"; message: string } | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [loaded, setLoaded] = useState(false);
-  const [loadVersion, setLoadVersion] = useState(0);
-  const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+const field = "mt-1 block w-full rounded-md border border-zinc-300 px-3 py-2 text-sm font-normal text-zinc-900 focus:border-blue-600 focus:outline-blue-600";
 
-  useEffect(() => () => {
-    if (closeTimer.current) clearTimeout(closeTimer.current);
-  }, []);
+function KeyField({ saved }: { saved?: boolean }) {
+  return <label>API Key
+    <input name="apiKey" type="password" autoComplete="new-password" className={field}
+      placeholder={saved ? "密钥已保存，留空不修改" : "填写 API Key"} />
+  </label>;
+}
+
+export default function AiConfigModal({ editor, onClose, onAiSaved, onImageSaved }: Props) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const image = editor.kind === "image" ? editor.config : undefined;
+  const [apiType, setApiType] = useState(image?.apiType || "openai_images_edits");
+  const [endpoint, setEndpoint] = useState(image?.endpoint || "/images/edits");
+  const title = editor.kind === "chat" ? "对话与报价" : editor.kind === "speech" ? "语音转写"
+    : image ? "编辑生图模型" : "新增生图模型";
 
   useEffect(() => {
-    if (!open) return;
-    let active = true;
-    (async () => {
-      try {
-        const data = await getAiConfig();
-        if (!active) return;
-        setConfig({ ...data, apiKey: "" });
-        setLoaded(true);
-        setStatus(null);
-      } catch (error) {
-        if (active) setStatus({ tone: "error", message: errorMessage(error, "读取配置失败") });
-      } finally {
-        if (active) setLoading(false);
-      }
-    })();
-    return () => { active = false; };
-  }, [open, loadVersion]);
+    const node = dialog.current!;
+    node.showModal();
+    return () => node.close();
+  }, []);
 
-  async function handleSave() {
-    if (!loaded || loading || saving || status?.tone === "success") return;
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (saving) return;
+    const data = new FormData(event.currentTarget);
+    const value = (name: string) => String(data.get(name) ?? "").trim();
+    const apiKey = value("apiKey");
+    const model = value("model");
+    const baseUrl = value("baseUrl");
+    setError("");
     setSaving(true);
-    setStatus(null);
     try {
-      const updated = await updateAiConfig({
-        baseUrl: config.baseUrl,
-        endpointPath: config.endpointPath,
-        apiKey: config.apiKey,
-        speechUrl: config.speechUrl?.trim(),
-        speechModel: config.speechModel?.trim(),
-        speechKey: config.speechKey?.trim(),
-        model: config.model,
-        prompt: config.prompt,
-      });
-      setConfig({ ...updated, apiKey: "" });
-      setStatus({ tone: "success", message: "AI 配置已保存" });
-      closeTimer.current = setTimeout(() => onClose(), 800);
-    } catch (err: unknown) {
-      setStatus({ tone: "error", message: errorMessage(err, "保存失败") });
-    } finally {
+      if (editor.kind === "image") {
+        const input = {
+          name: value("name"), provider: value("provider"), baseUrl, apiKey, model,
+          endpoint: endpoint.trim(), apiType,
+        };
+        const saved = image ? await updateRenderModelConfig(image.id, input)
+          : await createRenderModelConfig({ ...input, defaultSize: "original", timeoutSeconds: 180, enabled: true });
+        onImageSaved(saved);
+      } else {
+        const patch = editor.kind === "speech"
+          ? { speechUrl: baseUrl, speechKey: apiKey, speechModel: model }
+          : { baseUrl, apiKey, model, endpointPath: value("endpointPath"), prompt: String(data.get("prompt") ?? "") };
+        onAiSaved(await updateAiConfig(patch));
+      }
+      onClose();
+    } catch (err) {
+      setError((err as { userMessage?: string }).userMessage || "保存失败，请检查配置后重试");
       setSaving(false);
     }
   }
 
-  if (!open) return null;
-
   return (
-    <div className="ui-dialog-backdrop" onClick={() => { if (!saving) onClose(); }}>
-      <div
-        className="ui-dialog"
-        onClick={(event) => event.stopPropagation()}
-      >
+    <dialog ref={dialog} aria-labelledby="model-editor-title" className="m-auto w-[min(560px,94%)] rounded-lg backdrop:bg-black/40"
+      onCancel={e => { e.preventDefault(); if (!saving) onClose(); }}>
+      <form className="ui-dialog" onSubmit={save}>
         <div className="ui-dialog__header">
-          <div>
-            <h3 className="ui-dialog__title">AI 模型配置</h3>
-            <p className="ui-dialog__description">报价识别与图纸开单共用模型连接，提示词只用于报价。</p>
-          </div>
-          <button onClick={onClose} disabled={saving} className="ui-dialog__close" aria-label="关闭">
-            <X size={18} />
-          </button>
+          <h2 id="model-editor-title" className="ui-dialog__title">{title}</h2>
+          <button type="button" className="ui-dialog__close" aria-label="关闭" disabled={saving} onClick={onClose}><X size={18} /></button>
         </div>
-
         <div className="ui-dialog__body">
-          {loading && <p role="status" className="mb-3 text-sm text-[#62626B]">正在读取配置…</p>}
-          <fieldset disabled={loading || !loaded || saving} className="min-w-0 space-y-4 border-0 p-0 disabled:opacity-60">
-          <label className="block">
-            <span className="text-[13px] font-medium text-[#62626B]">Base URL</span>
-            <input
-              type="text"
-              value={config.baseUrl}
-              onChange={(event) => setConfig({ ...config, baseUrl: event.target.value })}
-              placeholder="https://api.moonshot.cn/v1"
-              className="mt-1 w-full border border-[#D7D7DE] px-3 py-2 text-sm focus:border-[#007AFF] focus:outline-none"
-            />
-          </label>
-
-          <label className="block">
-            <span className="text-[13px] font-medium text-[#62626B]">Endpoint Path</span>
-            <input
-              type="text"
-              value={config.endpointPath}
-              onChange={(event) => setConfig({ ...config, endpointPath: event.target.value })}
-              placeholder="/chat/completions"
-              className="mt-1 w-full border border-[#D7D7DE] px-3 py-2 text-sm focus:border-[#007AFF] focus:outline-none"
-            />
-          </label>
-
-          <label className="block">
-            <span className="text-[13px] font-medium text-[#62626B]">模型名</span>
-            <input
-              type="text"
-              value={config.model}
-              onChange={(event) => setConfig({ ...config, model: event.target.value })}
-              placeholder="moonshot-v1-8k-vision-preview"
-              className="mt-1 w-full border border-[#D7D7DE] px-3 py-2 text-sm focus:border-[#007AFF] focus:outline-none"
-            />
-          </label>
-
-          <label className="block">
-            <span className="text-[13px] font-medium text-[#62626B]">API Key</span>
-            <input
-              type="password"
-              value={config.apiKey || ""}
-              onChange={(event) => setConfig({ ...config, apiKey: event.target.value })}
-              placeholder={config.hasApiKey ? "API Key 已保存，留空则不修改" : "粘贴你的 API Key"}
-              className="mt-1 w-full border border-[#D7D7DE] px-3 py-2 text-sm focus:border-[#007AFF] focus:outline-none"
-            />
-          </label>
-
-          <label className="block">
-            <span className="text-[13px] font-medium text-[#62626B]">识别提示词</span>
-            <textarea
-              value={config.prompt}
-              onChange={(event) => setConfig({ ...config, prompt: event.target.value })}
-              rows={8}
-              className="mt-1 w-full resize-y border border-[#D7D7DE] px-3 py-2 text-sm focus:border-[#007AFF] focus:outline-none"
-            />
-          </label>
-          <details className="border-t border-[#E5E5EA] pt-3">
-            <summary className="cursor-pointer text-sm font-semibold">语音转写（可选）</summary>
-            {([
-              ["speechUrl", "转写接口完整地址", "https://…/v1/audio/transcriptions"],
-              ["speechModel", "转写模型名", "语音服务商提供的模型名"],
-              ["speechKey", "转写 API Key", config.hasSpeechKey ? "密钥已保存，留空不修改" : "语音服务商提供的独立密钥"],
-            ] as const).map(([key, label, placeholder]) => (
-              <label key={key} className="mt-3 block text-[13px] font-medium text-[#62626B]">
-                {label}
-                <input type={key === "speechKey" ? "password" : "text"} autoComplete="off"
-                  value={config[key] ?? ""} placeholder={placeholder}
-                  onChange={e => setConfig({ ...config, [key]: e.target.value })}
-                  className="mt-1 w-full border border-[#D7D7DE] px-3 py-2 text-sm focus:border-[#007AFF] focus:outline-none" />
-              </label>
-            ))}
-          </details>
+          <fieldset disabled={saving} className="grid min-w-0 gap-4 text-[13px] font-medium text-zinc-700">
+            {editor.kind === "speech" ? <>
+              <label>转写接口完整地址<input type="url" name="baseUrl" className={field} defaultValue={editor.config.speechUrl} placeholder="https://…/v1/audio/transcriptions" /></label>
+              <label>转写模型名<input name="model" className={field} defaultValue={editor.config.speechModel} /></label>
+              <KeyField saved={editor.config.hasSpeechKey} />
+            </> : <>
+              {editor.kind === "image" && <>
+                <label>配置名称<input required pattern=".*\S.*" name="name" className={field} defaultValue={image?.name} /></label>
+                <label>服务商<select name="provider" className={field} defaultValue={image?.provider || "image2_proxy"}>
+                  <option value="image2_proxy">Image2 中转站</option>
+                  <option value="openai_compatible">OpenAI 兼容</option>
+                  <option value="volcengine_ark">火山方舟</option>
+                </select></label>
+                <label>接口类型<select className={field} value={apiType} onChange={event => {
+                  const type = event.target.value;
+                  setApiType(type);
+                  if (["/images/edits", "/images/generations"].includes(endpoint))
+                    setEndpoint(type === "openai_images_edits" ? "/images/edits" : "/images/generations");
+                }}>
+                  <option value="openai_images_edits">OpenAI Images Edits</option>
+                  <option value="openai_images_generations">OpenAI Images Generations</option>
+                  <option value="ark_images_generations">Ark Images Generations</option>
+                </select></label>
+              </>}
+              <label>Base URL<input type="url" required name="baseUrl" className={field} defaultValue={editor.config?.baseUrl} /></label>
+              <label>接口路径{editor.kind === "image"
+                ? <input required className={field} value={endpoint} onChange={e => setEndpoint(e.target.value)} />
+                : <input name="endpointPath" className={field} defaultValue={editor.config.endpointPath || "/chat/completions"} />}</label>
+              <label>模型名<input required pattern=".*\S.*" name="model" className={field} defaultValue={editor.config?.model ?? "image2"} /></label>
+              <KeyField saved={editor.config?.hasApiKey} />
+              {editor.kind === "chat" && <label>报价识别提示词<textarea name="prompt" rows={6} className={field} defaultValue={editor.config.prompt} /></label>}
+            </>}
           </fieldset>
         </div>
-
-        <div className="ui-dialog__footer flex-wrap justify-between">
-          {status ? (
-            <span role={status.tone === "error" ? "alert" : "status"} className={`min-w-0 w-full break-words text-[13px] sm:w-auto ${status.tone === "error" ? "text-[#C93531]" : "text-[#248A3D]"}`}>{status.message}</span>
-          ) : (
-            <span />
-          )}
-          <div className="flex w-full shrink-0 flex-wrap gap-2 sm:w-auto [&_button]:whitespace-nowrap">
-            {!loaded && !loading && <button type="button" onClick={() => { setStatus(null); setLoading(true); setLoadVersion(value => value + 1); }} className="ui-button ui-button--secondary">重新读取</button>}
-            <button onClick={onClose} disabled={saving} className="ui-button ui-button--secondary">
-              取消
-            </button>
-            <button onClick={handleSave} disabled={saving || loading || !loaded || status?.tone === "success"} className="ui-button ui-button--primary">
-              {saving ? "保存中..." : "保存 AI 配置"}
-            </button>
-          </div>
+        <div className="ui-dialog__footer flex-wrap">
+          {error && <p role="alert" className="w-full break-words text-sm text-red-700">{error}</p>}
+          <button type="button" className="ui-button ui-button--secondary" onClick={onClose} disabled={saving}>取消</button>
+          <button type="submit" className="ui-button ui-button--primary" disabled={saving}>{saving ? "保存中…" : "保存配置"}</button>
         </div>
-      </div>
-    </div>
+      </form>
+    </dialog>
   );
-}
-
-function errorMessage(error: unknown, fallback: string) {
-  const value = error as { userMessage?: string; message?: string };
-  return value?.userMessage || value?.message || fallback;
 }

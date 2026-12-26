@@ -62,23 +62,26 @@ def main():
         resp = client.post("/api/ai-config", json={"baseUrl": "https://example.test/v1", "apiKey": "sk-nope", "model": "m"}, headers=regular)
         check("普通用户不能修改 AI 配置", resp.status_code == 403, resp.text)
 
-        resp = client.post(
-            "/api/render/model-configs",
-            json={
-                "name": "security-render-config",
-                "provider": "image2_proxy",
-                "baseUrl": "https://example.test",
-                "apiKey": "sk-nope",
-                "model": "gpt-image-2",
-                "endpoint": "/images/edits",
-                "apiType": "openai_images_edits",
-            },
-            headers=regular,
-        )
-        render_config_id = (resp.json().get("config") or {}).get("id") if resp.status_code == 200 else ""
-        check("普通用户能保存图片模型配置", resp.status_code == 200 and bool(render_config_id), resp.text)
-        if render_config_id:
-            client.delete(f"/api/render/model-configs/{render_config_id}", headers=regular)
+        url = "/api/render/model-configs"
+        config = {"name": "security-render-config", "baseUrl": "https://example.test",
+                  "apiKey": secret_key, "model": "test-image"}
+        check("普通用户不能新增生图模型", client.post(url, json=config, headers=regular).status_code == 403)
+        resp = client.post(url, json=config, headers=admin)
+        config_id = resp.json().get("config", {}).get("id")
+        check("管理员能新增生图模型且密钥不回显", bool(config_id) and secret_key not in resp.text)
+        if config_id:
+            item_url = f"{url}/{config_id}"
+            resp = client.get(url, headers=regular)
+            check("普通用户可选择启用的生图模型", secret_key not in resp.text and any(
+                c["id"] == config_id and c["hasApiKey"] for c in resp.json()["configs"]))
+            check("普通用户不能修改生图模型", client.put(item_url, json={"name": "changed"}, headers=regular).status_code == 403)
+            check("普通用户不能停用生图模型", client.delete(item_url, headers=regular).status_code == 403)
+            resp = client.put(item_url, json={"apiKey": "", "name": "changed"}, headers=admin)
+            check("管理员可改名且留空保留生图密钥", resp.json()["config"]["hasApiKey"] and secret_key not in resp.text)
+            check("管理员能停用生图模型", client.delete(item_url, headers=admin).status_code == 200)
+            for headers, visible in ((regular, False), (admin, True)):
+                configs = client.get(url, params={"includeDisabled": True}, headers=headers).json()["configs"]
+                check("仅管理员可查看停用模型", any(c["id"] == config_id for c in configs) == visible)
 
         resp = client.post("/api/login", json={"uid": normal_uid, "pwd": "security123"})
         login_data = resp.json()

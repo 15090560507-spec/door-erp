@@ -13,7 +13,8 @@ from .models import LineArtCropUpdate, RenderAssetUpdate, RenderModelConfigCreat
 from .segmentation import confirm_image_segmentation, create_image_segmentation
 from .storage import save_bytes
 from .service import create_asset_from_upload, create_render_task_request, execute_component_regeneration, execute_precise_render_task, execute_render_task, file_response_path, generate_task_psd
-from auth import get_current_user
+from auth import get_current_user, require_business_admin
+from business_permissions import is_business_admin
 
 
 render_router = APIRouter()
@@ -27,16 +28,16 @@ def render_health(current_user: dict = Depends(get_current_user)):
 
 @render_router.get("/api/render/model-configs")
 def list_model_configs(includeDisabled: bool = False, current_user: dict = Depends(get_current_user)):
-    return {"configs": render_db.list_model_configs(include_disabled=includeDisabled)}
+    return {"configs": render_db.list_model_configs(include_disabled=includeDisabled and is_business_admin(current_user))}
 
 
 @render_router.post("/api/render/model-configs")
-def create_model_config(data: RenderModelConfigCreate, current_user: dict = Depends(get_current_user)):
+def create_model_config(data: RenderModelConfigCreate, current_user: dict = Depends(require_business_admin)):
     return {"config": render_db.create_model_config(data.model_dump())}
 
 
 @render_router.put("/api/render/model-configs/{config_id}")
-def update_model_config(config_id: str, data: RenderModelConfigUpdate, current_user: dict = Depends(get_current_user)):
+def update_model_config(config_id: str, data: RenderModelConfigUpdate, current_user: dict = Depends(require_business_admin)):
     updated = render_db.update_model_config(config_id, data.model_dump(exclude_unset=True))
     if not updated:
         raise HTTPException(status_code=404, detail="模型配置不存在")
@@ -44,7 +45,7 @@ def update_model_config(config_id: str, data: RenderModelConfigUpdate, current_u
 
 
 @render_router.delete("/api/render/model-configs/{config_id}")
-def delete_model_config(config_id: str, current_user: dict = Depends(get_current_user)):
+def delete_model_config(config_id: str, current_user: dict = Depends(require_business_admin)):
     updated = render_db.update_model_config(config_id, {"enabled": False})
     if not updated:
         raise HTTPException(status_code=404, detail="模型配置不存在")

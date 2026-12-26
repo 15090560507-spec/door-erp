@@ -690,7 +690,7 @@ export default function DashboardPage() {
       const config = [...configs]
         .filter((item) => item.enabled && item.hasApiKey)
         .sort((a, b) => String(b.updatedAt || b.createdAt || "").localeCompare(String(a.updatedAt || a.createdAt || "")))[0];
-      if (!config) throw new Error("没有可用的效果渲染模型，请先在效果渲染页面配置并启用模型");
+      if (!config) throw new Error("没有可用的生图模型，请管理员在「模型配置」中启用。");
       const lineArt = await lineArtViewToFile(extraction.front, `${taskId}-front-line-art.png`);
       const panelFiles = front.map((p, i) => base64ImageToFile(p.b64, i));
       const handleFiles = hardware.map((p, i) => base64ImageToFile(p.b64, front.length + i));

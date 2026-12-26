@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { ArrowUp, AtSign, BookImage, Check, Download, FolderOpen, History, ImagePlus,
-  LoaderCircle, Paperclip, Plus, Search, Settings2, SlidersHorizontal, Star, X, FileBox, PanelsTopLeft, RotateCcw } from "lucide-react";
+  LoaderCircle, Paperclip, Plus, Search, SlidersHorizontal, Star, X, FileBox, PanelsTopLeft, RotateCcw } from "lucide-react";
 import { downloadFileFromUrl } from "@/lib/api";
 import { createRenderTask, getRenderTask, listRenderAssets, RENDER_CATEGORIES, updateRenderAsset,
   uploadRenderAsset, type RenderAsset, type RenderModelConfig, type RenderReferenceBindings,
@@ -12,7 +12,7 @@ import { matchAssets, searchAssets } from "@/lib/renderMentions";
 import { restoreRenderHistory } from "@/lib/renderHistory";
 import type { TaskItem } from "@/lib/types";
 
-type Dialog = "source" | "settings" | "advanced";
+type Dialog = "source" | "advanced";
 type Source = "direct" | "task" | "upload" | "dxf";
 type Props = {
   source: { type: Source; side: "front" | "back"; dxf: File | null; busy: boolean;
@@ -227,7 +227,7 @@ export default function RenderChat({ source, drawing, tasks, setTasks, configs, 
   async function send() {
     if (locked || catalogBusy) return;
     if (!hasLine) return open("source");
-    if (!config || !config.hasApiKey) return open("settings");
+    if (!config?.hasApiKey) return setError("请选择可用的生图模型，或联系管理员在「模型配置」中启用。");
     if (!text.trim() && !order && !chosen.length) {
       setError("请填写渲染要求或选用参考素材");
       return input.current?.focus();
@@ -279,9 +279,8 @@ export default function RenderChat({ source, drawing, tasks, setTasks, configs, 
       <span className="rc-spacer"/>
       <select aria-label="图片模型" value={configId} onChange={e=>selectConfig(e.target.value)}>
         <option value="">选择图片模型</option>
-        {configs.filter(c=>c.enabled).map(c=><option key={c.id} value={c.id}>{c.name || c.model}</option>)}
+        {configs.filter(c=>c.enabled).map(c=><option key={c.id} value={c.id} disabled={!c.hasApiKey}>{c.name || c.model}{!c.hasApiKey && "（缺少密钥）"}</option>)}
       </select>
-      <button title="模型设置" aria-label="模型设置" onClick={()=>open("settings")}><Settings2/></button>
       <button title="专业工具与历史记录" aria-label="专业工具与历史记录" onClick={()=>open("advanced")}><SlidersHorizontal/></button>
       <button title="素材库" aria-label="素材库" onClick={()=>panel("library")}><BookImage/><span>素材库</span></button>
     </header>

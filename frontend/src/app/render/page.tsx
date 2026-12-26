@@ -10,10 +10,8 @@ import { downloadFileFromUrl, getTask, getTasks } from "@/lib/api";
 import type { TaskItem } from "@/lib/types";
 import {
   RENDER_CATEGORIES,
-  createRenderModelConfig,
   createRenderTask,
   deleteRenderAsset,
-  deleteRenderModelConfig,
   deleteRenderTask,
   extractDxfLineArt,
   extractTaskLineArt,
@@ -23,10 +21,8 @@ import {
   listRenderModelConfigs,
   listRenderTasks,
   renderTaskFileToFile,
-  updateRenderModelConfig,
   updateLineArtCrop,
   uploadRenderAsset,
-  type ModelConfigInput,
   type RenderAsset,
   type RenderModelConfig,
   type RenderTask,
@@ -56,19 +52,6 @@ const LineArtCropEditor = dynamic(() => import("@/components/LineArtCropEditor")
   ssr: false,
   loading: () => <div className="flex min-h-72 items-center justify-center text-sm text-[#8E8E93]">正在加载裁剪工具...</div>,
 });
-const EMPTY_CONFIG: ModelConfigInput = {
-  name: "",
-  provider: "image2_proxy",
-  baseUrl: "",
-  apiKey: "",
-  model: "image2",
-  endpoint: "/images/edits",
-  apiType: "openai_images_edits",
-  defaultSize: "original",
-  timeoutSeconds: 180,
-  enabled: true,
-};
-
 interface ReferenceGroup {
   id: string;
   role: RenderReferenceRole;
@@ -108,15 +91,12 @@ function buildRenderPrompt(prompt: string, guidance: string) {
 }
 
 export default function RenderPage() {
-  const [dialog, setDialog] = useState<"settings" | "source" | "advanced" | null>(null);
+  const [dialog, setDialog] = useState<"source" | "advanced" | null>(null);
   const [configs, setConfigs] = useState<RenderModelConfig[]>([]);
   const [selectedConfigId, setSelectedConfigId] = useState("");
-  const [configForm, setConfigForm] = useState<ModelConfigInput>(EMPTY_CONFIG);
-  const [editingConfigId, setEditingConfigId] = useState("");
   const [assets, setAssets] = useState<RenderAsset[]>([]);
   const [knownAssets, setKnownAssets] = useState<Record<string, RenderAsset>>({});
   const [tasks, setTasks] = useState<RenderTask[]>([]);
-  const [modelConfigOpen, setModelConfigOpen] = useState(false);
   const [assetLibraryOpen, setAssetLibraryOpen] = useState(true);
   const [category, setCategory] = useState("门扇款式");
   const [search, setSearch] = useState("");
@@ -167,7 +147,7 @@ export default function RenderPage() {
     const initialize = async () => {
       try {
         const [nextConfigs, nextTasks, drawings] = await Promise.all([
-          listRenderModelConfigs(true, controller.signal),
+          listRenderModelConfigs(false, controller.signal),
           listRenderTasks(TASK_LIST_LIMIT, controller.signal),
           getTasks({ limit: 100, offset: 0 }, controller.signal),
         ]);
@@ -177,8 +157,6 @@ export default function RenderPage() {
         setDrawingTasks(drawings.tasks || []);
         const defaultConfig = pickDefaultConfig(nextConfigs);
         setSelectedConfigId(defaultConfig?.id || "");
-        setEditingConfigId(defaultConfig?.id || "");
-        if (defaultConfig) setConfigForm(formFromConfig(defaultConfig));
         const linkedId = new URLSearchParams(location.search).get("taskId");
         if (linkedId) {
           setLineArtBusy(true);
@@ -220,18 +198,13 @@ export default function RenderPage() {
 
   async function refreshAll() {
     const [nextConfigs, nextTasks] = await Promise.all([
-      listRenderModelConfigs(true),
+      listRenderModelConfigs(false),
       listRenderTasks(TASK_LIST_LIMIT),
     ]);
     setConfigs(nextConfigs);
     setTasks(nextTasks);
-    const nextSelectedConfigId = selectedConfigId || pickDefaultConfig(nextConfigs)?.id || "";
-    setSelectedConfigId(nextSelectedConfigId);
-    const config = nextConfigs.find((item) => item.id === nextSelectedConfigId);
-    if (config) {
-      setEditingConfigId(config.id);
-      setConfigForm(formFromConfig(config));
-    }
+    setSelectedConfigId(current => nextConfigs.some(item => item.id === current)
+      ? current : pickDefaultConfig(nextConfigs)?.id || "");
     setActiveTask((current) => {
       if (!nextTasks.length) return null;
       if (!current) return nextTasks[0];
@@ -244,12 +217,7 @@ export default function RenderPage() {
   async function restoreHistoryTask(task: RenderTask) {
     setActiveTask(task);
     const restored = restoreRenderHistory(task);
-    setSelectedConfigId(restored.configId);
-    const restoredConfig = configs.find((item) => item.id === restored.configId);
-    if (restoredConfig) {
-      setEditingConfigId(restoredConfig.id);
-      setConfigForm(formFromConfig(restoredConfig));
-    }
+    setSelectedConfigId(configs.some(item => item.id === restored.configId) ? restored.configId : "");
     setPrompt(restored.prompt || DEFAULT_PROMPT);
     setSize(restored.size);
     setSelectedLineArtSide(restored.sourceSide);
@@ -368,36 +336,6 @@ export default function RenderPage() {
     await loadAssets({ reset: true });
   }
 
-  async function saveConfig(options: { silent?: boolean } = {}): Promise<RenderModelConfig | null> {
-    if (!configForm.name.trim() || !configForm.baseUrl.trim() || !configForm.model.trim()) {
-      setMessage("请填写配置名称、Base URL 和 Model");
-      return null;
-    }
-    const apiKeyDraft = configForm.apiKey || "";
-    const saved = editingConfigId
-      ? await updateRenderModelConfig(editingConfigId, configForm)
-      : await createRenderModelConfig(configForm);
-    const nextConfigs = await listRenderModelConfigs(true);
-    setConfigs(nextConfigs);
-    setSelectedConfigId(saved.id);
-    setEditingConfigId(saved.id);
-    setConfigForm(formFromConfig(saved));
-    if (!options.silent) setMessage(`模型配置已保存：${saved.model}，API Key ${apiKeyDraft || saved.hasApiKey ? "已保存" : "未填写"}`);
-    return saved;
-  }
-
-  function editConfig(config: RenderModelConfig) {
-    setSelectedConfigId(config.id);
-    setEditingConfigId(config.id);
-    setConfigForm(formFromConfig(config));
-  }
-
-  function handleSelectConfig(configId: string) {
-    setSelectedConfigId(configId);
-    const config = configs.find((item) => item.id === configId);
-    if (config) editConfig(config);
-  }
-
   async function removeAsset(assetId: string) {
     await deleteRenderAsset(assetId);
     setAssets((current) => current.filter((item) => item.id !== assetId));
@@ -493,6 +431,7 @@ export default function RenderPage() {
   }
 
   async function submitTask() {
+    if (!selectedConfig?.enabled || !selectedConfig.hasApiKey) return setMessage("请选择可用的生图模型，或联系管理员在「模型配置」中启用。");
     if (lineArtSource === "direct" && !lineArt) return setMessage("请上传线稿图");
     if (lineArtSource === "dxf" && !dxfFile) return setMessage("请上传 DXF 文件");
     if (lineArtSource !== "direct" && !lineArtExtraction) return setMessage("请先生成正面和反面线稿");
@@ -508,8 +447,6 @@ export default function RenderPage() {
     }
     if (!selectedLineArt) return setMessage("未选择可用线稿");
     setLoading(true);
-    setSubmitConfigText("正在保存当前模型配置...");
-    setMessage("正在保存当前模型配置...");
     const submittedAt = Date.now();
     setSubmitWatchSince(submittedAt);
     const taskAssetIds = Array.from(new Set(referenceGroups.flatMap((group) => group.assetIds)));
@@ -517,17 +454,12 @@ export default function RenderPage() {
     const referenceBindings = Object.fromEntries(referenceGroups.map((group) => [group.role, { assetIds: group.assetIds }])) as Record<RenderReferenceRole, { assetIds: string[] }>;
     const referenceFiles = Object.fromEntries(referenceGroups.map((group) => [group.role, group.files])) as Record<RenderReferenceRole, File[]>;
     try {
-      const saved = await saveConfig({ silent: true });
-      if (!saved) {
-        setLoading(false);
-        return;
-      }
-      const submitSummary = renderConfigSummary(saved);
+      const submitSummary = renderConfigSummary(selectedConfig);
       setSubmitConfigText(submitSummary);
       setMessage(`正在提交渲染任务：${submitSummary}`);
       const task = await Promise.race([
         createRenderTask({
-          modelConfigId: saved.id,
+          modelConfigId: selectedConfig.id,
           prompt: buildRenderPrompt(prompt, referencePromptGuidance),
           size: effectiveSize,
           count: 1,
@@ -762,19 +694,6 @@ export default function RenderPage() {
     };
   }, [activeTaskId, activeTaskStatus, submitWatchSince]);
 
-  async function removeConfig(configId: string) {
-    await deleteRenderModelConfig(configId);
-    const nextConfigs = await listRenderModelConfigs(true);
-    setConfigs(nextConfigs);
-    if (selectedConfigId === configId || editingConfigId === configId) {
-      const nextConfig = pickDefaultConfig(nextConfigs);
-      setSelectedConfigId(nextConfig?.id || "");
-      setEditingConfigId(nextConfig?.id || "");
-      setConfigForm(nextConfig ? formFromConfig(nextConfig) : EMPTY_CONFIG);
-    }
-    setMessage("模型配置已停用");
-  }
-
   async function removeTask(taskId: string) {
     try {
       await deleteRenderTask(taskId);
@@ -804,11 +723,10 @@ export default function RenderPage() {
   return (
     <div className="render-workspace">
       <RenderChat
-        dialog={dialog} configs={configs} configId={selectedConfigId} selectConfig={handleSelectConfig}
+        dialog={dialog} configs={configs} configId={selectedConfigId} selectConfig={setSelectedConfigId}
         tasks={tasks} setTasks={setTasks} preview={(src,title) => setPreviewImage({ src, title })}
         open={(target, source) => {
           setMessage("");
-          if (target === "settings") setModelConfigOpen(true);
           if (source && source !== lineArtSource) { setLineArtSource(source); setLineArtExtraction(null); }
           setDialog(target);
         }}
@@ -878,7 +796,7 @@ export default function RenderPage() {
             </button>
             <div className="mx-auto mb-3 h-8 w-8 animate-spin rounded-full border-2 border-[#007AFF] border-t-transparent" />
             <h2 className="text-[16px] font-semibold text-[#1C1C1E]">正在提交渲染任务</h2>
-            <p className="mt-2 text-[12px] leading-5 text-[#8E8E93]">{submitConfigText || "正在保存模型配置并上传图片..."}</p>
+            <p className="mt-2 text-[12px] leading-5 text-[#8E8E93]">{submitConfigText || "正在上传图片..."}</p>
           </div>
         </div>
       )}
@@ -886,50 +804,11 @@ export default function RenderPage() {
       {dialog && <div className="rc-overlay" onMouseDown={e => { if (e.target === e.currentTarget && !lineArtBusy) setDialog(null); }}>
       <div role="dialog" aria-modal="true" className="rc-options space-y-4" aria-label="渲染设置">
         <div className="rc-options-title">
-          <strong>{dialog === "settings" ? "模型设置" : dialog === "source" ? "结构线稿" : "专业工具与历史记录"}</strong>
+          <strong>{dialog === "source" ? "结构线稿" : "专业工具与历史记录"}</strong>
           <button type="button" disabled={lineArtBusy} aria-label="关闭设置" onClick={() => setDialog(null)}><X size={19}/></button>
         </div>
         {message && <p role="status" className="text-sm break-all text-blue-700">{message}</p>}
-      {dialog !== "source" && <section className="rounded-2xl border border-[#E5E5EA]/60 bg-white p-4">
-        <div className="mb-3 flex items-center justify-between">
-          <button type="button" onClick={() => setModelConfigOpen((value) => !value)} className="text-left">
-            <h2 className="text-[15px] font-semibold text-[#1C1C1E]">{modelConfigOpen ? "▼" : "▶"} 模型配置</h2>
-            {selectedConfig && <p className="mt-1 text-[12px] text-[#8E8E93]">当前：{selectedConfig.provider} / {selectedConfig.apiType} / {selectedConfig.model} / {selectedConfig.baseUrl || "未填写 Base URL"} / API Key {selectedConfig.hasApiKey ? "已保存" : "未保存"}</p>}
-          </button>
-          <div className="flex items-center gap-2">
-            <select value={selectedConfigId} onChange={(event) => handleSelectConfig(event.target.value)} className="rounded-lg border border-[#E5E5EA] bg-white px-3 py-2 text-[13px]">
-              <option value="">选择模型配置</option>
-              {configs.filter((item) => item.enabled).map((config) => <option key={config.id} value={config.id}>{config.name}</option>)}
-            </select>
-            <button type="button" onClick={() => void saveConfig()} className="rounded-lg bg-[#007AFF] px-3 py-2 text-[13px] font-medium text-white">保存配置</button>
-          </div>
-        </div>
-        {modelConfigOpen && <div className="grid grid-cols-1 gap-3 lg:grid-cols-4">
-          <Input label="配置名称" value={configForm.name} onChange={(value) => setConfigForm({ ...configForm, name: value })} />
-          <Select label="Provider" value={configForm.provider} onChange={(value) => setConfigForm({ ...configForm, provider: value })} options={[["image2_proxy", "Image2 中转站"], ["openai_compatible", "OpenAI 兼容"], ["volcengine_ark", "火山方舟"]]} />
-          <Input label="Base URL" value={configForm.baseUrl} onChange={(value) => setConfigForm({ ...configForm, baseUrl: value })} />
-          <Input label="API Key" type="password" value={configForm.apiKey || ""} onChange={(value) => setConfigForm({ ...configForm, apiKey: value })} placeholder={editingConfigId && selectedConfig?.hasApiKey ? "API Key 已保存，留空则不修改" : ""} />
-          <Input label="Model" value={configForm.model} onChange={(value) => setConfigForm({ ...configForm, model: value })} />
-          <Input label="Endpoint" value={configForm.endpoint} onChange={(value) => setConfigForm({ ...configForm, endpoint: value })} />
-          <Select label="API Type" value={configForm.apiType} onChange={(value) => setConfigForm({ ...configForm, apiType: value })} options={[["openai_images_edits", "OpenAI Images Edits"], ["openai_images_generations", "OpenAI Images Generations"], ["ark_images_generations", "Ark Images Generations"]]} />
-          <div className="flex items-end gap-2">
-            <button type="button" onClick={() => void saveConfig()} className="h-9 flex-1 rounded-lg bg-[#007AFF] px-3 text-[13px] font-medium text-white">{editingConfigId ? "保存配置" : "新增配置"}</button>
-            {editingConfigId && <button type="button" onClick={() => { setEditingConfigId(""); setConfigForm(EMPTY_CONFIG); }} className="h-9 rounded-lg bg-[#F2F2F7] px-3 text-[13px]">取消</button>}
-          </div>
-        </div>}
-        {modelConfigOpen && <div className="mt-3 flex flex-wrap gap-2">
-          {configs.map((config) => (
-            <span key={config.id} className="inline-flex items-center gap-1 rounded-full bg-[#F2F2F7] px-2 py-1 text-[12px] text-[#3C3C43]">
-              <button type="button" onClick={() => editConfig(config)} className="max-w-[260px] truncate">
-                {config.name || "未命名"} / {config.baseUrl || "未填 Base URL"} / {config.endpoint || ""} / {config.model || ""}{config.enabled ? "" : "（停用）"}
-              </button>
-              {config.enabled && <button type="button" onClick={() => removeConfig(config.id)} className="rounded-full px-1 text-[#FF3B30] hover:bg-white">停用</button>}
-            </span>
-          ))}
-        </div>}
-      </section>}
-
-      {dialog !== "settings" && <section aria-label="图纸上传" tabIndex={0} onPaste={pasteSourceImage} className="rounded-lg border border-[#E5E5EA]/60 bg-white p-4 outline-none focus-within:border-[#007AFF]/40">
+      <section aria-label="图纸上传" tabIndex={0} onPaste={pasteSourceImage} className="rounded-lg border border-[#E5E5EA]/60 bg-white p-4 outline-none focus-within:border-[#007AFF]/40">
         <div className="mb-3 flex flex-wrap items-center gap-2">
           <div className="mr-2">
             <h2 className="text-[15px] font-semibold text-[#1C1C1E]">图纸 / 线稿 *</h2>
@@ -992,7 +871,7 @@ export default function RenderPage() {
             </div>
           </div>
         )}
-      </section>}
+      </section>
       {dialog === "source" && <button className="ui-button ui-button--primary" disabled={lineArtBusy || !(lineArtSource === "direct" ? lineArt : lineArtExtraction)} onClick={() => {setMessage(""); setDialog(null);}}>使用线稿</button>}
       {dialog === "advanced" && <>
       <section
@@ -1387,32 +1266,13 @@ function imageFilesFromClipboard(event: ClipboardEvent): File[] {
   return clipboardImageFiles(event.clipboardData);
 }
 
-function Input({ label, value, onChange, type = "text", placeholder = "" }: { label: string; value: string; onChange: (value: string) => void; type?: string; placeholder?: string }) {
-  return <label><span className="text-[12px] font-medium text-[#8E8E93]">{label}</span><input type={type} value={value} onChange={(event) => onChange(event.target.value)} placeholder={placeholder} className="mt-1 w-full rounded-lg border border-[#E5E5EA] px-3 py-2 text-[13px]" /></label>;
-}
-
 function Select({ label, value, onChange, options }: { label: string; value: string; onChange: (value: string) => void; options: [string, string][] }) {
   return <label><span className="text-[12px] font-medium text-[#8E8E93]">{label}</span><select value={value} onChange={(event) => onChange(event.target.value)} className="mt-1 w-full rounded-lg border border-[#E5E5EA] bg-white px-3 py-2 text-[13px]">{options.map(([optionValue, labelText]) => <option key={optionValue} value={optionValue}>{labelText}</option>)}</select></label>;
 }
 
-function formFromConfig(config: RenderModelConfig): ModelConfigInput {
-  return {
-    name: config.name,
-    provider: config.provider,
-    baseUrl: config.baseUrl,
-    apiKey: "",
-    model: config.model,
-    endpoint: config.endpoint,
-    apiType: config.apiType,
-    defaultSize: config.defaultSize,
-    timeoutSeconds: config.timeoutSeconds,
-    enabled: config.enabled,
-  };
-}
-
 function pickDefaultConfig(configs: RenderModelConfig[]): RenderModelConfig | undefined {
   return [...configs]
-    .filter((item) => item.enabled)
+    .filter((item) => item.enabled && item.hasApiKey)
     .sort((a, b) => String(b.updatedAt || b.createdAt || "").localeCompare(String(a.updatedAt || a.createdAt || "")))[0];
 }
 
