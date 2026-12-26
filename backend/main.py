@@ -1073,7 +1073,14 @@ def _weixin_sheet(form: dict) -> bytes:
     return result["content"]
 
 
+def _weixin_front(form: dict) -> bytes:
+    from rendering.cad_line_art import front_line_art_png
+    _, source, _ = _cached_cad(CADRequest(**form))
+    return front_line_art_png(source.decode("utf-8"))
+
+
 app.state.render_weixin_sheet = _weixin_sheet
+app.state.render_weixin_front = _weixin_front
 
 
 @app.post("/api/generate_cad_jpg")

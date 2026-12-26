@@ -17,9 +17,40 @@ STRUCTURAL_LAYERS = {"A-DOOR-PANEL", "A-DOOR-FRAME", "A-DOOR-TRIM", "A-DOOR-GLAS
 
 
 def export_dxf_line_art(dxf_text: str, minimum_long_edge: int = 2400) -> dict:
+    result = {}
+    for key, png, metadata in _line_art_views(dxf_text, minimum_long_edge):
+        saved = save_bytes(png, f"{key}-cad-line-art.png", "temp")
+        result[key] = {
+            "url": saved["url"],
+            "filePath": saved["filePath"],
+            "geometry": metadata,
+        }
+    return result
+
+
+def front_line_art_png(dxf_text: str) -> bytes:
+    """Render only the front, without writing a second set of temporary files."""
+    return next(_line_art_views(dxf_text, 2400, front_only=True))[1]
+
+
+def _line_art_views(dxf_text: str, minimum_long_edge: int, front_only: bool = False):
     doc = ezdxf.read(io.StringIO(dxf_text))
+    model = doc.modelspace()
+    if front_only:
+        # drawing.py places the trim profile 150 mm left and 80 mm above its
+        # 450 mm leader. Remove only the matched annotation, not the trim.
+        profiles = [e for e in model.query('INSERT[layer=="A-DOOR-TRIM"]')
+                    if e.dxf.name in {"XBT", "JTBT", "GZXBT", "01BT", "02BT", "03BT", "PBT"}]
+        for line in model.query('LINE[layer=="A-DOOR-TRIM"]'):
+            if not line.dxf.end.isclose(line.dxf.start + (-450, 0, 0)):
+                continue
+            for profile in profiles:
+                if profile.is_alive and profile.dxf.insert.isclose(line.dxf.start + (-150, 80, 0)):
+                    model.delete_entity(profile)
+                    model.delete_entity(line)
+                    break
     primitives: list[Primitive] = []
-    for entity in doc.modelspace().entities_in_redraw_order():
+    for entity in model.entities_in_redraw_order():
         _collect_entity(entity, primitives)
     titles = {
         str(primitive.data.get("text", "")).strip(): primitive.points[0]
@@ -30,7 +61,6 @@ def export_dxf_line_art(dxf_text: str, minimum_long_edge: int = 2400) -> dict:
         raise ValueError("CAD中未找到正面和背面视图标题")
     title_gap = abs(titles["背面"][0] - titles["正面"][0])
     half_width = max(1200.0, title_gap * 0.48)
-    result = {}
     for label, key in (("正面", "front"), ("背面", "back")):
         title_x, title_y = titles[label]
         view_primitives = [
@@ -45,13 +75,7 @@ def export_dxf_line_art(dxf_text: str, minimum_long_edge: int = 2400) -> dict:
         canvas_bbox = _expanded_bbox(structural_bbox)
         selected = [primitive for primitive in view_primitives if _inside_bbox(primitive, canvas_bbox)]
         png, metadata = _render_primitives(selected, minimum_long_edge, canvas_bbox)
-        saved = save_bytes(png, f"{key}-cad-line-art.png", "temp")
-        result[key] = {
-            "url": saved["url"],
-            "filePath": saved["filePath"],
-            "geometry": metadata,
-        }
-    return result
+        yield key, png, metadata
 
 
 def _is_view_geometry(primitive: Primitive, title_x: float, title_y: float, half_width: float) -> bool:

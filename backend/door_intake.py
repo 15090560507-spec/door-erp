@@ -97,7 +97,7 @@ CLARIFICATIONS = {
 }
 
 
-def review_result(content, source, image_count=0):
+def review_result(content, source, image_count=0, *, weixin=False):
     try:
         raw = json.loads(re.sub(r"^\s*\x60{3}(?:json)?|\x60{3}\s*$", "", content.strip()))
         if not isinstance(raw.get("fields"), dict) or not isinstance(raw.get("questions", []), list):
@@ -129,7 +129,11 @@ def review_result(content, source, image_count=0):
             field["image"] = image
         fields.append(field)
     reply = raw.get("reply")
-    return {"fields": fields, "questions": questions, "reply": reply.strip()[:300] if isinstance(reply, str) else ""}
+    result = {"fields": fields, "questions": questions, "reply": reply.strip()[:300] if isinstance(reply, str) else ""}
+    if weixin and not image_count and not raw["fields"] and not raw.get("questions"):
+        if raw.get("drawing") in ("sheet", "effect", "view"):
+            result["drawing"] = raw["drawing"]
+    return result
 
 
 async def request_model(url, key, **kwargs):
@@ -149,6 +153,10 @@ async def request_model(url, key, **kwargs):
 
 @router.post("/extract")
 async def extract(body: Intake):
+    return await extract_fields(body)
+
+
+async def extract_fields(body: Intake, *, weixin=False):
     if not body.text.strip() and not body.images:
         raise HTTPException(400, "请输入消息或上传图片")
     config = ai_config_db.get()
@@ -176,6 +184,12 @@ reply 用简短中文陈述本轮，不要提问，不要宣称已填表或保�
 选填项仅提取明确提供的值。未回答、不填、不改、跳过、按常规都省略对应字段，不清空原值、不回填默认值。未明确交货日期不要填今天。
 字段字典 {json.dumps(FIELDS, ensure_ascii=False)}。枚举 {json.dumps(CHOICES, ensure_ascii=False)}。
 以下字段是正整数毫米：{sorted(DIMENSIONS)}，布尔值：{sorted(FLAGS)}，其余为字符串。"""
+    if weixin:
+        prompt += """
+若本轮仅要求给当前订单看图，附加 drawing 字段：要黑白线稿或订货单图片为 sheet，
+想看成品外观、做出来的样子或请求渲染为 effect，查询已生成的效果图或进度为 view。
+此时 fields 为 {}、questions 为 []。不能替用户确认付费。否定、取消、假设、引用、仅表示同意、
+询问用法、含改动或新增参数、意图不清时省略 drawing。不能从历史消息推断本轮要出图。"""
     url = base.rstrip("/") + "/" + (config.get("endpointPath") or "/chat/completions").strip().lstrip("/")
     message = json.dumps({"context": body.context, "text": body.text}, ensure_ascii=False)
     content = message
@@ -190,7 +204,7 @@ reply 用简短中文陈述本轮，不要提问，不要宣称已填表或保�
         "response_format": {"type": "json_object"},
     })
     try:
-        return review_result(answer["choices"][0]["message"]["content"], body.text, len(body.images))
+        return review_result(answer["choices"][0]["message"]["content"], body.text, len(body.images), weixin=weixin)
     except (KeyError, IndexError, TypeError):
         raise HTTPException(502, "整理模型响应不兼容，请检查报价 AI 接口") from None
 

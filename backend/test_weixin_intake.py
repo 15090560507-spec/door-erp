@@ -1,14 +1,20 @@
 """Run npm run build:intake in frontend before the integration tests."""
+import base64
+import io
 import json
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from PIL import Image
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import auth
 import door_intake
 import weixin_intake as wx
+import weixin_effect as effect
+from rendering import database, service, storage
 
 PATH = "/api/door-intake/weixin"
 TOKEN = "test-only-" * 5
@@ -144,12 +150,143 @@ def test_print_bound_draft_without_mutating_order(setup):
     assert send("7", "查看草稿").json() == before
     assert "已处理" in send("6", "生成线稿").json()["reply"]
     plot.assert_called_once()
+    for phrase in ("重新生成线稿图", "是的 生成线稿图", "麻烦帮我再出一张线稿吧！", "请生成线稿图。"):
+        assert send(phrase, phrase).content == b"jpg bytes"
+        assert plot.call_args.args[0] == form
+    assert send("view-after", "查看草稿").json() == before
     assert model.await_count == 2
     answer(model, "改成1850", dw=1850)
     send("8", "改成1850")
     plot.side_effect = lambda _: wx.unbind({"uid": "A"}) or b"jpg bytes"
     assert send("9", "重新生成线稿").status_code == 409
     assert plot.call_args.args[0]["dw"] == 1850
+
+
+def test_drawing_intents_do_not_swallow_edits_or_negations():
+    for text in ("新单", "宽改成1850，再生成线稿", "先别生成线稿图", "不要生成效果图",
+                 "取消订单", "把线稿图和效果图都发我", "确认生成效果图？", "是的", "确认"):
+        assert wx.drawing_request(text) not in {"sheet", "confirm"}
+    assert wx.drawing_request("生成效果图！") == "effect"
+    assert wx.drawing_request("是的，生成效果图") == "effect"
+
+
+@pytest.fixture
+def preview(setup, monkeypatch, tmp_path):
+    client, _, model, send = setup
+    for name in ("TEMP_DIR", "RESULTS_DIR", "THUMB_DIR"):
+        directory = tmp_path / name
+        directory.mkdir()
+        monkeypatch.setattr(storage, name, str(directory))
+    monkeypatch.setattr(effect, "RESULTS_DIR", storage.RESULTS_DIR)
+    monkeypatch.setattr(database, "RENDER_BACKUP_DIR", str(tmp_path / "backup"))
+    for name in ("tasks", "model_configs"):
+        monkeypatch.setattr(effect.render_db, name, database.JsonTable(str(tmp_path / (name + ".json")), []))
+    effect.render_db.create_model_config({"name": "测试渲染", "apiKey": "unit-test"})
+    output = io.BytesIO()
+    Image.new("RGB", (64, 48), "white").save(output, format="PNG")
+    png = output.getvalue()
+    provider = Mock()
+    provider.render.return_value = {"images": [{"type": "b64_json", "src": base64.b64encode(png).decode()}]}
+    monkeypatch.setattr(service, "get_provider", lambda _: provider)
+    client.app.state.render_weixin_front = Mock(return_value=png)
+    send("bind", client.post(PATH + "/code").json()["command"])
+    assert "暂无" in send("none", "生成效果图").json()["reply"]
+    answer(model, "杭州张老板", dhdw="杭州张老板")
+    send("first", "杭州张老板")
+    assert "颜色" in send("missing", "生成效果图").json()["reply"]
+    text = "对开门 1800×2400 2号色"
+    answer(model, text, product_name="不锈钢镀铜门", sl="1", door_type="对开门", dw=1800, dh=2400,
+           sel_kx="右开", sel_nk="外开", has_outer=False, mshd=90, ys="2号色", zmks="平板", fmks="平板",
+           zmls="标配", fmls="标配", st_val="霸王锁体", sel_hys="三维可调合页", fingerprint_lock="无")
+    assert "必填项已齐" in send("second", text).json()["reply"]
+    return send, provider.render, client.app.state.render_weixin_front, model
+
+
+def test_effect_confirmation_and_cached_image(preview):
+    send, render, front, model = preview
+    offer = send("offer", "生成效果图！").json()["reply"]
+    assert all(s in offer for s in ("可能产生费用", "2号色", "确认", "1800"))
+    assert "订货单位" not in offer
+    render.assert_not_called()
+    front.assert_not_called()
+    result = send("approved", "确认")
+    assert result.headers["content-type"] == "image/jpeg" and Image.open(io.BytesIO(result.content)).size == (64, 48)
+    assert front.call_args.args[0]["dw"] == 1800
+    request = render.call_args.args[0]
+    assert request.count == 1 and request.size == "2k"
+    assert "杭州张老板" not in request.prompt and "2号色" in request.prompt
+    assert Path(request.line_art["filePath"]).read_bytes() == front.return_value
+    assert "已处理" in send("approved", "确认").json()["reply"]
+    assert "未调用" in send("retry", "确认生成效果图").json()["reply"]
+    assert send("get", "查看效果图").content == result.content
+    assert "先在 ERP" in send("other", "查看效果图", peer="b").json()["reply"]
+    send("reset", "新单")
+    assert "暂无" in send("get2", "查看效果图").json()["reply"]
+    render.assert_called_once()
+    assert model.await_count == 2
+
+
+def test_effect_rejects_cancel_expiry_changes_and_ambiguous_replies(preview):
+    send, render, front, model = preview
+    for step in ("取消", "过期", "变更", "是的", "门宽改成1850，再生成线稿"):
+        send("offer" + step, "生成效果图！")
+        if step == "过期":
+            with wx.db() as con:
+                con.execute("UPDATE effects SET expires=0")
+        elif step == "变更":
+            config = effect.render_db.list_model_configs()[0]
+            effect.render_db.update_model_config(config["id"], {"name": "新配置"})
+        else:
+            answer(model, step, **({"dw": 1850} if "1850" in step else {}))
+            send(step, step)
+        assert "未调用" in send("approve" + step, "确认生成效果图").json()["reply"]
+    assert "1850" in send("last", "生成效果图").json()["reply"]
+    effect.render_db.model_configs.save([])
+    assert "没有可用" in send("unavailable", "确认生成效果图").json()["reply"]
+    front.assert_not_called()
+    render.assert_not_called()
+
+
+def test_plain_language_intent_can_offer_but_never_approve(preview):
+    send, render, _, model = preview
+    def intent(value):
+        payload = json.dumps({"fields": {}, "questions": [], "drawing": value})
+        model.return_value = {"choices": [{"message": {"content": payload}}]}
+
+    intent("effect")
+    assert "可能产生费用" in send("ask", "想看看这扇门做出来是什么样").json()["reply"]
+    intent("confirm")
+    assert "没有改动订单" in send("wrong", "嗯嗯").json()["reply"]
+    intent("sheet")
+    assert "没有改动订单" in send("negated", "先别给我出线稿").json()["reply"]
+    render.assert_not_called()
+
+
+def test_slow_effect_can_be_retrieved_without_another_call(preview, monkeypatch):
+    send, render, _, _ = preview
+    monkeypatch.setattr(effect, "WAIT_SECONDS", 0)
+    send("offer", "生成效果图")
+    assert "查看效果图" in send("go", "确认").json()["reply"]
+    assert send("check", "效果图好了吗？").headers["content-type"] == "image/jpeg"
+    render.assert_called_once()
+
+
+def test_effect_revoked_during_paid_call(preview):
+    send, render, _, _ = preview
+    send("offer", "生成效果图")
+    render.side_effect = lambda _: wx.unbind({"uid": "A"}) or render.return_value
+    assert send("go", "确认生成效果图").status_code == 409
+    render.assert_called_once()
+
+
+def test_effect_provider_failure_is_not_retried(preview):
+    send, render, _, _ = preview
+    render.side_effect = service.ProviderError("upstream private error")
+    send("offer", "生成效果图")
+    reply = send("go", "确认生成效果图").json()["reply"]
+    assert "失败" in reply and "private" not in reply
+    assert "失败" in send("get", "查看效果图").json()["reply"]
+    render.assert_called_once()
 
 
 def test_optional_ask_once_keep_answers_and_new_requirements(setup):

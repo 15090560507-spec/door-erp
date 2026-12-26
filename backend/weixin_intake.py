@@ -18,7 +18,8 @@ from starlette.concurrency import run_in_threadpool
 
 from auth import ENTRY_ROLES, require_roles, user_db
 from config import DATA_DIR
-from door_intake import CLARIFICATIONS, FIELDS, Intake, extract
+from door_intake import CLARIFICATIONS, FIELDS, Intake, extract_fields
+import weixin_effect
 
 router = APIRouter(prefix="/api/door-intake/weixin")
 entry = require_roles(*ENTRY_ROLES)
@@ -60,12 +61,15 @@ def db():
                 CREATE TABLE IF NOT EXISTS drafts (id TEXT PRIMARY KEY, uid TEXT, generation TEXT, active INTEGER,
                     updated INTEGER, content TEXT);
                 CREATE INDEX IF NOT EXISTS inbox ON drafts(uid,updated);
+                CREATE TABLE IF NOT EXISTS effects (draft_id TEXT PRIMARY KEY, offer TEXT, expires INTEGER,
+                    task_id TEXT, started INTEGER);
                 CREATE TABLE IF NOT EXISTS receipts (generation TEXT, mid TEXT, created INTEGER, reply TEXT,
                     PRIMARY KEY(generation,mid));
             """)
             con.execute("BEGIN IMMEDIATE")
             cutoff = int(time.time()) - RETENTION
             con.execute("DELETE FROM drafts WHERE updated < ?", (cutoff,))
+            con.execute("DELETE FROM effects WHERE draft_id NOT IN (SELECT id FROM drafts WHERE active=1)")
             con.execute("DELETE FROM receipts WHERE created < ?", (cutoff,))
             con.execute("DELETE FROM codes WHERE expires <= ?", (int(time.time()),))
             yield con
@@ -237,15 +241,47 @@ def describe(fields):
 
 def summary(draft):
     return (describe(draft["fields"]) or "尚未识别到明确参数。") + "\n" + (
-        draft["question"] or "必填项已齐。可单独发“生成线稿”查看订货单，或在 ERP 的微信草稿中核对。尚未正式提交。")
+        draft["question"] or "必填项已齐。可发“生成线稿”看订货单，或发“生成效果图”预览正面。尚未正式提交。")
 
 
-async def advance(body, draft):
-    fields = {f["key"]: f for f in draft["fields"]}
-    context = {"known": {k: f["value"] for k, f in fields.items()},
+def drawing_request(text):
+    # Match the whole utterance: never plot the old draft when a message also
+    # contains corrections, e.g. “门宽改成1850，再生成线稿”.
+    compact = re.sub(r"[\s，,。.!！?？、~～]+", "", text)
+    # Only explicit approval can spend money. Never infer it from a question,
+    # a generic yes, quoted content, or an AI extraction result.
+    if text.strip("。！! ") in {"确认生成效果图", "确认渲染"}:
+        return "confirm"
+    if compact in {"取消", "取消生成", "取消生成效果图", "先不生成", "不用生成效果图"}:
+        return "cancel"
+    if compact in {"查看效果图", "查看渲染进度", "效果图好了吗", "取效果图", "再发一次效果图"}:
+        return "view"
+    match = re.fullmatch(
+        r"(?:好的?|是的?|对的?|嗯嗯?|行|可以|没问题|确认)?"
+        r"(?:麻烦你?|请你?|能不能|可以)?(?:帮我|给我|我要|我想|想要)?"
+        r"(?:按|用|就按)?(?:这单|本单|当前订单|这个订单|这张单子)?"
+        r"(?:重新|再|直接|现在|先)?(?:生成|出|画|发给我|发我|发|打印|做|查看|看一?下|看看|来)?"
+        r"(?:一下|一?张|一?份|个)?(?P<kind>线稿图?|线图|效果图|渲染图)"
+        r"(?:发给我|给我看看|看看|看一下)?(?:好吗|可以吗|吧|吗|呢|谢谢)?", compact,
+    )
+    if match:
+        return "effect" if match["kind"] in ("效果图", "渲染图") else "sheet"
+    return None
+
+
+async def understand(body, draft):
+    context = {"known": {f["key"]: f["value"] for f in draft["fields"]},
                "question": draft.get("last_prompt", draft["question"]), "history": draft["text"][-1500:]}
-    result = await extract(Intake(text=body.text, images=body.images, context=json.dumps(context, ensure_ascii=False)))
+    return await extract_fields(
+        Intake(text=body.text, images=body.images, context=json.dumps(context, ensure_ascii=False)), weixin=True)
+
+
+async def advance(body, draft, result):
+    fields = {f["key"]: f for f in draft["fields"]}
     updates = {f["key"]: f for f in result["fields"]}
+    if draft["turn"] and not updates and not result["questions"] and not body.images:
+        # Chatter isn't an order edit and must not clear unresolved questions.
+        return None, draft["question"] or "这条消息没有改动订单。要看线稿、生成效果图，还是修改参数？"
     if "dhdw" in updates and "dhdw" in fields and updates["dhdw"]["value"] != fields["dhdw"]["value"]:
         return None, "客户与当前草稿不同，本条未合并。请先单独发“新单”，再发新客户的要求。"
     # A correction must not leave mutually exclusive dimensions or disabled trim in review.
@@ -281,12 +317,16 @@ async def advance(body, draft):
             "asked_optional": asked + new_keys, "last_prompt": prompt,
             "text": text, "turn": turn, "question": question}
     if not question:
+        if draft["turn"] and not draft["question"] and updates:
+            return data, "\n\n".join(filter(None, (
+                "已更新：" + describe(updates.values()) + "。可发“生成线稿”或“生成效果图”。尚未正式提交。", note)))
         return data, "\n\n".join(filter(None, (summary(data), note)))
     return data, (describe(updates.values()) or "本轮没有识别到新参数。") + "\n" + prompt
 
 
 @router.post("/message", dependencies=[Depends(gateway)])
 async def receive(body: Message, request: Request):
+    started = time.monotonic()
     body.text = body.text.strip()
     menu = not body.images and body.text.upper().strip("。！! ") in {"菜单", "你好", "您好", "ERP", "打开ERP", "网址"}
     if body.text == "接单状态" and not body.images:
@@ -310,25 +350,39 @@ async def receive(body: Message, request: Request):
                 return {"reply": receipt["reply"]}
             current = con.execute("SELECT * FROM drafts WHERE generation=? AND active=1", (generation,)).fetchone()
             draft = json.loads(current["content"]) if current else {"fields": [], "text": "", "question": "", "turn": 0}
+            state = current and con.execute("SELECT * FROM effects WHERE draft_id=?", (current["id"],)).fetchone()
         new = body.text == "新单" and not body.images
         view = body.text == "查看草稿" and not body.images
+        drawing = drawing_request(body.text)
+        if state and body.text.strip("。！! ") == "确认":
+            drawing = "confirm" if state["offer"] else "view"
+        if not (menu or new or view or drawing):
+            result = await understand(body, draft)
+            if not re.search(r"别|不|取消|暂停|修改|改成|改为", body.text):
+                drawing = result.get("drawing")
         data = None
         sheet = None
+        effect = None
         if menu:
-            reply = MENU + "\n\n接单指令：新单、查看草稿、生成线稿"
+            reply = MENU + "\n\n接单指令：新单、查看草稿、生成线稿、生成效果图、查看效果图"
         elif new:
             reply = "已切换到新单。请发客户、门型和尺寸。"
-        elif body.text in {"生成线稿", "生成线稿图", "重新生成线稿"}:
+        elif drawing == "cancel" and not body.images:
+            reply = "已取消本次确认，未开始渲染。" if state and state["offer"] else "没有待确认的效果图请求，已提交的任务不会取消。"
+        elif drawing:
             if body.images:
-                reply = "请先补充订单资料，再单独发送“生成线稿”。"
+                reply = "本次未出图。请先补充订单资料，再单独发送出图要求。"
             elif not current:
                 reply = "暂无当前草稿，请发客户、门型和尺寸。"
             elif "image/jpeg" not in request.headers.get("accept", ""):
-                reply = "请先更新微信接单插件，再发送“生成线稿”。"
+                reply = "请先更新微信接单插件，再发送出图要求。"
             else:
                 report = await run_in_threadpool(review, draft["fields"], draft.get("questions", []))
                 reply = report.required
-                if not reply:
+                if not reply and drawing != "sheet":
+                    effect = await weixin_effect.prepare(drawing, state, report.form, request.app.state.render_weixin_front)
+                    reply, sheet = effect.reply, effect.image
+                elif not reply:
                     try:
                         sheet = await run_in_threadpool(request.app.state.render_weixin_sheet, report.form)
                     except Exception:
@@ -338,7 +392,7 @@ async def receive(body: Message, request: Request):
         elif view:
             reply = summary(draft) if current else "暂无当前草稿，请发客户、门型和尺寸。"
         else:
-            data, reply = await advance(body, draft)
+            data, reply = await advance(body, draft, result)
         # Never hold a SQLite transaction during inference. Reject stale replies after unbind/delete.
         check_user(uid)
         now = int(time.time())
@@ -350,6 +404,17 @@ async def receive(body: Message, request: Request):
             if new:
                 con.execute("UPDATE drafts SET active=0 WHERE generation=?", (generation,))
             draft_id = current["id"] if current else None
+            # Consume an offer and claim its message ID in the same transaction.
+            # Any intervening message invalidates it; edits detach older results.
+            if draft_id and (data or new):
+                con.execute("DELETE FROM effects WHERE draft_id=?", (draft_id,))
+            elif draft_id and effect and (effect.offer or effect.task_id):
+                previous = state["task_id"] if state else ""
+                con.execute("INSERT OR REPLACE INTO effects VALUES (?,?,?,?,?)", (
+                    draft_id, effect.offer, now + 300 if effect.offer else 0,
+                    effect.task_id or previous, now if effect.task_id else (state["started"] if state else 0)))
+            elif state and state["offer"]:
+                con.execute("UPDATE effects SET offer='', expires=0 WHERE draft_id=?", (draft_id,))
             if data:
                 draft_id = draft_id or secrets.token_hex(12)
                 con.execute("INSERT OR REPLACE INTO drafts VALUES (?,?,?,1,?,?)",
@@ -359,6 +424,18 @@ async def receive(body: Message, request: Request):
             if draft_id and (view or menu or (data and not data["question"])):
                 reply += f"\n\n核对本单\n{ERP_HOME}?wx={draft_id}"
             con.execute("INSERT INTO receipts VALUES (?,?,?,?)", (generation, body.mid, now, reply))
-        if sheet is not None:
-            return Response(sheet, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
-        return {"reply": reply}
+    if effect and effect.provider_request:
+        # The ERP task id and receipt must be durable before calling the provider.
+        result = await weixin_effect.run(effect, started)
+        check_user(uid)
+        with db() as con:
+            if not con.execute(
+                "SELECT 1 FROM bindings b JOIN drafts d ON d.generation=b.generation "
+                "JOIN effects e ON e.draft_id=d.id WHERE b.generation=? AND d.active=1 AND e.task_id=?",
+                (generation, effect.task_id),
+            ).fetchone():
+                raise HTTPException(409, "绑定或当前订单已变化，未发送旧订单图片。")
+        reply, sheet = result.reply, result.image
+    if sheet is not None:
+        return Response(sheet, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+    return {"reply": reply}

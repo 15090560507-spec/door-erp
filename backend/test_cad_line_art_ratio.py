@@ -2,7 +2,7 @@ import io
 
 import ezdxf
 
-from rendering.cad_line_art import export_dxf_line_art
+from rendering.cad_line_art import export_dxf_line_art, front_line_art_png
 
 
 def _sample_dxf() -> str:
@@ -37,3 +37,15 @@ def test_line_art_canvas_follows_structural_door_ratio():
         geometry = result[side]["geometry"]
         assert abs(geometry["aspectRatio"] - (1100 / 2100)) < 0.001
         assert geometry["pixelWidth"] < geometry["pixelHeight"]
+
+
+def test_front_preview_omits_paired_trim_profile_and_leader():
+    source = _sample_dxf()
+    doc = ezdxf.read(io.StringIO(source))
+    doc.blocks.new("XBT").add_circle((0, 0), radius=45)
+    attrs = {"layer": "A-DOOR-TRIM"}
+    doc.modelspace().add_blockref("XBT", (-150, 1080), dxfattribs=attrs)
+    doc.modelspace().add_line((0, 1000), (-450, 1000), dxfattribs=attrs)
+    out = io.StringIO()
+    doc.write(out)
+    assert front_line_art_png(out.getvalue()) == front_line_art_png(source)
