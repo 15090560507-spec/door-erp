@@ -2,13 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { registerBridge } from "./index.mjs";
 
-function fixture(result = "门要做什么颜色？", runtime) {
+function fixture(result = "门要做什么颜色？", runtime, wait) {
   const hooks = {};
   const messages = [];
   registerBridge({ runtime, on(key, handler) { hooks[key] = handler; } }, async msg => {
     messages.push(msg);
-    return result;
-  });
+    return typeof result === "function" ? result(msg) : result;
+  }, wait);
   const context = (accountId, peer) => ({
     channelId: "openclaw-weixin", messageProvider: "openclaw-weixin", accountId,
     sessionKey: "agent:main:openclaw-weixin:" + accountId + ":direct:" + peer,
@@ -117,6 +117,88 @@ test("a printed draft is sent from the host outbound media store", async () => {
   hooks.message_received({ from: "owner", content: "生成线稿", messageId: "14" }, ctx);
   const result = await hooks.before_agent_reply({ cleanedBody: "生成线稿" }, ctx);
   assert.deepEqual(result, { handled: true, reply: { mediaUrl: "/media/outbound/printed.jpg" } });
+});
+
+function autoFixture(outcomes, failMedia = false) {
+  const sent = [];
+  const ticket = "c".repeat(32);
+  const adapter = {
+    async sendMedia(msg) {
+      if (failMedia) throw Error("lost connection");
+      sent.push(msg);
+    },
+    async sendText(msg) { sent.push(msg); },
+  };
+  const runtime = { channel: {
+    outbound: { async loadAdapter() { return adapter; } },
+    media: { async saveMediaBuffer(jpeg) { return { path: "/outbound/" + jpeg.length + ".jpg" }; } },
+  } };
+  const { hooks, context, messages } = fixture(msg => {
+    if (!msg.delivery) return { reply: "正在生成", delivery: ticket };
+    const outcome = outcomes.shift();
+    if (outcome instanceof Error) throw outcome;
+    return outcome;
+  }, runtime, async () => {});
+  async function confirm() {
+    const ctx = context("account", "owner");
+    hooks.message_received({ from: "owner", content: "确认", messageId: "42" }, ctx);
+    const result = await hooks.before_agent_reply({ cleanedBody: "确认" }, ctx);
+    assert.equal(result.reply.text, "正在生成");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(messages[0].auto_delivery, true);
+    for (const poll of messages.slice(1)) {
+      assert.deepEqual(poll, { peer: messages[0].peer, mid: "42", delivery: ticket });
+    }
+  }
+  return { confirm, sent, messages };
+}
+
+test("confirmation schedules one image to the original chat without another message", async () => {
+  const { confirm, sent, messages } = autoFixture([
+    { status: "pending" }, Error("transient"), Buffer.from([255, 216, 255, 217]),
+  ]);
+  await confirm();
+  assert.equal(messages.length, 4);
+  assert.deepEqual(sent, [{ cfg: undefined, to: "owner", accountId: "account", mediaUrl: "/outbound/4.jpg", text: "" }]);
+});
+
+test("stale jobs stop silently and failed jobs never replay a paid request", async () => {
+  const stale = autoFixture([{ status: "stale" }]);
+  await stale.confirm();
+  assert.deepEqual(stale.sent, []);
+  const failed = autoFixture(["正面效果图生成失败"]);
+  await failed.confirm();
+  assert.equal(failed.sent[0].text, "正面效果图生成失败");
+  const media = autoFixture([Buffer.from("jpeg")], true);
+  await media.confirm();
+  assert.match(media.sent[0].text, /查看效果图/);
+  assert.equal(media.messages.length, 2);
+});
+
+test("without a media adapter confirmation keeps synchronous rendering", async () => {
+  const { hooks, context, messages } = fixture("普通回复");
+  const ctx = context("a", "owner");
+  hooks.message_received({ from: "owner", content: "确认", messageId: "42" }, ctx);
+  assert.equal((await hooks.before_agent_reply({ cleanedBody: "确认" }, ctx)).reply.text, "普通回复");
+  assert.equal(messages[0].auto_delivery, undefined);
+});
+
+test("slow intake acknowledges receipt before the final reply without a second submission", async () => {
+  const sent = [];
+  let finish;
+  const result = new Promise(resolve => { finish = resolve; });
+  const runtime = { channel: { outbound: {
+    async loadAdapter() { return { async sendText(msg) { sent.push(msg); finish("已核对"); } }; },
+  } } };
+  const { hooks, context, messages } = fixture(result, runtime);
+  const ctx = context("a", "owner");
+  hooks.message_received({ from: "owner", content: "宽1800", messageId: "42" }, ctx);
+  const response = await hooks.before_agent_reply({ cleanedBody: "宽1800" }, ctx);
+  assert.equal(response.reply.text, "已核对");
+  assert.equal(messages.length, 1);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].to, "owner");
+  assert.match(sent[0].text, /收到/);
 });
 
 test("a pending digit or image cannot replace a new order message", async () => {

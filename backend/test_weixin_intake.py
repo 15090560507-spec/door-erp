@@ -96,6 +96,57 @@ def test_form_questions_corrections_and_new_order(setup):
     assert "1800" not in new["text"]
 
 
+@pytest.mark.parametrize("prefix", ["新单：", "画图，"])
+def test_new_customer_in_one_turn_preserves_original_order(setup, monkeypatch, prefix):
+    client, _, model, send = setup
+    monkeypatch.setattr(door_intake.ai_config_db, "get", lambda: dict(
+        baseUrl="https://api.deepseek.com", apiKey="test", model="deepseek-v4-pro"))
+    send("bind", client.post(PATH + "/code").json()["command"])
+    answer(model, "杭州张老板，宽1800，2号色", dhdw="杭州张老板", dw=1800, ys="2号色")
+    send("first", "杭州张老板，宽1800，2号色")
+    old = client.get(PATH + "/drafts").json()["items"][0]["id"]
+    text = "哈尔滨张总，门宽度1970*高2930，无门套，长拉手，嵌入式指纹锁，正面6毫米，反面4毫米，可拆卸合页"
+    answer(model, text, dhdw="哈尔滨张总", dw=1970, dh=2930, has_outer=False, has_inner=False, sel_hys="可拆卸合页")
+    if prefix == "画图，":
+        msg = model.return_value["choices"][0]["message"]
+        msg["content"] = json.dumps({**json.loads(msg["content"]), "orderIntent": "new"})
+    reply = send("second", prefix + text).json()["reply"]
+    assert "上一单已保留" in reply and "1970 × 2930" in reply and "选填项" in reply
+    assert "2号色" not in reply and "未合并" not in reply
+    payload = model.call_args.kwargs["json"]
+    assert payload["model"] == "deepseek-v4-pro" and payload["thinking"] == {"type": "disabled"}
+    assert "orderIntent" in payload["messages"][0]["content"]
+    context = json.loads(json.loads(payload["messages"][1]["content"])["context"])
+    assert bool(context["known"]) == (prefix == "画图，")
+    assert send("second", prefix + text).json()["reply"] == reply
+    latest, prior = client.get(PATH + "/drafts").json()["items"]
+    assert prior["id"] == old and "杭州张老板" in prior["title"]
+    draft = client.get(PATH + "/drafts/" + latest["id"]).json()
+    assert draft["turn"] == 1 and text in draft["text"] and "杭州" not in draft["text"]
+    assert "ys" not in {field["key"] for field in draft["fields"]}
+    assert model.await_count == 2
+
+
+def test_uncertain_or_unreadable_new_message_keeps_current_order(setup):
+    client, _, model, send = setup
+    send("bind", client.post(PATH + "/code").json()["command"])
+    answer(model, "杭州张老板", dhdw="杭州张老板")
+    send("first", "杭州张老板")
+    answer(model, "王老板", dhdw="王老板")
+    msg = model.return_value["choices"][0]["message"]
+    msg["content"] = json.dumps({**json.loads(msg["content"]), "orderIntent": "clarify"})
+    assert "未合并" in send("other", "王老板").json()["reply"]
+    answer(model, "另外做一扇宽1600", dw=1600)
+    msg = model.return_value["choices"][0]["message"]
+    msg["content"] = json.dumps({**json.loads(msg["content"]), "orderIntent": "new"})
+    assert "未合并" in send("ambiguous", "另外做一扇宽1600").json()["reply"]
+    answer(model, "看不清")
+    assert "没有改动" in send("bad", "新单：看不清").json()["reply"]
+    view = send("view", "查看草稿").json()["reply"]
+    assert "杭州张老板" in view and "1600" not in view
+    assert len(client.get(PATH + "/drafts").json()["items"]) == 1
+
+
 def test_erp_menu_and_private_links(setup):
     client, user, model, send = setup
     home = wx.ERP_HOME
@@ -296,6 +347,58 @@ def test_slow_two_sided_order_keeps_choice_and_never_auto_retries(preview, setup
     assert send("3", "查看效果图").content == b"composite"
     assert set(setup[0].app.state.render_weixin_order.call_args.args[1]) == {"front", "back"}
     assert render.call_count == 2
+
+
+@pytest.mark.parametrize("command,sides", [
+    ("生成效果图", set()), ("生成正面效果图订单", {"front"}),
+    ("生成反面效果图订单", {"back"}), ("生成双面效果图订单", {"front", "back"}),
+])
+def test_auto_delivery_scoped_once_and_manual_recovery(preview, setup, command, sides):
+    send, render, _, model = preview
+    assert "费用" in send("offer", command).json()["reply"]
+    render.assert_not_called()
+    ack = send("approval", "确认", auto_delivery=True).json()
+    ticket = ack["delivery"]
+    assert "直接" in ack["reply"] and "delivery" not in send("approval", "确认", auto_delivery=True).json()
+    assert send("approval", "", delivery=ticket, peer="b").json()["status"] == "stale"
+    task_id = effect.render_db.list_tasks()[0]["id"]
+    effect.render_db.update_task(task_id, {"status": "running"})
+    assert send("approval", "", delivery=ticket).json() == {"status": "pending"}
+    assert "直接" in send("status", "生成了没有？").json()["reply"]
+    effect.render_db.update_task(task_id, {"status": "completed"})
+    pushed = send("approval", "", delivery=ticket)
+    assert pushed.headers["content-type"] == "image/jpeg"
+    if sides:
+        assert set(setup[0].app.state.render_weixin_order.call_args.args[1]) == sides
+    else:
+        assert Image.open(io.BytesIO(pushed.content)).size == (64, 48)
+    assert send("approval", "", delivery=ticket).json() == {"status": "stale"}
+    assert send("resend", "查看效果图").content == pushed.content
+    assert render.call_count == max(1, len(sides)) and model.await_count == 2
+
+
+@pytest.mark.parametrize("action", ["新单", "查看效果图", "改宽1850", "unbind"])
+def test_delivery_invalidated_by_order_change_or_manual_retrieval(preview, action):
+    send, render, _, model = preview
+    send("offer", "生成效果图")
+    ticket = send("ok", "确认", auto_delivery=True).json()["delivery"]
+    if action == "unbind":
+        wx.unbind({"uid": "A"})
+    else:
+        answer(model, action, dw=1850)
+        send("next", action)
+    assert send("poll", "", delivery=ticket).json() == {"status": "stale"}
+    render.assert_called_once()
+
+
+def test_auto_delivery_reports_failure_without_retry(preview):
+    send, render, _, _ = preview
+    render.side_effect = service.ProviderError("private")
+    send("offer", "生成效果图")
+    ticket = send("ok", "确认", auto_delivery=True).json()["delivery"]
+    result = send("poll", "", delivery=ticket).json()
+    assert result["status"] == "failed" and "失败" in result["reply"] and "private" not in result["reply"]
+    render.assert_called_once()
 
 
 def test_partial_order_failure_reuses_completed_side(preview):

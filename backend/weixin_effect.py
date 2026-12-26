@@ -195,10 +195,14 @@ async def prepare(action, state, form, app):
         return Effect("未能准备线稿或渲染模型，未开始渲染。请在 ERP 核对后重新发送出图指令。")
 
 
-async def run(effect, started, ids, form, app):
+def start(effect):
     # Persisted task ids allow retrieval even if the WeChat hook times out.
     loop = asyncio.get_running_loop()
-    futures = [loop.run_in_executor(None, execute_render_task, job.task_id, job.request) for job in effect.jobs]
+    return [loop.run_in_executor(None, execute_render_task, job.task_id, job.request) for job in effect.jobs]
+
+
+async def run(effect, started, ids, form, app):
+    futures = start(effect)
     try:
         results = await asyncio.wait_for(
             asyncio.shield(asyncio.gather(*futures, return_exceptions=True)),

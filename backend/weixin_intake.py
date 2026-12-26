@@ -63,6 +63,8 @@ def db():
                 CREATE INDEX IF NOT EXISTS inbox ON drafts(uid,updated);
                 CREATE TABLE IF NOT EXISTS effects (draft_id TEXT PRIMARY KEY, offer TEXT, expires INTEGER,
                     task_id TEXT, started INTEGER);
+                CREATE TABLE IF NOT EXISTS deliveries (ticket TEXT PRIMARY KEY, draft_id TEXT, display TEXT,
+                    task_id TEXT, back_id TEXT, expires INTEGER, UNIQUE(draft_id, display));
                 CREATE TABLE IF NOT EXISTS receipts (generation TEXT, mid TEXT, created INTEGER, reply TEXT,
                     PRIMARY KEY(generation,mid));
             """)
@@ -76,6 +78,8 @@ def db():
             cutoff = int(time.time()) - RETENTION
             con.execute("DELETE FROM drafts WHERE updated < ?", (cutoff,))
             con.execute("DELETE FROM effects WHERE draft_id NOT IN (SELECT id FROM drafts WHERE active=1)")
+            con.execute("DELETE FROM deliveries WHERE expires <= ? OR draft_id NOT IN (SELECT draft_id FROM effects)",
+                        (int(time.time()),))
             con.execute("DELETE FROM receipts WHERE created < ?", (cutoff,))
             con.execute("DELETE FROM codes WHERE expires <= ?", (int(time.time()),))
             yield con
@@ -152,6 +156,8 @@ class Message(BaseModel):
     mid: str = Field(min_length=1, max_length=200)
     text: str = Field(default="", max_length=24000)
     images: list[str] = Field(default_factory=list, max_length=3)
+    auto_delivery: bool = False
+    delivery: str = Field(default="", pattern=r"^[a-f0-9]{32}$")
 
 
 def bind(con, peer, code):
@@ -161,7 +167,7 @@ def bind(con, peer, code):
     check_user(row["uid"])
     con.execute("INSERT INTO bindings VALUES (?,?,?,0)", (peer, row["uid"], secrets.token_hex(16)))
     con.execute("DELETE FROM codes WHERE uid=?", (row["uid"],))
-    return "已绑定。请发客户、门型和尺寸。切换订单请先发“新单”，查看当前进度可发“查看草稿”。\n\n" + MENU
+    return "已绑定。直接发客户、门型和尺寸就可以了。也可以发“新单：客户和参数”另开一单，发“查看草稿”核对。\n\n" + MENU
 
 
 def needs_entry(con, generation, now):
@@ -260,7 +266,8 @@ def drawing_request(text):
         return "confirm"
     if compact in {"取消", "取消生成", "取消生成效果图", "先不生成", "不用生成效果图"}:
         return "cancel"
-    if compact in {"查看效果图", "查看效果图订单", "查看渲染进度", "效果图好了吗", "取效果图", "再发一次效果图"}:
+    if compact in {"查看效果图", "查看效果图订单", "查看渲染进度", "效果图好了吗", "取效果图", "再发一次效果图",
+                    "生成了没有", "生成了吗", "生成好了吗", "出图了吗", "图好了吗", "效果图生成了吗", "渲染好了吗"}:
         return "view"
     order = re.fullmatch(
         r"(?:麻烦|请)?(?:帮我|给我)?(?:生成|出|打印|合成|查看|来一张)?"
@@ -289,14 +296,44 @@ async def understand(body, draft):
         Intake(text=body.text, images=body.images, context=json.dumps(context, ensure_ascii=False)), weixin=True)
 
 
+def empty_draft():
+    return {"fields": [], "text": "", "question": "", "turn": 0}
+
+
+def independent_order(body, result):
+    if result.get("orderIntent") != "new" or CLARIFICATIONS["multiple"] in result["questions"]:
+        return False
+    fields = {f["key"]: f for f in result["fields"]}
+    name = fields.get("dhdw")
+    return bool(name and len(fields) > 1 and name["value"] in name["quote"] and name["quote"] in body.text)
+
+
+def received(fields):
+    items = {field["key"]: field for field in fields}
+    parts = []
+    if "dhdw" in items:
+        parts.append(items.pop("dhdw")["value"])
+    if "door_type" in items:
+        parts.append(items.pop("door_type")["value"])
+    for width, height, label in (("dw", "dh", "门框"), ("light_w", "light_h", "见光")):
+        if width in items and height in items:
+            parts.append(f"{label} {items.pop(width)['value']} × {items.pop(height)['value']} mm")
+    if items:
+        parts.append(describe(items.values()))
+    return "收到，" + "，".join(parts) + "。" if parts else "这条消息里还没有能确定的参数。"
+
+
 async def advance(body, draft, result):
     fields = {f["key"]: f for f in draft["fields"]}
     updates = {f["key"]: f for f in result["fields"]}
+    old = fields.get("dhdw", {}).get("value")
+    name = updates.get("dhdw", {}).get("value")
+    if draft["turn"] and (result.get("orderIntent") in ("new", "clarify") or (old and name and name != old)):
+        return None, (f"我正在跟进{old or '当前客户'}这单。是要给{name or '另一位客户'}另开一单吗？"
+                      "这条暂未合并。另开请发“新单：客户和参数”，修改请说明要改哪一项。")
     if draft["turn"] and not updates and not result["questions"] and not body.images:
         # Chatter isn't an order edit and must not clear unresolved questions.
         return None, draft["question"] or "这条消息没有改动订单。要看线稿、生成效果图，还是修改参数？"
-    if "dhdw" in updates and "dhdw" in fields and updates["dhdw"]["value"] != fields["dhdw"]["value"]:
-        return None, "客户与当前草稿不同，本条未合并。请先单独发“新单”，再发新客户的要求。"
     # A correction must not leave mutually exclusive dimensions or disabled trim in review.
     for keys, other in [(("dw", "dh"), ("light_w", "light_h")), (("light_w", "light_h"), ("dw", "dh"))]:
         if updates.keys() & set(keys) and not updates.keys() & set(other):
@@ -334,12 +371,54 @@ async def advance(body, draft, result):
             return data, "\n\n".join(filter(None, (
                 "已更新：" + describe(updates.values()) + "。可发“生成线稿”或“生成效果图”。尚未正式提交。", note)))
         return data, "\n\n".join(filter(None, (summary(data), note)))
-    return data, (describe(updates.values()) or "本轮没有识别到新参数。") + "\n" + prompt
+    return data, received(updates.values()) + "\n" + prompt
+
+
+AUTO_PENDING = "正在生成，做好后我会直接把图发到这里，不用再问进度。"
+
+
+def delivery_for(con, body):
+    # A ticket can only fetch its original sides for this binding and unchanged draft.
+    return con.execute(
+        "SELECT j.*, d.content, b.uid FROM deliveries j JOIN drafts d ON d.id=j.draft_id "
+        "JOIN bindings b ON b.generation=d.generation AND b.uid=d.uid JOIN effects e ON e.draft_id=d.id "
+        "WHERE j.ticket=? AND b.peer=? AND d.active=1 AND (j.task_id='' OR j.task_id=e.task_id) "
+        "AND (j.back_id='' OR j.back_id=e.back_id)", (body.delivery, body.peer)).fetchone()
+
+
+async def poll_delivery(body, app):
+    with db() as con:
+        job = delivery_for(con, body)
+    if not job:
+        return {"status": "stale"}
+    check_user(job["uid"])
+    for task_id in filter(None, (job["task_id"], job["back_id"])):
+        task = await run_in_threadpool(weixin_effect.render_db.get_task, task_id)
+        if task and task["status"] in ("pending", "running"):
+            return {"status": "pending"}
+    draft = json.loads(job["content"])
+    report = await run_in_threadpool(review, draft["fields"], draft.get("questions", []))
+    if report.required:
+        result = weixin_effect.Effect("订单参数需要核对，请发“查看草稿”。")
+    else:
+        result = await weixin_effect.prepare("view", {**job, "offer": ""}, report.form, app)
+    check_user(job["uid"])
+    with db() as con:
+        if not delivery_for(con, body):
+            return {"status": "stale"}
+        con.execute("DELETE FROM deliveries WHERE ticket=?", (body.delivery,))
+    if result.image is None:
+        return {"status": "failed", "reply": result.reply}
+    return Response(result.image, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 @router.post("/message", dependencies=[Depends(gateway)])
 async def receive(body: Message, request: Request):
     started = time.monotonic()
+    if body.delivery:
+        async with locks[int(body.peer[:2], 16) % len(locks)]:
+            return await poll_delivery(body, request.app.state)
+    ticket = None
     body.text = body.text.strip()
     menu = not body.images and body.text.upper().strip("。！! ") in {"菜单", "你好", "您好", "ERP", "打开ERP", "网址"}
     if body.text == "接单状态" and not body.images:
@@ -362,16 +441,30 @@ async def receive(body: Message, request: Request):
             if receipt:
                 return {"reply": receipt["reply"]}
             current = con.execute("SELECT * FROM drafts WHERE generation=? AND active=1", (generation,)).fetchone()
-            draft = json.loads(current["content"]) if current else {"fields": [], "text": "", "question": "", "turn": 0}
+            draft = json.loads(current["content"]) if current else empty_draft()
             state = current and con.execute("SELECT * FROM effects WHERE draft_id=?", (current["id"],)).fetchone()
         new = body.text == "新单" and not body.images
+        # An explicit new order must never send the previous customer's context to the model.
+        inline = re.fullmatch(r"(?:新单|开新单|另开一单|新订单)[\s:：,，、]+(.+)", body.text, re.S)
+        if inline:
+            body.text = inline[1].strip()
+            draft = empty_draft()
         view = body.text == "查看草稿" and not body.images
         drawing = drawing_request(body.text)
         if state and body.text.strip("。！! ") == "确认":
             drawing = "confirm" if state["offer"] else "view"
+        switch = False
+        if inline:
+            view, drawing = False, None
         if not (menu or new or view or drawing):
             result = await understand(body, draft)
-            if not re.search(r"别|不|取消|暂停|修改|改成|改为", body.text):
+            # Let the model decide intent, but require fresh customer evidence and order details.
+            if inline or (current and independent_order(body, result)):
+                switch = True
+                draft = empty_draft()
+            elif result.get("orderIntent") not in ("new", "clarify") and not re.search(
+                r"别|不|取消|暂停|修改|改成|改为", body.text
+            ):
                 drawing = result.get("drawing")
         data = None
         sheet = None
@@ -406,7 +499,12 @@ async def receive(body: Message, request: Request):
         elif view:
             reply = summary(draft) if current else "暂无当前草稿，请发客户、门型和尺寸。"
         else:
-            data, reply = await advance(body, draft, result)
+            if switch and not result["fields"]:
+                reply = "还没识别到新单参数，原草稿没有改动。请把客户和门的要求一起发来。"
+            else:
+                data, reply = await advance(body, draft, result)
+                if switch and data:
+                    reply = ("已另开新草稿，上一单已保留。\n" if current else "已开新草稿。\n") + reply
         # Never hold a SQLite transaction during inference. Reject stale replies after unbind/delete.
         check_user(uid)
         now = int(time.time())
@@ -415,7 +513,7 @@ async def receive(body: Message, request: Request):
                                   (generation, binding["revision"]))
             if not changed.rowcount:
                 raise HTTPException(409, "绑定或草稿已变化，请重试")
-            if new:
+            if new or (switch and data):
                 con.execute("UPDATE drafts SET active=0 WHERE generation=?", (generation,))
             draft_id = current["id"] if current else None
             # Consume an offer and claim its message ID in the same transaction.
@@ -431,10 +529,22 @@ async def receive(body: Message, request: Request):
                             "(draft_id,offer,expires,task_id,started,back_id,display) VALUES (?,?,?,?,?,?,?)", (
                     draft_id, effect.offer, now + 300 if effect.offer else 0,
                     ids["front"], task_start, ids["back"], display))
+                if effect.jobs and body.auto_delivery:
+                    ticket = secrets.token_hex(16)
+                    sides = weixin_effect.SIDES[display]
+                    con.execute("INSERT OR REPLACE INTO deliveries VALUES (?,?,?,?,?,?)", (
+                        ticket, draft_id, display, ids["front"] if "front" in sides else "",
+                        ids["back"] if "back" in sides else "", now + 1800))
+                elif effect.image:
+                    con.execute("DELETE FROM deliveries WHERE draft_id=? AND display=?", (draft_id, display))
             elif state and state["offer"]:
                 con.execute("UPDATE effects SET offer='', expires=0 WHERE draft_id=?", (draft_id,))
+            if effect and effect.reply == weixin_effect.PENDING and con.execute(
+                "SELECT 1 FROM deliveries WHERE draft_id=? AND display=?", (draft_id, state["display"])
+            ).fetchone():
+                reply = AUTO_PENDING
             if data:
-                draft_id = draft_id or secrets.token_hex(12)
+                draft_id = secrets.token_hex(12) if switch or not draft_id else draft_id
                 con.execute("INSERT OR REPLACE INTO drafts VALUES (?,?,?,1,?,?)",
                             (draft_id, uid, generation, now, json.dumps(data, ensure_ascii=False)))
             if not menu and sheet is None and needs_entry(con, generation, now):
@@ -444,6 +554,9 @@ async def receive(body: Message, request: Request):
             con.execute("INSERT INTO receipts VALUES (?,?,?,?)", (generation, body.mid, now, reply))
     if effect and effect.jobs:
         # Both task ids and the receipt must be durable before calling the provider.
+        if ticket:
+            weixin_effect.start(effect)
+            return {"reply": AUTO_PENDING, "delivery": ticket}
         result = await weixin_effect.run(effect, started, ids, report.form, request.app.state)
         check_user(uid)
         with db() as con:

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, sep } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 
 const channel = "openclaw-weixin";
 const maxSheetBytes = 10 * 1024 * 1024;
@@ -83,6 +84,10 @@ async function send(message, signal) {
     body: JSON.stringify(message),
   });
   if (!response.ok) {
+    if (message.delivery) {
+      if ([401, 403, 404, 409].includes(response.status)) return { status: "stale" };
+      throw Error("poll failed");
+    }
     if ([400, 403, 409, 502, 503].includes(response.status)) {
       const result = await response.json();
       if (typeof result.detail === "string") return result.detail;
@@ -100,11 +105,56 @@ async function send(message, signal) {
     return jpeg;
   }
   const result = await response.json();
+  if (message.delivery) {
+    if (["pending", "stale"].includes(result.status)) return { status: result.status };
+    if (result.status !== "failed") throw Error("invalid delivery response");
+  }
   if (typeof result.reply !== "string" || !result.reply) throw Error("missing reply");
+  if (message.auto_delivery && /^[a-f0-9]{32}$/.test(result.delivery)) return result;
   return result.reply;
 }
 
-export function registerBridge(api, submit = send) {
+async function saveSheet(api, jpeg) {
+  // Only the host creates the outbound path; never accept a filename or URL from chat.
+  const saved = await api.runtime.channel.media.saveMediaBuffer(
+    jpeg, "image/jpeg", "outbound", maxSheetBytes, "order-sheet.jpg",
+  );
+  return saved.path;
+}
+
+const fallback = "这次没能自动发图。请发“查看效果图”取回结果，不用重新生成。";
+
+async function followDelivery(api, adapter, target, poll, submit, wait) {
+  // The inbound hook ends with the acknowledgement. Poll only the issued ticket,
+  // never replay the confirmation or a command against a later draft.
+  const deadline = Date.now() + 25 * 60_000;
+  let failures = 0;
+  while (Date.now() < deadline) {
+    await wait(5000, undefined, { ref: false });
+    let result;
+    try {
+      result = await submit(poll);
+      failures = 0;
+    } catch {
+      if (++failures < 4) continue;
+      break;
+    }
+    if (result?.status === "stale") return;
+    if (result?.status === "pending") continue;
+    if (typeof result === "string") return adapter.sendText({ ...target, text: result });
+    if (!Buffer.isBuffer(result)) break;
+    try {
+      const mediaUrl = await saveSheet(api, result);
+      await adapter.sendMedia({ ...target, mediaUrl, text: "" });
+      return;
+    } catch {
+      break;
+    }
+  }
+  await adapter.sendText({ ...target, text: fallback });
+}
+
+export function registerBridge(api, submit = send, wait = sleep) {
   // cleanedBody may contain an envelope or quoted history. Only forward the
   // original message_received event for this account and direct conversation.
   const pending = new Map();
@@ -157,14 +207,48 @@ export function registerBridge(api, submit = send) {
     } catch {
       return reply("未能读取图片，请重新发送 8 MB 以内的 JPG、PNG 或 WebP。");
     }
+    const signal = ctx.hookInvocation?.signal;
+    const target = { cfg: api.config, accountId: message.accountId, to: message.from };
+    let adapter;
+    let progress;
+    let finished = false;
     try {
-      const result = await submit({ peer, mid, text, images }, ctx.hookInvocation?.signal);
+      const confirm = !images.length && /^[。！! ]*(确认|确认生成效果图|确认渲染)[。！! ]*$/.test(text);
+      if (confirm) {
+        try {
+          adapter = await api.runtime?.channel?.outbound?.loadAdapter(channel);
+        } catch { /* Older hosts use the synchronous response. */ }
+      }
+      const request = { peer, mid, text, images };
+      if (confirm && adapter?.sendMedia && adapter?.sendText && api.runtime.channel.media?.saveMediaBuffer) {
+        request.auto_delivery = true;
+      }
+      if (!confirm && api.runtime?.channel?.outbound?.loadAdapter) {
+        progress = setTimeout(async () => {
+          if (signal?.aborted) return;
+          try {
+            const outbound = await api.runtime.channel.outbound.loadAdapter(channel);
+            if (finished || signal?.aborted) return;
+            await outbound?.sendText?.({ ...target, text: images.length ? "收到，我正在看图。" : "收到，我正在核对这条消息。" });
+          } catch { /* The actual reply still goes through the hook. */ }
+        }, 3000);
+      }
+      let result;
+      try {
+        result = await submit(request, signal);
+      } finally {
+        finished = true;
+        clearTimeout(progress);
+      }
+      if (request.auto_delivery && result?.delivery) {
+        const poll = { peer, mid, delivery: result.delivery };
+        void followDelivery(api, adapter, target, poll, submit, wait).catch(() => {
+          api.logger?.warn("Weixin render notification could not be sent");
+        });
+        return reply(result.reply);
+      }
       if (!Buffer.isBuffer(result)) return await menuReply(api, message, result, ctx.hookInvocation?.signal);
-      // Only the host creates the outbound path; no customer-supplied filename or public URL.
-      const saved = await api.runtime.channel.media.saveMediaBuffer(
-        result, "image/jpeg", "outbound", maxSheetBytes, "order-sheet.jpg",
-      );
-      return { handled: true, reply: { mediaUrl: saved.path } };
+      return { handled: true, reply: { mediaUrl: await saveSheet(api, result) } };
     } catch {
       return reply("暂时无法确认 ERP 接单结果，请先查看草稿。");
     }

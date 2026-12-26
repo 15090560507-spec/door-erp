@@ -12,7 +12,7 @@ from starlette.concurrency import run_in_threadpool
 
 from auth import ENTRY_ROLES, require_roles
 from quote_routes import ai_config_db, _normalize_ai_model, valid_speech_url
-from ai_routing import ASR_URL, asr_wav, vision_config
+from ai_routing import ASR_URL, DEEPSEEK_BASES, asr_wav, vision_config
 from reference_pattern_service import MAX_UPLOAD, prepare_image
 
 router = APIRouter(prefix="/api/door-intake", dependencies=[Depends(require_roles(*ENTRY_ROLES))])
@@ -131,6 +131,8 @@ def review_result(content, source, image_count=0, *, weixin=False):
         fields.append(field)
     reply = raw.get("reply")
     result = {"fields": fields, "questions": questions, "reply": reply.strip()[:300] if isinstance(reply, str) else ""}
+    if weixin and raw.get("orderIntent") in ("new", "update", "clarify"):
+        result["orderIntent"] = raw["orderIntent"]
     if weixin and not image_count and not raw["fields"] and not raw.get("questions"):
         if raw.get("drawing") in ("sheet", "effect", "view"):
             result["drawing"] = raw["drawing"]
@@ -184,6 +186,14 @@ reply 用简短中文陈述本轮，不要提问，不要宣称已填表或保�
 以下字段是正整数毫米：{sorted(DIMENSIONS)}，布尔值：{sorted(FLAGS)}，其余为字符串。"""
     if weixin:
         prompt += """
+微信省略 reply，另返回 orderIntent。根据本轮语义和 context.known 判断用户是在开新单 new、
+补充或修改当前单 update，还是无法判断归属 clarify。不要求说出特定口令。
+例如当前是甲客户，用户要求为乙客户画图并给出门的规格，应判 new。独立新单只提取本轮明确参数，
+绝不沿用旧客户的规格、选填项和回答。客户称呼原样保留地名，dhdw 的 quote 必须包含该称呼。
+只提名字、比较、引用别人的单、否定、试探或纠正姓名时不能判 new。
+只补充尺寸或款式通常是 update，不能因为改了尺寸就另开一单。无法确定是否换客户或同时说了多个客户时判 clarify。
+“门宽度W*高H”表示门框宽W、高H；“无门套”表示内外都无包套。
+正反面分别给出的毫米数不能当成整扇门厚度或门框尺寸，含义不明确时请求核对。
 若本轮仅要求给当前订单看图，附加 drawing 字段：要黑白线稿或订货单图片为 sheet，
 想看成品外观、做出来的样子或请求渲染为 effect，查询已生成的效果图或进度为 view。
 此时 fields 为 {}、questions 为 []。不能替用户确认付费。否定、取消、假设、引用、仅表示同意、
@@ -224,12 +234,15 @@ async def _extract(config, prompt, content, body, weixin):
     if not base or not key or not model:
         raise HTTPException(400, f"请管理员在「模型配置」的「{section}」中填写模型、地址和密钥")
     url = base.rstrip("/") + "/" + (config.get("endpointPath") or "/chat/completions").strip().lstrip("/")
-    answer = await request_model(url, key, json={
+    payload = {
         "model": _normalize_ai_model(model),
         "messages": [{"role": "system", "content": prompt},
                      {"role": "user", "content": content}],
         "response_format": {"type": "json_object"},
-    })
+    }
+    if weixin and not body.images and base.rstrip("/") in DEEPSEEK_BASES:
+        payload["thinking"] = {"type": "disabled"}
+    answer = await request_model(url, key, json=payload)
     try:
         return review_result(answer["choices"][0]["message"]["content"], body.text, len(body.images), weixin=weixin)
     except (KeyError, IndexError, TypeError):
