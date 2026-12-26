@@ -7,7 +7,22 @@ die() { echo "停止：$*" >&2; exit 1; }
 docker_cmd() { sudo -n docker "$@"; }
 dc() { docker_cmd compose "$@"; }
 bot() { sudo -n -u doorbot "$@"; }
-reload_plugin() { sudo -n -iu doorbot openclaw plugins reload door-weixin --wait; }
+# A non-interactive sudo login skips the part of .bashrc that sets up Node.
+# Run the CLI only as doorbot, with the same login files as a manual session.
+bot_openclaw() {
+    sudo -n -H -u doorbot /bin/bash -ilc '
+        cd "$HOME" || exit 1
+        if ! type -P openclaw >/dev/null; then
+            export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.local/share/pnpm:$HOME/.volta/bin:$PATH"
+        fi
+        cli=$(type -P openclaw) || {
+            echo "doorbot 找不到 openclaw，请切换到 doorbot 后检查 command -v openclaw 和 command -v node" >&2
+            exit 127
+        }
+        exec "$cli" "$@"
+    ' door-erp "$@" </dev/null
+}
+reload_plugin() { bot_openclaw plugins reload door-weixin --wait; }
 
 [[ $(id -un) == ubuntu && -f .env && -d data ]] || die "请用 ubuntu 在已有 ERP 项目运行"
 [[ $(git branch --show-current) == feat/semicircle-handles-and-quote-form-improvements ]] || die "当前不是 ERP 发布分支"
@@ -50,6 +65,12 @@ for file in index.mjs package.json openclaw.plugin.json; do
         changes+=("$file")
     fi
 done
+
+if (( ${#changes[@]} )); then
+    echo "检查微信插件更新环境..."
+    bot_openclaw --version || die "OpenClaw 无法运行，未切换服务或替换插件"
+    bot_openclaw gateway health >/dev/null || die "OpenClaw 网关未就绪，未切换服务或替换插件"
+fi
 
 # Keep the running images even when Compose replaces their latest tags.
 for service in backend frontend; do
@@ -134,4 +155,4 @@ if (( ${#changes[@]} )); then
 fi
 trap - EXIT
 dc exec -T backend python audit_cad_options.py || echo "历史款式检查未完成，请人工核对旧图。" >&2
-echo "更新完成：$(git rev-parse --short HEAD)，请在微信发送「重新生成线稿」。"
+echo "更新完成：$(git rev-parse --short HEAD)，可在微信发送「网址」和「菜单」检查链接。"
