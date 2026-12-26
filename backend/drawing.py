@@ -16,6 +16,7 @@ from ezdxf.addons import Importer
 from ezdxf.disassemble import recursive_decompose
 
 from cad_occlusion import CadOcclusionManager, structural_group_for_layer
+from cad_options import normalize_trim, trim_profiles
 from cad_order_layout import adapt_order_sheet
 from cad_sheet_branding import apply_order_sheet_branding
 from disc_panel import disc_geometry, disc_center_height, disc_fill, draw_disc_fill
@@ -536,6 +537,8 @@ class EzdxfDrawer:
         return self.occlusion.register(entity, "hardware")
 
     def insert_custom_block(self, block_name, insert_point, layer="A-DOOR-PANEL", xscale=1, yscale=1, rotation=0):
+        if layer == "A-DOOR-TRIM" and (block_name not in self.doc.blocks or not len(self.doc.blocks[block_name])):
+            raise ValueError(f"模板缺少有效的包套截面图块：{block_name}")
         if block_name not in self.doc.blocks:
             block = self.doc.blocks.new(name=block_name)
             block.add_lwpolyline([(-15, -150), (15, -150), (15, 150), (-15, 150)], close=True)
@@ -965,7 +968,7 @@ def draw_door_in_frame(
             drawer.draw_poly([off(point) for point in trim_geometry.lintel_contour], 'A-DOOR-TRIM')
 
         # ===================== 包边款式偏移线 =====================
-        trim_style = p.get('trim_style_outer', '') if not is_back else p.get('trim_style_inner', '')
+        trim_style = normalize_trim(p.get("trim_style_inner" if is_back else "trim_style_outer"))
         if trim_style and not has_outer_portal and not has_outer_portal2 and not has_outer_landscape:
             # 包套上边高度 = total_h - O + W + mm_offset
             outer_top_y = total_h - OT + WT + mm_offset
@@ -1013,30 +1016,16 @@ def draw_door_in_frame(
                     'A-DOOR-TRIM', closed=False
                 )
 
-            style = trim_style
-            if style in ('斜包套', '阶梯包套'):
-                draw_outer_offset(W / 2)
-            elif style == '03款包套':
-                draw_outer_offset(20)
-                draw_outer_offset(40)
-                draw_inner_offset(30)
-            elif style in ('工字形包套', '02款包套'):
-                draw_outer_offset(30)
-                draw_inner_offset(30)
-            elif style == '01款包套':
-                half_w_plus_15 = W / 2 + 15
-                draw_outer_offset(30)
-                draw_outer_offset(half_w_plus_15)
-                draw_inner_offset(30)
-                draw_inner_offset(half_w_plus_15)
+            profile = trim_profiles(W).get(trim_style)
+            if profile is None:
+                raise ValueError(f"不支持的包套款式：{trim_style}")
+            block_name, outer_offsets, inner_offsets = profile
+            for distance in outer_offsets:
+                draw_outer_offset(distance)
+            for distance in inner_offsets:
+                draw_inner_offset(distance)
 
-            # CAD块标注（块参考点在门套最左侧向左150mm，指引线从最左侧中心往左450mm）
-            block_name_map = {
-                '斜包套': 'XBT', '阶梯包套': 'JTBT',
-                '工字形包套': 'GZXBT', '01款包套': '01BT', '02款包套': '02BT',
-                '03款包套': '03BT', '平包套': 'PBT',
-            }
-            block_name = block_name_map.get(trim_style, 'XBT')
+            # 截面图块与立面线共用同一个款式定义。
             trim_left_x = O - W  # 包套最左侧
             block_x = trim_left_x - 150  # 块在包套最左侧向左150mm
             block_y = total_h / 2 + 80

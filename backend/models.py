@@ -2,7 +2,8 @@
 Pydantic 模型 - 请求/响应数据定义
 """
 from typing import Any, Dict, List, Optional, Literal
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+from cad_options import normalize_cad_options
 from reference_pattern_models import ReferencePatternOptions
 
 
@@ -19,7 +20,7 @@ def normalized_drawing_options(value):
     for key in ("reference_patterns", "reference_pattern_jobs"):
         if key not in value:
             options.pop(key, None)
-    return {**value, **options}
+    return normalize_cad_options({**value, **options})
 
 
 class CADRequest(DrawingInputOptions):
@@ -120,7 +121,7 @@ class CADRequest(DrawingInputOptions):
     mm_height: int = 200                # 门楣高
     pillar_width_str: str = "55/85"     # 立柱宽(小/大，按开向分配)
     sm: str = ""                        # 批注
-    trim_style_outer: str = ""          # 外包套款式 斜包套/阶梯包套/工字形包套/01款包套/02款包套
+    trim_style_outer: str = ""          # 外包套款式
     trim_style_inner: str = ""          # 内包套款式
     lock_side_offset: int = 0           # 兼容旧数据：旧锁边偏移量 (mm)
     panel_preset: str = ""              # 门板固定款式预设
@@ -234,6 +235,11 @@ class CADRequest(DrawingInputOptions):
     enable_occlusion: bool = False      # 门板/门框/门套结构遮挡
     left_right_gap_str: str = "0/0"     # [兼容旧数据] 左右间隙
     top_bottom_gap_str: str = "0/0"     # [兼容旧数据] 上下间隙
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_options(cls, value):
+        return normalize_cad_options(value) if isinstance(value, dict) else value
 
     @field_validator("mshd", mode="before")
     @classmethod

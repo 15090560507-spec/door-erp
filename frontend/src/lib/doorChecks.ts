@@ -1,7 +1,16 @@
-import type { DoorFormData } from "./types";
+import { TRIM_STYLES, type DoorFormData } from "./types";
 import { activeSides } from "./workshopRules";
 
 export type DoorIssue = { key: keyof DoorFormData; message: string; warning?: boolean };
+
+// Match whole workshop names only. Unmapped custom text must not select a CAD block.
+export function normalizeTrim(value: string) {
+  const stem = value.normalize("NFKC").replace(/\s/g, "").replace(/(包套|门套)$/, "");
+  if (["工字", "工字形", "工字型"].includes(stem)) return "工字形包套";
+  if (["平", "斜", "阶梯"].includes(stem)) return stem + "包套";
+  const number = stem.match(/^(0[123])(?:款|号)?$/);
+  return number ? number[1] + "款包套" : value.trim();
+}
 
 export function requiredDoorFields(data: DoorFormData) {
   const issues: DoorIssue[] = [];
@@ -40,6 +49,7 @@ export function requiredDoorFields(data: DoorFormData) {
   if (data.has_outer) {
     if (!data.trim_front_in || data.trim_front_in <= 0) add("trim_front_in", "外包套宽");
     if (!data.trim_style_outer.trim()) add("trim_style_outer", "外包套款式");
+    else if (!TRIM_STYLES.includes(normalizeTrim(data.trim_style_outer))) add("trim_style_outer", "外包套款式没有对应图块，请重新选择");
   }
   if (data.has_outer_portal) {
     if (!data.outer_portal_pillar_width || data.outer_portal_pillar_width <= 0) add("outer_portal_pillar_width", "门柱宽度");
@@ -53,6 +63,7 @@ export function requiredDoorFields(data: DoorFormData) {
   if (data.has_inner) {
     if (!data.trim_back_in || data.trim_back_in <= 0) add("trim_back_in", "内包套宽");
     if (!data.trim_style_inner.trim()) add("trim_style_inner", "内包套款式");
+    else if (!TRIM_STYLES.includes(normalizeTrim(data.trim_style_inner))) add("trim_style_inner", "内包套款式没有对应图块，请重新选择");
   }
   if (data.threshold_type === "吊脚" && (!Number.isFinite(data.dj_height) || data.dj_height < 0)) {
     add("dj_height", "吊脚高度");

@@ -37,6 +37,7 @@ from auth import (
     require_super_admin,
     verify_token,
 )
+from cad_options import TRIM_BLOCKS, normalize_cad_options, normalize_trim
 from models import (
     CADRequest,
     LoginRequest, LoginResponse,
@@ -187,6 +188,23 @@ def _validate_task_params(params: Dict) -> None:
         raise HTTPException(status_code=400, detail="颜色为必填项")
     if product_name in SIMPLE_PRODUCT_NAMES:
         return
+
+    outer_modes = ("has_outer", "has_outer_portal", "has_outer_portal2", "has_outer_landscape")
+    if sum(bool(params.get(key)) for key in outer_modes) > 1:
+        raise HTTPException(status_code=400, detail="外包套、外门头门柱、外门头门柱2、一门一景只能选一项")
+    for side, label, width in (("outer", "外", "trim_front_in"), ("inner", "内", "trim_back_in")):
+        if not params.get("has_" + side, side == "outer"):
+            continue
+        style = normalize_trim(params.get("trim_style_" + side))
+        if style and style not in TRIM_BLOCKS:
+            raise HTTPException(status_code=400, detail=f"{label}包套款式「{style}」没有对应图块，请重新选择")
+        if width in params:
+            try:
+                valid_width = float(params[width]) > 0
+            except (TypeError, ValueError):
+                valid_width = False
+            if not valid_width:
+                raise HTTPException(status_code=400, detail=f"{label}包套宽度必须大于零")
 
     try:
         thickness = float(params.get("mshd"))
@@ -1414,7 +1432,7 @@ def copy_task(task_id: str, current_user: Dict = Depends(require_roles(*TASK_ROL
     if not source:
         raise HTTPException(status_code=404, detail="任务不存在")
 
-    params = copy.deepcopy(source.get("params") or {})
+    params = normalize_cad_options(copy.deepcopy(source.get("params") or {}))
     _validate_task_params(params)
     new_id = str(uuid.uuid4())[:8]
     new_task = {
@@ -1558,7 +1576,7 @@ _DEFAULT_DROPDOWN_OPTIONS = {
     "FINGERPRINT_LOCKS": ["", "无", "安志杰AF-12", "Q3指纹锁", "T5指纹锁", "客备指纹锁"],
     "HINGES": ["葫芦头合页", "可拆卸合页", "三维可调合页", "暗合页", "半钢暗合页", "全钢暗合页", "北京暗合页", "明合页暗装", "明合页", "电动开门机", "地弹簧", "天弹簧", "天地轴", "明合页+闭门器"],
     "GLASS_SPECS": ["10mm钢化玻璃", "10mm钢化超白玻璃", "10mm夹胶玻璃", "10mm普通白玻", "5+12+5中空钢化玻璃"],
-    "TRIM_STYLES": ["平包套", "斜包套", "阶梯包套", "工字形包套", "01款包套", "02款包套", "03款包套"],
+    "TRIM_STYLES": list(TRIM_BLOCKS),
     "COLOR_PRESETS": ["2号色", "2.3号色", "2.5号色", "3号色", "6号色乱纹", "7号色乱纹"],
     "THRESHOLD_OPTIONS": ["高低槛", "平底槛", "吊脚"],
     "QC_OPTIONS": ["无", "玻璃", "封闭"],
@@ -1574,6 +1592,8 @@ _DROPDOWN_ALIASES = {
 _EMPTY_ALLOWED_DROPDOWNS = {"FINGERPRINT_LOCKS"}
 
 def _normalize_dropdown_value(key: str, value) -> str:
+    if key == "TRIM_STYLES":
+        return normalize_trim(value)
     raw_text = str(value).strip()
     if key == "FINGERPRINT_LOCKS":
         if raw_text == "":

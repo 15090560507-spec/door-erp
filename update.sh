@@ -133,4 +133,5 @@ if (( ${#changes[@]} )); then
     reload_plugin
 fi
 trap - EXIT
+dc exec -T backend python audit_cad_options.py || echo "历史款式检查未完成，请人工核对旧图。" >&2
 echo "更新完成：$(git rev-parse --short HEAD)，请在微信发送「重新生成线稿」。"

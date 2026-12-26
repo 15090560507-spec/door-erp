@@ -147,6 +147,8 @@ def test_print_bound_draft_without_mutating_order(setup):
     assert response.headers["content-type"] == "image/jpeg" and response.content == b"jpg bytes"
     assert response.headers["cache-control"] == "no-store"
     form = plot.call_args.args[0]
+    assert form["trim_style_outer"] == "工字形包套"
+    assert form["zmls"] == form["fmls"] == "标配拉手"
     assert (form["dw"], form["dh"], form["fw_left_str"], form["trim_front_in"]) == (1800, 2400, "55/62", 160)
     assert send("7", "查看草稿").json() == before
     assert "已处理" in send("6", "生成线稿").json()["reply"]
@@ -217,6 +219,24 @@ def test_upgrade_keeps_existing_front_for_order(preview, setup):
     assert send("reuse", "生成正面效果图订单").content == b"composite"
     assert set(setup[0].app.state.render_weixin_order.call_args.args[1]) == {"front"}
     render.assert_called_once()
+
+
+def test_pre_fix_trim_render_is_not_reused_or_billed_without_confirmation(preview):
+    send, render, _, model = preview
+    answer(model, "外包套160工字形", has_outer=True, trim_front_in=160, trim_style_outer="工字形")
+    send("trim", "外包套160工字形")
+    send("preview", "生成效果图")
+    send("ok", "确认")
+    task = effect.render_db.list_tasks()[0]
+    assert "外包套：工字形包套" in task["prompt"]
+    effect.render_db.update_task(task["id"], {"prompt": task["prompt"].replace("工字形包套", "工字形")})
+    assert "停止复用" in send("view", "查看效果图").json()["reply"]
+    reply = send("order", "生成正面效果图订单").json()["reply"]
+    assert "停止复用" in reply and "费用" in reply
+    render.assert_called_once()
+    assert send("again", "确认").content == b"composite"
+    assert send("reuse", "生成正面效果图订单").content == b"composite"
+    assert render.call_count == 2
 
 
 def test_order_uses_cached_front_and_only_bills_for_missing_back(preview, setup):

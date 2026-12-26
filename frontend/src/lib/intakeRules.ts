@@ -1,5 +1,5 @@
 import { DEFAULT_FORM_DATA, type DoorFormData } from "./types";
-import { inspectDoor } from "./doorChecks";
+import { inspectDoor, normalizeTrim } from "./doorChecks";
 import { applyTrimRecommendations } from "./workshopRules";
 
 type Key = keyof DoorFormData;
@@ -93,6 +93,11 @@ export function intakeDefaults(data: DoorFormData) {
   const prepareIntake = (fields: Partial<DoorFormData>) => {
     const base = fields.product_name && fields.product_name !== data.product_name ? withProductName(fields.product_name) : data;
     let next = { ...base, ...fields };
+    if (next.has_outer) next.trim_style_outer = normalizeTrim(next.trim_style_outer);
+    if (next.has_inner) next.trim_style_inner = normalizeTrim(next.trim_style_inner);
+    for (const key of ["zmls", "fmls"] as const) {
+      if (next[key].trim() === "标配") next[key] = "标配拉手";
+    }
     if (fields.light_w && fields.light_h) next.use_light_size = true;
     if (fields.dw && fields.dh) next.use_light_size = false;
     if (fields.has_outer) {

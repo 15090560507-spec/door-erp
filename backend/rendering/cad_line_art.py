@@ -8,6 +8,7 @@ import cv2
 import ezdxf
 import numpy as np
 
+from cad_options import TRIM_BLOCKS
 from cad_preview import Primitive, _bbox, _collect_entity
 from .storage import save_bytes
 
@@ -57,7 +58,7 @@ def _view_geometry(dxf_text: str, side: str | None, *, clean: bool):
         # drawing.py places the trim profile 150 mm left and 80 mm above its
         # 450 mm leader. Remove only the matched annotation, not the trim.
         profiles = [e for e in model.query('INSERT[layer=="A-DOOR-TRIM"]')
-                    if e.dxf.name in {"XBT", "JTBT", "GZXBT", "01BT", "02BT", "03BT", "PBT"}]
+                    if e.dxf.name in TRIM_BLOCKS.values()]
         for line in model.query('LINE[layer=="A-DOOR-TRIM"]'):
             if not line.dxf.end.isclose(line.dxf.start + (-450, 0, 0)):
                 continue
