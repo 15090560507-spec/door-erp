@@ -2,6 +2,7 @@
 import base64
 import io
 import json
+import sqlite3
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -188,7 +189,8 @@ def preview(setup, monkeypatch, tmp_path):
     provider = Mock()
     provider.render.return_value = {"images": [{"type": "b64_json", "src": base64.b64encode(png).decode()}]}
     monkeypatch.setattr(service, "get_provider", lambda _: provider)
-    client.app.state.render_weixin_front = Mock(return_value=png)
+    client.app.state.render_weixin_side = Mock(return_value=png)
+    client.app.state.render_weixin_order = Mock(return_value=b"composite")
     send("bind", client.post(PATH + "/code").json()["command"])
     assert "暂无" in send("none", "生成效果图").json()["reply"]
     answer(model, "杭州张老板", dhdw="杭州张老板")
@@ -199,7 +201,150 @@ def preview(setup, monkeypatch, tmp_path):
            sel_kx="右开", sel_nk="外开", has_outer=False, mshd=90, ys="2号色", zmks="平板", fmks="平板",
            zmls="标配", fmls="标配", st_val="霸王锁体", sel_hys="三维可调合页", fingerprint_lock="无")
     assert "必填项已齐" in send("second", text).json()["reply"]
-    return send, provider.render, client.app.state.render_weixin_front, model
+    return send, provider.render, client.app.state.render_weixin_side, model
+
+
+def test_upgrade_keeps_existing_front_for_order(preview, setup):
+    send, render, _, _ = preview
+    send("preview", "生成效果图")
+    send("ok", "确认")
+    # Reproduce the pre-upgrade schema in the isolated fixture database.
+    with sqlite3.connect(wx.DATABASE) as con:
+        con.execute("ALTER TABLE effects RENAME TO current_effects")
+        con.execute("CREATE TABLE effects (draft_id TEXT PRIMARY KEY, offer TEXT, expires INTEGER,"
+                    "task_id TEXT, started INTEGER)")
+        con.execute("INSERT INTO effects SELECT draft_id,offer,expires,task_id,started FROM current_effects")
+    assert send("reuse", "生成正面效果图订单").content == b"composite"
+    assert set(setup[0].app.state.render_weixin_order.call_args.args[1]) == {"front"}
+    render.assert_called_once()
+
+
+def test_order_uses_cached_front_and_only_bills_for_missing_back(preview, setup):
+    send, render, line, model = preview
+    compose = setup[0].app.state.render_weixin_order
+    send("preview", "生成效果图")
+    assert send("ok", "确认").headers["content-type"] == "image/jpeg"
+    for phrase in ("生成正面效果图订单", "放到线稿图的正面上去！"):
+        assert send(phrase, phrase).content == b"composite"
+        assert set(compose.call_args.args[1]) == {"front"}
+    render.assert_called_once()
+    front_path = compose.call_args.args[1]["front"]
+    prompt = send("both", "生成正面、反面效果图订单！").json()["reply"]
+    assert "需渲染反面" in prompt and "1 张" in prompt and "费用" in prompt
+    assert send("approve", "确认").content == b"composite"
+    paths = compose.call_args.args[1]
+    assert paths["front"] == front_path and paths["back"] != front_path
+    assert [call.args[1] for call in line.call_args_list] == ["front", "back"]
+    assert "反面款式" in render.call_args.args[0].prompt and "正面款式" not in render.call_args.args[0].prompt
+    assert "已处理" in send("approve", "确认").json()["reply"]
+    assert send("view", "查看效果图").content == b"composite"
+    assert compose.call_args.args[1] == paths
+    effect.render_db.model_configs.save([])
+    assert send("back", "生成反面效果图订单").content == b"composite"
+    assert compose.call_args.args[1] == {"back": paths["back"]}
+    assert render.call_count == 2 and model.await_count == 2
+
+
+def test_back_only_cancel_expiry_and_edits(preview, setup):
+    send, render, line, model = preview
+    assert "需渲染反面" in send("1", "生成反面效果图订单").json()["reply"]
+    send("2", "取消")
+    assert "未调用" in send("3", "确认生成效果图").json()["reply"]
+    send("4", "生成正反面效果图订单")
+    with wx.db() as con:
+        con.execute("UPDATE effects SET expires=0")
+    assert "未调用" in send("5", "确认").json()["reply"]
+    render.assert_not_called()
+    send("6", "生成反面效果图订单")
+    assert send("7", "确认").content == b"composite"
+    assert line.call_args.args[1] == "back"
+    assert set(setup[0].app.state.render_weixin_order.call_args.args[1]) == {"back"}
+    answer(model, "改宽1850", dw=1850)
+    send("8", "改宽1850")
+    assert "2 张" in send("9", "生成双面效果图订单").json()["reply"]
+    render.assert_called_once()
+    assert wx.drawing_request("宽改1850再生成正面效果图订单") is None
+    assert wx.drawing_request("不要生成反面效果图订单") is None
+
+
+def test_slow_two_sided_order_keeps_choice_and_never_auto_retries(preview, setup, monkeypatch):
+    send, render, _, _ = preview
+    monkeypatch.setattr(effect, "WAIT_SECONDS", 0)
+    assert "2 张" in send("1", "生成正面、反面效果图订单").json()["reply"]
+    render.assert_not_called()
+    assert "查看效果图" in send("2", "确认").json()["reply"]
+    assert send("3", "查看效果图").content == b"composite"
+    assert set(setup[0].app.state.render_weixin_order.call_args.args[1]) == {"front", "back"}
+    assert render.call_count == 2
+
+
+def test_partial_order_failure_reuses_completed_side(preview):
+    send, render, _, _ = preview
+    def fail_back(request):
+        if "反面款式" in request.prompt:
+            raise service.ProviderError("private")
+        return render.return_value
+    render.side_effect = fail_back
+    send("1", "生成正面和反面效果图订单")
+    assert "反面效果图生成失败" in send("2", "确认").json()["reply"]
+    assert "失败" in send("3", "查看效果图").json()["reply"]
+    assert "需渲染反面" in send("4", "生成正反面效果图订单").json()["reply"]
+    assert render.call_count == 2
+
+
+def test_real_order_plot_preserves_other_view_and_annotation_area(preview, setup):
+    import numpy as np
+    import main
+    from PIL import ImageOps
+    from rendering.cad_line_art import door_bounds
+    from rendering.cad_sheet_jpg import _fit_plot_window
+
+    send, render, _, model = preview
+    app = setup[0].app.state
+    app.render_weixin_side = main._weixin_side
+    app.render_weixin_order = Mock(wraps=main._weixin_order)
+    # Distinct solid swatches with white margins stand in for paid renders.
+    def fake_render(request):
+        color = (180, 80, 30) if "正面款式" in request.prompt else (40, 75, 150)
+        buf = io.BytesIO()
+        ImageOps.expand(Image.new("RGB", (220, 300), color), border=35, fill="white").save(buf, "PNG")
+        return {"images": [{"type": "b64_json", "src": base64.b64encode(buf.getvalue()).decode()}]}
+
+    render.side_effect = fake_render
+    answer(model, "外包套160工字形", has_outer=True, trim_front_in=160, trim_style_outer="工字形")
+    send("trim", "外包套160工字形")
+    assert "2 张" in send("both", "生成正面、反面效果图订单").json()["reply"]
+    response = send("ok", "确认")
+    assert response.headers["content-type"] == "image/jpeg", response.text[:150]
+    form = app.render_weixin_order.call_args.args[0]
+    key, source, _ = main._cached_cad(main.CADRequest(**form))
+    sheet, _ = main._cached_cad_sheet_jpg(key, source)
+    bounds = door_bounds(source.decode())
+    assert bounds["front"][1] - bounds["front"][0] == 2080
+    assert bounds["back"][1] - bounds["back"][0] == 1800
+    size = (5940, 4200)
+    left, right, bottom, top = _fit_plot_window(sheet["cadBBox"], size)
+    def pixels(data):
+        with Image.open(io.BytesIO(data)) as image:
+            assert image.size == size and len(data) < 10 * 1024 * 1024
+            return np.asarray(image.resize((1188, 840))).astype(int)
+
+    original = pixels(sheet["content"])
+    both = pixels(response.content)
+    front = pixels(send("front", "生成正面效果图订单").content)
+    for side, color in (("front", [180, 80, 30]), ("back", [40, 75, 150])):
+        x0, x1, y0, y1 = bounds[side]
+        x = round((x0 - left) * 1188 / (right - left))
+        y = round((top - y1) * 840 / (top - bottom))
+        w = round((x1 - x0) * 1188 / (right - left))
+        h = round((y1 - y0) * 840 / (top - bottom))
+        region = np.s_[y+2:y+h-2, x+2:x+w-2]
+        assert np.abs(both[region] - color).max() < 10
+        expected = both if side == "front" else original
+        assert np.abs(front[region] - expected[region]).max() < 10
+        both[y-3:y+h+3, x-3:x+w+3] = original[y-3:y+h+3, x-3:x+w+3]
+    assert np.abs(both - original).max() < 10
+    assert render.call_count == 2
 
 
 def test_effect_confirmation_and_cached_image(preview):

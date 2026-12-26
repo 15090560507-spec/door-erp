@@ -30,13 +30,30 @@ def export_dxf_line_art(dxf_text: str, minimum_long_edge: int = 2400) -> dict:
 
 def front_line_art_png(dxf_text: str) -> bytes:
     """Render only the front, without writing a second set of temporary files."""
-    return next(_line_art_views(dxf_text, 2400, front_only=True))[1]
+    return side_line_art_png(dxf_text, "front")
 
 
-def _line_art_views(dxf_text: str, minimum_long_edge: int, front_only: bool = False):
+def side_line_art_png(dxf_text: str, side: str) -> bytes:
+    return next(_line_art_views(dxf_text, 2400, side))[1]
+
+
+def _line_art_views(dxf_text: str, minimum_long_edge: int, side: str | None = None):
+    for key, primitives, bounds in _view_geometry(dxf_text, side, clean=side is not None):
+        canvas_bbox = _expanded_bbox(bounds)
+        selected = [primitive for primitive in primitives if _inside_bbox(primitive, canvas_bbox)]
+        png, metadata = _render_primitives(selected, minimum_long_edge, canvas_bbox)
+        yield key, png, metadata
+
+
+def door_bounds(dxf_text: str) -> dict:
+    """Unpadded model-space extents, excluding the trim section annotation."""
+    return {key: bounds for key, _, bounds in _view_geometry(dxf_text, None, clean=True)}
+
+
+def _view_geometry(dxf_text: str, side: str | None, *, clean: bool):
     doc = ezdxf.read(io.StringIO(dxf_text))
     model = doc.modelspace()
-    if front_only:
+    if clean:
         # drawing.py places the trim profile 150 mm left and 80 mm above its
         # 450 mm leader. Remove only the matched annotation, not the trim.
         profiles = [e for e in model.query('INSERT[layer=="A-DOOR-TRIM"]')
@@ -62,6 +79,8 @@ def _line_art_views(dxf_text: str, minimum_long_edge: int, front_only: bool = Fa
     title_gap = abs(titles["背面"][0] - titles["正面"][0])
     half_width = max(1200.0, title_gap * 0.48)
     for label, key in (("正面", "front"), ("背面", "back")):
+        if side and key != side:
+            continue
         title_x, title_y = titles[label]
         view_primitives = [
             primitive for primitive in primitives
@@ -71,11 +90,7 @@ def _line_art_views(dxf_text: str, minimum_long_edge: int, front_only: bool = Fa
         structural_points = [point for primitive in structural for point in primitive.points]
         if not structural_points:
             raise ValueError(f"{label}视图没有可识别的门体结构边界")
-        structural_bbox = _bbox(structural_points)
-        canvas_bbox = _expanded_bbox(structural_bbox)
-        selected = [primitive for primitive in view_primitives if _inside_bbox(primitive, canvas_bbox)]
-        png, metadata = _render_primitives(selected, minimum_long_edge, canvas_bbox)
-        yield key, png, metadata
+        yield key, view_primitives, _bbox(structural_points)
 
 
 def _is_view_geometry(primitive: Primitive, title_x: float, title_y: float, half_width: float) -> bool:

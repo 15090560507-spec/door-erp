@@ -67,6 +67,12 @@ def db():
                     PRIMARY KEY(generation,mid));
             """)
             con.execute("BEGIN IMMEDIATE")
+            # Existing task_id values are front previews; keep them usable after upgrade.
+            columns = {row["name"] for row in con.execute("PRAGMA table_info(effects)")}
+            if "back_id" not in columns:
+                con.execute("ALTER TABLE effects ADD COLUMN back_id TEXT NOT NULL DEFAULT ''")
+            if "display" not in columns:
+                con.execute("ALTER TABLE effects ADD COLUMN display TEXT NOT NULL DEFAULT 'preview'")
             cutoff = int(time.time()) - RETENTION
             con.execute("DELETE FROM drafts WHERE updated < ?", (cutoff,))
             con.execute("DELETE FROM effects WHERE draft_id NOT IN (SELECT id FROM drafts WHERE active=1)")
@@ -254,8 +260,15 @@ def drawing_request(text):
         return "confirm"
     if compact in {"取消", "取消生成", "取消生成效果图", "先不生成", "不用生成效果图"}:
         return "cancel"
-    if compact in {"查看效果图", "查看渲染进度", "效果图好了吗", "取效果图", "再发一次效果图"}:
+    if compact in {"查看效果图", "查看效果图订单", "查看渲染进度", "效果图好了吗", "取效果图", "再发一次效果图"}:
         return "view"
+    order = re.fullmatch(
+        r"(?:麻烦|请)?(?:帮我|给我)?(?:生成|出|打印|合成|查看|来一张)?"
+        r"(正面|反面|背面|正面和?[反背]面|正反面|双面)(?:效果图|渲染图)(?:订货单|订单)", compact)
+    if not order:
+        order = re.fullmatch(r"(?:把)?(?:效果图)?(?:放到|贴到|覆盖到)线稿图?的?(正面|背面|反面|正反面)上去?", compact)
+    if order:
+        return {"正面": "front", "反面": "back", "背面": "back"}.get(order[1], "both")
     match = re.fullmatch(
         r"(?:好的?|是的?|对的?|嗯嗯?|行|可以|没问题|确认)?"
         r"(?:麻烦你?|请你?|能不能|可以)?(?:帮我|给我|我要|我想|想要)?"
@@ -364,7 +377,8 @@ async def receive(body: Message, request: Request):
         sheet = None
         effect = None
         if menu:
-            reply = MENU + "\n\n接单指令：新单、查看草稿、生成线稿、生成效果图、查看效果图"
+            reply = (MENU + "\n\n接单指令：新单、查看草稿、生成线稿、生成效果图、查看效果图"
+                     "\n\n效果图订单：\n生成正面效果图订单\n生成反面效果图订单\n生成正面、反面效果图订单")
         elif new:
             reply = "已切换到新单。请发客户、门型和尺寸。"
         elif drawing == "cancel" and not body.images:
@@ -380,7 +394,7 @@ async def receive(body: Message, request: Request):
                 report = await run_in_threadpool(review, draft["fields"], draft.get("questions", []))
                 reply = report.required
                 if not reply and drawing != "sheet":
-                    effect = await weixin_effect.prepare(drawing, state, report.form, request.app.state.render_weixin_front)
+                    effect = await weixin_effect.prepare(drawing, state, report.form, request.app.state)
                     reply, sheet = effect.reply, effect.image
                 elif not reply:
                     try:
@@ -408,11 +422,15 @@ async def receive(body: Message, request: Request):
             # Any intervening message invalidates it; edits detach older results.
             if draft_id and (data or new):
                 con.execute("DELETE FROM effects WHERE draft_id=?", (draft_id,))
-            elif draft_id and effect and (effect.offer or effect.task_id):
-                previous = state["task_id"] if state else ""
-                con.execute("INSERT OR REPLACE INTO effects VALUES (?,?,?,?,?)", (
+            elif draft_id and effect and (effect.offer or effect.mode):
+                ids = weixin_effect.task_ids(state)
+                ids.update({job.side: job.task_id for job in effect.jobs})
+                display = effect.mode or (state["display"] if state else "preview")
+                task_start = now if effect.jobs else (state["started"] if state else 0)
+                con.execute("INSERT OR REPLACE INTO effects "
+                            "(draft_id,offer,expires,task_id,started,back_id,display) VALUES (?,?,?,?,?,?,?)", (
                     draft_id, effect.offer, now + 300 if effect.offer else 0,
-                    effect.task_id or previous, now if effect.task_id else (state["started"] if state else 0)))
+                    ids["front"], task_start, ids["back"], display))
             elif state and state["offer"]:
                 con.execute("UPDATE effects SET offer='', expires=0 WHERE draft_id=?", (draft_id,))
             if data:
@@ -424,15 +442,16 @@ async def receive(body: Message, request: Request):
             if draft_id and (view or menu or (data and not data["question"])):
                 reply += f"\n\n核对本单\n{ERP_HOME}?wx={draft_id}"
             con.execute("INSERT INTO receipts VALUES (?,?,?,?)", (generation, body.mid, now, reply))
-    if effect and effect.provider_request:
-        # The ERP task id and receipt must be durable before calling the provider.
-        result = await weixin_effect.run(effect, started)
+    if effect and effect.jobs:
+        # Both task ids and the receipt must be durable before calling the provider.
+        result = await weixin_effect.run(effect, started, ids, report.form, request.app.state)
         check_user(uid)
         with db() as con:
             if not con.execute(
                 "SELECT 1 FROM bindings b JOIN drafts d ON d.generation=b.generation "
-                "JOIN effects e ON e.draft_id=d.id WHERE b.generation=? AND d.active=1 AND e.task_id=?",
-                (generation, effect.task_id),
+                "JOIN effects e ON e.draft_id=d.id WHERE b.generation=? AND d.active=1 AND d.id=? "
+                "AND e.task_id=? AND e.back_id=? AND e.display=?",
+                (generation, draft_id, ids["front"], ids["back"], effect.mode),
             ).fetchone():
                 raise HTTPException(409, "绑定或当前订单已变化，未发送旧订单图片。")
         reply, sheet = result.reply, result.image

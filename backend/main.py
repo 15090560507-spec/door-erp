@@ -1073,14 +1073,23 @@ def _weixin_sheet(form: dict) -> bytes:
     return result["content"]
 
 
-def _weixin_front(form: dict) -> bytes:
-    from rendering.cad_line_art import front_line_art_png
+def _weixin_side(form: dict, side: str) -> bytes:
+    from rendering.cad_line_art import side_line_art_png
     _, source, _ = _cached_cad(CADRequest(**form))
-    return front_line_art_png(source.decode("utf-8"))
+    return side_line_art_png(source.decode("utf-8"), side)
+
+
+def _weixin_order(form: dict, images: dict) -> bytes:
+    from rendering.cad_order import compose_order
+    key, source, _ = _cached_cad(CADRequest(**form))
+    result, _ = _cached_cad_sheet_jpg(key, source)
+    with _sheet_plot_lock:
+        return compose_order(source.decode("utf-8"), result, images)
 
 
 app.state.render_weixin_sheet = _weixin_sheet
-app.state.render_weixin_front = _weixin_front
+app.state.render_weixin_side = _weixin_side
+app.state.render_weixin_order = _weixin_order
 
 
 @app.post("/api/generate_cad_jpg")

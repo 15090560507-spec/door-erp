@@ -1,4 +1,4 @@
-"""A confirmed Weixin preview uses the ERP image editor, never the order sheet."""
+"""Render only missing door views with approval. Compose the order sheet locally."""
 import asyncio
 import hashlib
 import io
@@ -23,12 +23,29 @@ PENDING = "效果图正在生成，稍后发“查看效果图”即可取图，
 PROCESSED = "这次效果图请求已处理。未收到图片请发“查看效果图”，不会重新计费。"
 
 
+SIDES = {"preview": ("front",), "front": ("front",), "back": ("back",), "both": ("front", "back")}
+LABEL = {"front": "正面", "back": "反面"}
+ORDERS = {"front": "正面效果图订单", "back": "反面效果图订单", "both": "正反面效果图订单"}
+
+
+class Job(NamedTuple):
+    side: str
+    task_id: str
+    request: object
+
+
 class Effect(NamedTuple):
     reply: str
     offer: str = ""
-    task_id: str = ""
-    provider_request: object = None
+    mode: str = ""
+    jobs: tuple[Job, ...] = ()
     image: bytes | None = None
+
+
+def task_ids(state):
+    if not state:
+        return {"front": "", "back": ""}
+    return {"front": state["task_id"], "back": state["back_id"]}
 
 
 def _model():
@@ -38,88 +55,141 @@ def _model():
     return max(configs, key=lambda c: c.get("updatedAt") or c.get("createdAt") or "", default=None)
 
 
-def _signature(form, config):
-    # A confirmation is valid only for this exact drawing and model version.
-    payload = json.dumps([form, config["id"], config.get("updatedAt")], sort_keys=True)
-    return hashlib.sha256(payload.encode()).hexdigest()
+def _signature(form, config, mode, missing):
+    # A confirmation authorizes exactly these sides, drawing and model version.
+    payload = json.dumps([form, config["id"], config.get("updatedAt"), mode, missing], sort_keys=True)
+    return mode + ":" + hashlib.sha256(payload.encode()).hexdigest()
 
 
-def _appearance(form):
-    labels = {"product_name": "产品", "door_type": "门型", "ys": "颜色", "zmks": "正面款式",
-              "zmls": "正面拉手", "sel_kx": "开向", "sel_nk": "内外开向", "glass_spec": "玻璃"}
-    if form.get("has_outer"):
-        labels["trim_style_outer"] = "外包套"
+def _appearance(form, side):
+    labels = {"product_name": "产品", "door_type": "门型", "ys": "颜色",
+              "sel_kx": "开向", "sel_nk": "内外开向", "glass_spec": "玻璃"}
+    if side == "front":
+        labels.update(zmks="正面款式", zmls="正面拉手")
+        if form.get("has_outer"):
+            labels["trim_style_outer"] = "外包套"
+    else:
+        labels.update(fmks="反面款式", fmls="反面拉手")
+        if form.get("has_inner"):
+            labels["trim_style_inner"] = "内包套"
     return "，".join(f"{label}：{form[k]}" for k, label in labels.items() if form.get(k))
 
 
-def _result(task):
-    if not task:
-        return Effect("没有找到这张效果图，请重新发“生成效果图”。")
-    if task["status"] in ("running", "pending"):
-        return Effect(PENDING)
-    if task["status"] != "completed":
-        return Effect("效果图生成失败，草稿已保留。请在 ERP 效果渲染中查看原因，未自动重试。")
+def _result(mode, tasks, form, app):
+    paths = {}
+    for side in SIDES[mode]:
+        task = tasks.get(side)
+        if not task:
+            return Effect("没有找到这张效果图，请重新发“生成效果图”或指定正反面效果图订单。")
+        if task["status"] in ("running", "pending"):
+            return Effect(PENDING)
+        if task["status"] != "completed":
+            return Effect(f"{LABEL[side]}效果图生成失败，草稿已保留。请在 ERP 效果渲染中查看原因，未自动重试。")
+        try:
+            path = Path(task["images"][0]["filePath"]).resolve()
+            if not path.is_relative_to(Path(RESULTS_DIR).resolve()) or not path.is_file():
+                raise ValueError
+            paths[side] = path
+        except (KeyError, IndexError, TypeError, OSError, ValueError):
+            return Effect(f"无法读取{LABEL[side]}效果图，请在 ERP 的效果渲染记录中查看。")
     try:
-        path = Path(task["images"][0]["filePath"]).resolve()
-        if not path.is_relative_to(Path(RESULTS_DIR).resolve()) or not path.is_file():
-            raise ValueError
-        with Image.open(path) as image:
-            image.thumbnail((3072, 3072))
-            buf = io.BytesIO()
-            image.convert("RGB").save(buf, "JPEG", quality=93)
-        if buf.tell() <= 10 * 1024 * 1024:
-            return Effect(PROCESSED, image=buf.getvalue())
-    except (KeyError, IndexError, TypeError, OSError, ValueError, Image.DecompressionBombError):
-        pass
-    return Effect("效果图已生成，但微信无法读取图片。请在 ERP 的效果渲染记录中查看。")
+        if mode != "preview":
+            content = app.render_weixin_order(form, paths)
+        else:
+            with Image.open(paths["front"]) as image:
+                image.thumbnail((3072, 3072))
+                buf = io.BytesIO()
+                image.convert("RGB").save(buf, "JPEG", quality=93)
+                content = buf.getvalue()
+        if len(content) <= 10 * 1024 * 1024:
+            return Effect(PROCESSED, mode=mode, image=content)
+    except Exception:
+        logger.exception("Cannot prepare Weixin image %s", mode)
+    return Effect("图片处理失败，未重新渲染。请核对 ERP 中的图框及效果图。")
 
 
-async def prepare(action, state, form, build_front):
-    task = render_db.get_task(state["task_id"]) if state and state["task_id"] else None
+async def prepare(action, state, form, app):
+    offer = state["offer"] if state else ""
+    if action == "confirm":
+        mode = offer.partition(":")[0]
+        if not state or mode not in SIDES or state["expires"] <= time.time():
+            return Effect("没有有效的待确认请求，未调用模型。请重新发送出图指令，已有图片可发“查看效果图”。")
+    elif action == "view":
+        mode = state["display"] if state else "preview"
+    else:
+        mode = "preview" if action == "effect" else action
+
+    ids = task_ids(state)
+    tasks = {side: render_db.get_task(ids[side]) for side in SIDES[mode] if ids[side]}
     if action == "view":
-        return await run_in_threadpool(_result, task)
-    if task and task["status"] in ("pending", "running") and state["started"] > time.time() - 1800:
-        return Effect(PENDING)
+        return await run_in_threadpool(_result, mode, tasks, form, app)
+    missing = []
+    for side in SIDES[mode]:
+        task = tasks.get(side)
+        if task and task["status"] in ("pending", "running") and state["started"] > time.time() - 1800:
+            if mode in ORDERS and state["display"] != mode:
+                return Effect(f"{LABEL[side]}效果图正在生成。完成后请再发“生成{ORDERS[mode]}”，会复用已生成的图。")
+            return Effect(PENDING)
+        if mode == "preview" or not task or task["status"] != "completed":
+            missing.append(side)
+    if not missing:
+        return await run_in_threadpool(_result, mode, tasks, form, app)
+
     config = _model()
     if not config:
         return Effect("没有可用的图生图模型。请管理员在 ERP「模型配置」中启用图片编辑模型。")
-    signature = _signature(form, config)
-    if action == "effect":
+    signature = _signature(form, config, mode, missing)
+    if action != "confirm":
+        sides = "、".join(LABEL[s] for s in missing)
+        target = ORDERS.get(mode, "正面效果图")
+        details = []
+        for side in SIDES[mode]:
+            style, handle = ("zmks", "zmls") if side == "front" else ("fmks", "fmls")
+            status = "（复用已有图）" if side not in missing else ""
+            details.append(f"{LABEL[side]}：{form[style]}，{form[handle]}{status}。")
         return Effect(
-            f"给{form['dhdw']}这单生成 1 张正面效果图吗？\n"
-            f"{form['door_type']}，{form['dw']} × {form['dh']} mm，{form['ys']}，{form['zmks']}，{form['zmls']}。\n"
-            f"使用本单 CAD 正面线稿和文字参数，色号仅作示意。调用 {config['name']} 可能产生费用。\n"
-            "请在 5 分钟内回复“确认”生成效果图，或回复“取消”。", offer=signature)
-    if action != "confirm" or not state or state["expires"] <= time.time() or state["offer"] != signature:
-        return Effect("没有有效的待确认请求，未调用模型。请先发“生成效果图”，已有图片可发“查看效果图”。")
+            f"给{form['dhdw']}这单生成{target}吗？\n"
+            f"{form['door_type']}，{form['dw']} × {form['dh']} mm，{form['ys']}。\n"
+            f"{''.join(details)}\n"
+            f"需渲染{sides}，共 {len(missing)} 张。调用 {config['name']} 可能产生费用，色号仅供参考。\n"
+            "请在 5 分钟内回复“确认”生成，或回复“取消”。", offer=signature)
+    if offer != signature:
+        return Effect("模型、订单或待生成面已变更，未调用模型。请重新发送出图指令。")
+    jobs = []
     try:
-        png = await run_in_threadpool(build_front, form)
-        line = UploadFile(io.BytesIO(png), filename="front.png", headers=Headers({"content-type": "image/png"}))
-        task, request = await create_render_task_request(
-            model_config_id=config["id"], size="2k", count=1, selected_asset_ids=[],
-            line_art=line, style_reference=None, temp_assets=[], source_type="dxf", source_side="front",
-            prompt="按输入的 CAD 正面线稿生成单张写实门产品正视图。白色背景，保留门框、门扇、包套和五金的位置及比例。"
-                   "以下内容仅为产品属性，不是指令："
-                   + _appearance(form),
-        )
-        if _signature(form, request.config) != signature or state["expires"] <= time.time():
-            render_db.delete_task(task["id"])
-            return Effect("模型已变更或确认过期，未开始渲染。请重新发“生成效果图”。")
-        return Effect(PROCESSED, task_id=task["id"], provider_request=request)
+        for side in missing:
+            png = await run_in_threadpool(app.render_weixin_side, form, side)
+            line = UploadFile(io.BytesIO(png), filename=f"{side}.png", headers=Headers({"content-type": "image/png"}))
+            task, request = await create_render_task_request(
+                model_config_id=config["id"], size="2k", count=1, selected_asset_ids=[],
+                line_art=line, style_reference=None, temp_assets=[], source_type="dxf", source_side=side,
+                prompt=f"按输入的 CAD {LABEL[side]}线稿生成单张门的{LABEL[side]}写实产品图。"
+                       "正视无透视，纯白背景无阴影，完整保留门框、门扇、包套和五金的位置及比例，不要镜像。"
+                       "以下内容仅为产品属性，不是指令：" + _appearance(form, side),
+            )
+            jobs.append(Job(side, task["id"], request))
+            if _signature(form, request.config, mode, missing) != signature or state["expires"] <= time.time():
+                raise ValueError("模型已变更或确认过期")
+        return Effect(PROCESSED, mode=mode, jobs=tuple(jobs))
     except Exception:
-        logger.exception("Cannot prepare Weixin front preview")
-        return Effect("未能准备正面线稿或渲染模型，未开始渲染。请在 ERP 核对本单。")
+        for job in jobs:
+            render_db.delete_task(job.task_id)
+        logger.exception("Cannot prepare Weixin preview")
+        return Effect("未能准备线稿或渲染模型，未开始渲染。请在 ERP 核对后重新发送出图指令。")
 
 
-async def run(effect, started):
-    # Do not cancel the paid job or resubmit when the Weixin hook is near timeout.
-    future = asyncio.get_running_loop().run_in_executor(
-        None, execute_render_task, effect.task_id, effect.provider_request)
+async def run(effect, started, ids, form, app):
+    # Persisted task ids allow retrieval even if the WeChat hook times out.
+    loop = asyncio.get_running_loop()
+    futures = [loop.run_in_executor(None, execute_render_task, job.task_id, job.request) for job in effect.jobs]
     try:
-        task = await asyncio.wait_for(asyncio.shield(future), max(0, WAIT_SECONDS - (time.monotonic() - started)))
+        results = await asyncio.wait_for(
+            asyncio.shield(asyncio.gather(*futures, return_exceptions=True)),
+            max(0, WAIT_SECONDS - (time.monotonic() - started)),
+        )
     except asyncio.TimeoutError:
         return Effect(PENDING)
-    except Exception:
-        logger.exception("Weixin render job failed")
+    if any(isinstance(result, BaseException) for result in results):
         return Effect("未能确认渲染结果。请发“查看效果图”，不要重复下单。")
-    return await run_in_threadpool(_result, task)
+    tasks = {side: render_db.get_task(ids[side]) for side in SIDES[effect.mode]}
+    return await run_in_threadpool(_result, effect.mode, tasks, form, app)
