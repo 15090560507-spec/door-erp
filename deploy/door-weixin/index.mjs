@@ -8,6 +8,55 @@ const maxSheetBytes = 10 * 1024 * 1024;
 const url = "http://127.0.0.1:18089/api/door-intake/weixin/message";
 const reply = text => ({ handled: true, reply: { text } });
 
+async function menuReply(api, message, result, signal) {
+  const command = message.text.replace(/^[。！! ]+|[。！! ]+$/g, "");
+  if (message.paths.length || !["菜单", "网址"].includes(command) || !result.startsWith("西州 ERP\n")) {
+    return reply(result);
+  }
+  const lines = result.split("\n");
+  const home = lines[1];
+  if (!/^https:\/\/[^\s?#]+\/$/.test(home)) return reply(result);
+  if (command === "网址") return reply(home);
+
+  // Only split the ERP's fixed menu, never links in customer text or AI replies.
+  const links = [home];
+  const labels = ["西州 ERP"];
+  const notes = [];
+  for (let i = 2; i < lines.length; i++) {
+    const link = lines[i + 1];
+    if (link?.startsWith(home + "?wx=") && /^(entry|drafts|render|quote|[0-9a-f]{24})$/.test(link.slice(home.length + 4))) {
+      labels.push(lines[i]);
+      links.push(link);
+      i++;
+    } else {
+      if (lines[i].includes("https://")) return reply(result);
+      notes.push(lines[i]);
+    }
+  }
+  if (links.length < 2 || links.length > 6) return reply(result);
+  const guide = "链接顺序：" + labels.map((name, i) => (i + 1) + ". " + name).join("、") + "\n" + notes.join("\n").trim();
+  // The hook returns one payload. Use the active account's own adapter for preceding bubbles.
+  let sent = 0;
+  try {
+    const adapter = await api.runtime.channel.outbound.loadAdapter(channel);
+    if (!adapter?.sendText) return reply(result);
+    for (const text of [guide, ...links.slice(0, -1)]) {
+      if (signal?.aborted) return { handled: true };
+      const delivery = await adapter.sendText({
+        cfg: api.config, accountId: message.accountId, to: message.from, text,
+      });
+      if (delivery?.messageId === "") return { handled: true };
+      sent++;
+    }
+    return signal?.aborted ? { handled: true } : reply(links.at(-1));
+  } catch {
+    if (signal?.aborted) return { handled: true };
+    // Keep the ordinary single-reply path on older hosts or interruption.
+    if (!sent) return reply(result);
+    return reply(links.slice(sent - 1).map((link, i) => labels[sent - 1 + i] + "\n" + link).join("\n"));
+  }
+}
+
 async function imageUrl(file) {
   // Only the host's staged inbound media, never a filename in the message body.
   const root = await realpath(join(process.env.OPENCLAW_STATE_DIR || join(homedir(), ".openclaw"), "media", "inbound"));
@@ -70,6 +119,7 @@ export function registerBridge(api, submit = send) {
     const meta = event.metadata || {};
     queue.push({
       received: Date.now(), mid: event.messageId, text: event.content.trim(),
+      from: event.from, accountId: ctx.accountId,
       peer: createHash("sha256").update(suffix).digest("hex"),
       paths: meta.mediaPaths || (meta.mediaPath ? [meta.mediaPath] : []),
       types: meta.mediaTypes || [meta.mediaType],
@@ -109,7 +159,7 @@ export function registerBridge(api, submit = send) {
     }
     try {
       const result = await submit({ peer, mid, text, images }, ctx.hookInvocation?.signal);
-      if (!Buffer.isBuffer(result)) return reply(result);
+      if (!Buffer.isBuffer(result)) return await menuReply(api, message, result, ctx.hookInvocation?.signal);
       // Only the host creates the outbound path; no customer-supplied filename or public URL.
       const saved = await api.runtime.channel.media.saveMediaBuffer(
         result, "image/jpeg", "outbound", maxSheetBytes, "order-sheet.jpg",
