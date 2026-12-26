@@ -111,7 +111,13 @@ def review_result(content, source, image_count=0):
         if key not in FIELDS:
             continue
         evidence = item.get("quote") if isinstance(item, dict) else None
-        value = clean_value(key, item.get("value")) if isinstance(item, dict) else None
+        raw_value = item.get("value") if isinstance(item, dict) else None
+        if isinstance(raw_value, str) and raw_value.strip() in (
+            "不填", "不用填", "不用改", "不改", "不变", "跳过", "按常规", "按默认", "待定", "未提供",
+        ):
+            # A non-answer is not an edit or a new conflict. Required fields are checked separately.
+            continue
+        value = clean_value(key, raw_value)
         image = item.get("image") if isinstance(item, dict) else None
         grounded = (isinstance(evidence, str) and 0 < len(evidence.strip()) and len(evidence) <= 200
                     and (evidence in source if image is None else type(image) is int and 1 <= image <= image_count))
@@ -165,7 +171,9 @@ reply 用简短中文陈述本轮，不要提问，不要宣称已填表或保�
 只有明确提供的门型、数量、产品名称才可以提取。门扇厚度与材料厚度不同。无指纹锁填写“无”，与锁体类型分别记录。
 对话以最后明确确认的结果为准，否定、纠正前的旧值不要填。冲突、多个不同规格门、指纹锁未给型号、
 门高是否含气窗不明确等只提问，不填相关字段。右外开拆为右开和外开，正反面平板填两个款式。
-外包套宽或款式明确时同时填写 has_outer，内包套同理，不要包套用 false。产品材料厚度与门扇厚度不同。
+外包套宽或款式明确时同时填写 has_outer，内包套同理。只说不要内包套时只填 has_inner=false，明确两边都不要才都填 false。
+不要气窗填 sel_qc="无"，不要立柱填 has_pillar=false。产品材料厚度与门扇厚度不同。
+选填项仅提取明确提供的值。未回答、不填、不改、跳过、按常规都省略对应字段，不清空原值、不回填默认值。未明确交货日期不要填今天。
 字段字典 {json.dumps(FIELDS, ensure_ascii=False)}。枚举 {json.dumps(CHOICES, ensure_ascii=False)}。
 以下字段是正整数毫米：{sorted(DIMENSIONS)}，布尔值：{sorted(FLAGS)}，其余为字符串。"""
     url = base.rstrip("/") + "/" + (config.get("endpointPath") or "/chat/completions").strip().lstrip("/")

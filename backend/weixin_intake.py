@@ -154,19 +154,30 @@ GROUPS = {
 }
 
 
-def review(fields, questions):
+OPTIONAL_GROUPS = {
+    "订单": ("ddh", "gdmc", "dhrq"),
+    "规格": ("material", "qh", "mother_door_width", "mid_clear_width"),
+    "五金": ("handle_size", "hysl", "lock_core_height"),
+    "结构": ("sel_qc", "glass_spec", "has_pillar", "has_outer", "has_inner"),
+    "安装": ("frame_assembly", "installation_method"),
+}
+
+
+def review(fields, questions, asked=()):
     patch = {f["key"]: f["value"] for f in fields}
     try:
         result = subprocess.run(["node", str(RULES)], input=json.dumps({"patch": patch}),
                                 capture_output=True, encoding="utf8", check=True, timeout=8)
         report = json.loads(result.stdout)
         issues, defaults, checks = report["issues"], report["defaults"], report["checks"]
+        optional = {k: label for k, label in report["optional"].items() if k not in asked}
     except (OSError, subprocess.SubprocessError, ValueError, KeyError):
         raise HTTPException(503, "表单规则不可用，请检查接单服务构建") from None
 
     # Do not ask twice when the model also flagged a missing form field.
-    covered = {CLARIFICATIONS[k] for k in issues if k in FIELDS}
-    covered.update(f"{FIELDS[k]}的依据不清楚，可以再确认一下吗？" for k in issues if k in FIELDS)
+    listed = (issues.keys() | report["optional"].keys()) & FIELDS.keys()
+    covered = {CLARIFICATIONS[k] for k in listed}
+    covered.update(f"{FIELDS[k]}的依据不清楚，可以再确认一下吗？" for k in listed)
     checks.extend(q for q in questions if q not in covered)
     if "fingerprint_lock" in issues:
         issues["fingerprint_lock"] = "指纹锁型号（不配请写“无”）"
@@ -180,10 +191,18 @@ def review(fields, questions):
     if defaults:
         lines.append("预填值（请回复具体内容确认）：" + "、".join(defaults))
     lines.extend("需核对：" + item for item in dict.fromkeys(checks))
-    if not lines:
-        return ""
-    return "请补充或确认以下信息（可分次回复）：\n" + "\n".join(
-        f"{i}. {line}" for i, line in enumerate(lines, 1))
+    required = ""
+    if lines:
+        required = "请补充或确认以下必填项（可分次回复）：\n" + "\n".join(
+            f"{i}. {line}" for i, line in enumerate(lines, 1))
+    prompts = []
+    if optional:
+        prompts.append("选填项（只问一次，不回复就留空或保留原值）：")
+        for title, keys in OPTIONAL_GROUPS.items():
+            labels = [optional[k] for k in keys if k in optional]
+            if labels:
+                prompts.append(title + "：" + "、".join(labels))
+    return required, "\n".join(prompts), list(optional)
 
 
 def describe(fields):
@@ -199,8 +218,8 @@ def summary(draft):
 
 async def advance(body, draft):
     fields = {f["key"]: f for f in draft["fields"]}
-    context = {"known": {k: f["value"] for k, f in fields.items()}, "question": draft["question"],
-               "history": draft["text"][-1500:]}
+    context = {"known": {k: f["value"] for k, f in fields.items()},
+               "question": draft.get("last_prompt", draft["question"]), "history": draft["text"][-1500:]}
     result = await extract(Intake(text=body.text, images=body.images, context=json.dumps(context, ensure_ascii=False)))
     updates = {f["key"]: f for f in result["fields"]}
     if "dhdw" in updates and "dhdw" in fields and updates["dhdw"]["value"] != fields["dhdw"]["value"]:
@@ -229,12 +248,16 @@ async def advance(body, draft):
     text = "\n".join(filter(None, [draft["text"], body.text, f"[图片 {len(body.images)} 张]" if body.images else ""]))
     if len(text) > 24000:
         return None, "草稿原文已超过 24000 字，本条未保存，请到 ERP 核对。"
-    question = await run_in_threadpool(review, list(fields.values()), result["questions"])
+    # Track prompts separately from confirmed values. Optional fields never block review.
+    asked = draft.get("asked_optional", [])
+    question, note, new_keys = await run_in_threadpool(review, list(fields.values()), result["questions"], asked)
+    prompt = "\n\n".join(filter(None, (question, note)))
     data = {"fields": list(fields.values()), "questions": result["questions"],
+            "asked_optional": asked + new_keys, "last_prompt": prompt,
             "text": text, "turn": turn, "question": question}
     if not question:
-        return data, summary(data)
-    return data, (describe(updates.values()) or "本轮没有识别到新参数。") + "\n" + question
+        return data, "\n\n".join(filter(None, (summary(data), note)))
+    return data, (describe(updates.values()) or "本轮没有识别到新参数。") + "\n" + prompt
 
 
 @router.post("/message", dependencies=[Depends(gateway)])

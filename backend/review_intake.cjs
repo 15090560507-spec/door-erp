@@ -30,4 +30,31 @@ if (!simple) {
 for (const { key, message, warning } of inspectDoor(proposed)) {
   if (!warning) issues.set(key, message);
 }
-process.stdout.write(JSON.stringify({ issues: Object.fromEntries(issues), defaults, checks: conflicts }));
+// Ask about the order fields supported by intake, not internal drawing controls.
+// Explicit false (no trim / pillar) is an answer, not a missing value.
+const optional = {};
+function ask(key, label, unit) {
+  if (Object.hasOwn(patch, key) || issues.has(key)) return;
+  const value = proposed[key];
+  optional[key] = label + (unit !== undefined && value ? "（预填 " + value + unit + "）" : "");
+}
+ask("ddh", "订单号");
+ask("gdmc", "项目名称");
+ask("dhrq", "交货日期");
+ask("material", "材料厚度", "");
+if (!simple) {
+  ask("qh", "墙厚");
+  ask("handle_size", "拉手尺寸");
+  ask("hysl", "合页数量", "");
+  ask("lock_core_height", "锁芯离地高度", "mm");
+  ask("frame_assembly", "框套一体或分体");
+  ask("installation_method", "安装方式");
+  ask("sel_qc", "气窗（玻璃／封闭／无）");
+  ask("glass_spec", "玻璃规格");
+  ask("has_pillar", "是否要立柱");
+  if (!patch.trim_front_in && !patch.trim_style_outer) ask("has_outer", "是否要外包套（默认有）");
+  if (!patch.trim_back_in && !patch.trim_style_inner) ask("has_inner", "是否要内包套");
+  if (proposed.door_type === "子母门") ask("mother_door_width", "母门单扇宽", "mm");
+  if (["四开门", "折叠四开门", "两定两开"].includes(proposed.door_type)) ask("mid_clear_width", "中门宽");
+}
+process.stdout.write(JSON.stringify({ issues: Object.fromEntries(issues), defaults, checks: conflicts, optional }));
