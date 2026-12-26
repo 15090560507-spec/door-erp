@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
+    "build:intake": "tsc --strict --skipLibCheck --target ES2022 --module commonjs --outDir ../backend/dist src/lib/intakeRules.ts",
     "start": "next start",
     "lint": "eslint"
   },

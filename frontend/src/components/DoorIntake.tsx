@@ -3,8 +3,10 @@
 import { useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { Sparkles } from "lucide-react";
 import { inspectDoor } from "@/lib/doorChecks";
-import { DEFAULT_FORM_DATA, type DoorFormData } from "@/lib/types";
+import type { DoorFormData } from "@/lib/types";
+import { reviewIntake } from "@/lib/intakeRules";
 import DoorChat from "./DoorChat";
+import WeixinDrafts from "./WeixinDrafts";
 import { PhotoList, type ReferenceEditor } from "./DoorReferences";
 
 type Key = keyof DoorFormData;
@@ -12,13 +14,13 @@ type Candidate = { key: Key; value: string | number | boolean; label: string; qu
 export type IntakeResult = { fields: Candidate[]; questions: string[]; reply?: string };
 export type IntakeSource = {
   checksRef: React.Ref<() => void>;
+  weixin?: { empty: boolean };
   text: string;
   onTextChange: (text: string) => void;
   references: ReferenceEditor;
 };
 type Props = IntakeSource & {
   data: DoorFormData;
-  prepare: (fields: Partial<DoorFormData>) => DoorFormData;
   onChange: (data: DoorFormData) => void;
 };
 
@@ -27,7 +29,9 @@ function display(value: unknown) {
   return String(value ?? "") || "未填";
 }
 
-export default function DoorIntake({ checksRef, data, prepare, onChange, text, onTextChange, references }: Props) {
+export default function DoorIntake({ checksRef, data, onChange, text, onTextChange, references, weixin }: Props) {
+  const [imported, setImported] = useState("");
+  const [images, setImages] = useState<File[]>([]);
   const root = useRef<HTMLElement>(null);
   const [busy, setBusy] = useState(false);
   const [review, setReview] = useState<IntakeResult | null>(null);
@@ -41,25 +45,8 @@ export default function DoorIntake({ checksRef, data, prepare, onChange, text, o
   const issues = useMemo(() => checked ? inspectDoor(data) : [], [checked, data]);
   const fields = review?.fields.filter(f => !excluded.includes(f.key)) ?? [];
   const patch: Partial<DoorFormData> = Object.fromEntries(fields.map(f => [f.key, f.value]));
-  const proposed = fields.length ? prepare(patch) : data;
-  const changed = (Object.keys(proposed) as Key[]).filter(k => proposed[k] !== data[k] && !k.startsWith("trim_auto") && !k.startsWith("trim_manual"));
-  const linked = changed.filter(key => !Object.hasOwn(patch, key));
-  const proposedIssues = inspectDoor(proposed);
-  const reviewIssues = review ? proposedIssues.filter(issue => changed.includes(issue.key)) : [];
-  const defaults = !proposed.use_light_size
-    ? (["dw", "dh"] as const).filter(k => proposed[k] === DEFAULT_FORM_DATA[k] && patch[k] === undefined && confirmed[k] !== proposed[k])
-    : [];
-  const conflicts: string[] = [];
-  const hasLight = patch.light_w !== undefined || patch.light_h !== undefined;
-  const hasFrame = patch.dw !== undefined || patch.dh !== undefined;
-  if (hasLight && hasFrame) conflicts.push("同时存在见光与总尺寸，请只选一组");
-  if (hasLight && !data.use_light_size && !(patch.light_w && patch.light_h)) conflicts.push("切换到见光录入前，请补齐见光宽高");
-  if (hasFrame && data.use_light_size && !(patch.dw && patch.dh)) conflicts.push("切换到总尺寸前，请补齐总宽高");
-  if ((patch.trim_front_in || patch.trim_style_outer) && !proposed.has_outer) conflicts.push("外包套尺寸需要同时启用外包套");
-  if ((patch.trim_back_in || patch.trim_style_inner) && !proposed.has_inner) conflicts.push("内包套尺寸需要同时启用内包套");
-  if (patch.qc_height && proposed.sel_qc === "无") conflicts.push("请确认气窗类型");
-  if (patch.mid_clear_width && !["四开门","折叠四开门","两定两开"].includes(proposed.door_type)) conflicts.push("当前门型不适用中门宽");
-  if (patch.mother_door_width && proposed.door_type !== "子母门") conflicts.push("母门宽仅适用于子母门");
+  const { proposed, changed, linked, reviewIssues, defaults, conflicts, question } =
+    reviewIntake(data, patch, review?.questions[0], confirmed);
 
   function locate(key: Key) {
     const field = root.current?.parentElement?.querySelector<HTMLElement>(`[data-door-field="${key}"]`);
@@ -85,14 +72,6 @@ export default function DoorIntake({ checksRef, data, prepare, onChange, text, o
   }, [data, issues, change]);
 
   const known = Object.fromEntries(Object.entries(confirmed).filter(([key, value]) => data[key as Key] === value));
-  const missing = proposedIssues.find(i => !i.warning);
-  const defaultType = proposed.door_type === DEFAULT_FORM_DATA.door_type && !patch.door_type && !known.door_type;
-  const question = conflicts[0] || review?.questions[0] || reviewIssues.find(i => !i.warning)?.message ||
-    (defaults.length ? "门框" + defaults.map(k => k === "dw" ? "总宽" : "高度").join("和") + "是多少毫米？" :
-      missing?.key === "dhdw" ? "这单的订货单位或客户怎么称呼？" :
-      defaultType ? "门型是单门、对开门，还是其他类型？" :
-      missing ? (followUps[missing.key] || "还需核对：" + missing.message + "。可以补充一下吗？") :
-      changed.length ? "必填项已齐，请核对后确认填入。" : "表单必填项已齐，还有要调整的吗？");
 
   function merge(result: IntakeResult, turn: number) {
     const merged = new Map(review?.fields.map(f => [f.key, f]));
@@ -118,10 +97,19 @@ export default function DoorIntake({ checksRef, data, prepare, onChange, text, o
         <div className="door-form-section__title flex flex-wrap items-center gap-2">
           <h4 className="flex items-center gap-2"><Sparkles size={17} className="text-blue-600"/>自动识别</h4>
           {notice && <span role="status" className="text-xs font-normal text-blue-700">{notice}</span>}
+          {weixin && <WeixinDrafts disabled={busy} empty={weixin.empty && !text && !review && !images.length && !references.photos.length}
+            onLoad={draft => {
+              setReview(draft);
+              setExcluded([]);
+              setConfirmed({});
+              setImported(draft.text);
+              onTextChange(draft.text);
+              setNotice("微信草稿 · 待核对");
+            }}/>}
         </div>
-        <DoorChat editor={references} text={text} onTextChange={onTextChange} question={question} known={{ ...known, ...patch }}
-          busy={busy} setBusy={setBusy} onResult={merge}
-          onReset={() => { setReview(null); setExcluded([]); setNotice(""); setConfirmed({}); }}/>
+        <DoorChat key={imported ? "weixin" : "web"} initialTranscript={imported} editor={references} text={text} onTextChange={onTextChange} question={question} known={{ ...known, ...patch }}
+          images={images} setImages={setImages} busy={busy} setBusy={setBusy} onResult={merge}
+          onReset={() => { setReview(null); setExcluded([]); setNotice(""); setConfirmed({}); setImported(""); }}/>
         {!!review?.fields.length && <div className="space-y-2">
           <div className="max-h-52 overflow-y-auto">
           {review.fields.map(f => <label key={f.key} className="flex cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 border-b border-zinc-100 py-2">
@@ -153,16 +141,6 @@ export default function DoorIntake({ checksRef, data, prepare, onChange, text, o
   </section>;
 }
 
-const followUps: Partial<Record<Key, string>> = {
-  ys: "门要做什么颜色？",
-  sl: "这种规格一共需要几樘？",
-  mshd: "门扇厚度是多少毫米？",
-  sel_kx: "门是左开还是右开？",
-  sel_nk: "是向内开还是向外开？",
-  zmks: "正面做什么款式？",
-  fmks: "反面做什么款式？",
-  fingerprint_lock: "需要指纹锁吗？需要的话，请给我型号。",
-};
 
 const linkedLabels: Partial<Record<Key, string>> = {
   fw_left_str:"左框",fw_right_str:"右框",fw_top_str:"上框",th_str:"下框",threshold_type:"下槛方案",

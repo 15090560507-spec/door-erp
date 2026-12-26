@@ -28,12 +28,7 @@ interface Props {
   children?: React.ReactNode;
 }
 
-const HEQI = "赫奇、98、97型材";
-const frameProfiles: Record<string, string> = {
-  [HEQI]: "53/85",
-  "46型材": "47/64",
-  "王华常规型材": "45/65",
-};
+import { HEQI, frameProfiles, intakeDefaults, simpleProducts } from "@/lib/intakeRules";
 
 function DimensionMarks({ kind, face, width, height, markWidth, markHeight, onChange }: {
   kind: "见光" | "内空"; face: string; width: number; height: number;
@@ -257,57 +252,9 @@ const DoorForm = memo(function DoorForm({ intake, data, onChange, readOnly, chil
   const markLightHeight = data.mark_light_height ?? legacyLight;
   const markScope = fourLeaf ? "中门 · " : "";
   const panelStyle = data.door_panel_style || "无造型";
-  const simpleProducts = ["牌匾", "铝艺栅栏", "雨棚", "其他"];
   const isSimpleProduct = simpleProducts.includes(data.product_name);
   const usesLengthDimension = ["雨棚", "牌匾", "其他"].includes(data.product_name);
-  const blankOpeningProducts = ["平移门", "地弹簧门", "天弹簧门", ...simpleProducts];
-  const withProductName = (product_name: string): DoorFormData => {
-    if (product_name === "平移门") {
-      return {
-        ...data,
-        product_name,
-        sel_kx: "", sel_nk: "",
-        door_type: "两定两开",
-        has_pillar: false,
-        fw_left_str: "55/55", fw_right_str: "55/55", fw_top_str: "235/235",
-        threshold_type: "吊脚", has_dj: true, dj_height: 10,
-        sliding_overlap: Number(data.sliding_overlap || 45),
-      };
-    }
-    if (["地弹簧门", "天弹簧门"].includes(product_name)) {
-      return {
-        ...data,
-        product_name,
-        sel_kx: "", sel_nk: "",
-        fw_left_str: "55/55", fw_right_str: "55/55", fw_top_str: "55/55",
-        threshold_type: "吊脚", has_dj: true, dj_height: 10,
-        sel_hys: product_name === "天弹簧门" ? "天弹簧" : "地弹簧",
-      };
-    }
-    if (product_name === "庭院门") {
-      return {
-        ...data,
-        product_name,
-        sel_kx: data.sel_kx, sel_nk: data.sel_nk,
-        left_gap: 0, right_gap: 0, top_gap: 0, bottom_gap: 0,
-        fw_top_str: "0", threshold_type: "吊脚", has_dj: true, dj_height: Number.isFinite(data.dj_height) ? data.dj_height : 30,
-      };
-    }
-    if (simpleProducts.includes(product_name)) {
-      return { ...data, product_name, sel_kx: "", sel_nk: "" };
-    }
-    if (["庭院门", ...blankOpeningProducts].includes(data.product_name)) {
-      // 离开专用产品时恢复普通门的开向、门缝和门框参数。
-      return applyFrameDefaults({
-        ...data,
-        product_name,
-        sel_kx: data.sel_kx, sel_nk: data.sel_nk,
-        left_gap: 2, right_gap: 2, top_gap: 3, bottom_gap: 5, middle_gap: 2,
-        threshold_type: "高低槛", th_str: "55/75", has_dj: false, dj_height: 0,
-      });
-    }
-    return { ...data, product_name };
-  };
+  const { withProductName, applyFrameDefaults } = intakeDefaults(data);
   const panelPreset = data.panel_preset || "";
   const hasChildPanel = ["子母门", "两定两开", "四开门", "折叠四开门"].includes(data.door_type);
   const childPanelStyles = ["", ...DOOR_PANEL_STYLES];
@@ -362,50 +309,6 @@ const DoorForm = memo(function DoorForm({ intake, data, onChange, readOnly, chil
       back_panel_fill_b: "竖条",
       back_panel_fill_c: "",
     });
-  };
-  const applyFrameDefaults = (next: DoorFormData): DoorFormData => {
-    const profile = frameProfiles[next.frame_process];
-    if (profile && next.frame_process === data.frame_process && next.product_name === data.product_name) return next;
-    if (profile || next.frame_process === "老工艺") {
-      const section = profile || "55/70";
-      return {
-        ...next,
-        fw_left_str: section,
-        fw_right_str: section,
-        fw_top_str: section,
-        th_str: section,
-        threshold_type: "高低槛",
-        has_dj: false,
-      };
-    }
-    if (next.door_type === "单门") {
-      const rightOpen = !next.sel_kx.includes("左开");
-      return {
-        ...next,
-        fw_left_str: rightOpen ? "55/85" : "55/62",
-        fw_right_str: rightOpen ? "55/62" : "55/85",
-        fw_top_str: "55/75",
-        th_str: "55/75",
-      };
-    }
-    if (["对开门", "子母门", "两定两开", "四开门", "折叠四开门"].includes(next.door_type)) {
-      return { ...next, fw_left_str: "55/62", fw_right_str: "55/62", fw_top_str: "55/75", th_str: "55/75" };
-    }
-    return next;
-  };
-  const prepareIntake = (fields: Partial<DoorFormData>) => {
-    const base = fields.product_name && fields.product_name !== data.product_name ? withProductName(fields.product_name) : data;
-    let next = { ...base, ...fields };
-    if (fields.light_w && fields.light_h) next.use_light_size = true;
-    if (fields.dw && fields.dh) next.use_light_size = false;
-    if (fields.has_outer) {
-      next.has_outer_portal = next.has_outer_portal2 = next.has_outer_landscape = false;
-    }
-    if ((next.door_type !== data.door_type || next.sel_kx !== data.sel_kx)
-      && !["庭院门", ...blankOpeningProducts].includes(next.product_name)) {
-      next = applyFrameDefaults(next);
-    }
-    return applyTrimRecommendations(data, next);
   };
 
   const switchFrameProcess = (nextProcess: string) => {
@@ -854,7 +757,7 @@ const DoorForm = memo(function DoorForm({ intake, data, onChange, readOnly, chil
 
   return (
     <div className="door-form grid grid-cols-1 gap-4 xl:grid-cols-3">
-      {intake && !readOnly && <DoorIntake {...intake} data={data} onChange={onChange} prepare={prepareIntake} />}
+      {intake && !readOnly && <DoorIntake {...intake} data={data} onChange={onChange} />}
       {/* 左列：订单信息、材质与五金 */}
       <div className="space-y-4">
         <Card title="订单基础信息">

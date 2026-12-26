@@ -1,0 +1,94 @@
+"use client";
+
+import { useRef, useState } from "react";
+import { MessageCircle, RefreshCw, Trash2, X } from "lucide-react";
+import { api, apiErrorMessage } from "@/lib/api";
+import type { IntakeResult } from "./DoorIntake";
+
+const path = "/door-intake/weixin";
+type Inbox = {
+  enabled: boolean;
+  bound: boolean;
+  items: { id: string; updated: number; title: string; question: string }[];
+};
+type Draft = IntakeResult & { text: string };
+
+export default function WeixinDrafts({ disabled, empty, onLoad }: {
+  disabled: boolean; empty: boolean; onLoad: (draft: Draft) => void;
+}) {
+  const modal = useRef<HTMLDialogElement>(null);
+  const [inbox, setInbox] = useState<Inbox>();
+  const [code, setCode] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  async function run(fn: () => Promise<void>) {
+    setBusy(true);
+    setError("");
+    try { await fn(); }
+    catch (e) { setError(apiErrorMessage(e, "微信草稿操作失败，请重试")); }
+    finally { setBusy(false); }
+  }
+  async function refresh() {
+    const { data } = await api.get<Inbox>(path + "/drafts");
+    setInbox(data);
+    if (data.bound) setCode("");
+  }
+  return <>
+    <button type="button" disabled={disabled || busy} onClick={() => {
+      modal.current?.showModal();
+      setInbox(undefined);
+      void run(refresh);
+    }} className="ml-auto inline-flex items-center gap-1.5 text-sm font-medium text-emerald-700 hover:underline">
+      <MessageCircle size={16}/>微信草稿
+    </button>
+    <dialog ref={modal} aria-label="微信草稿" onClose={() => setCode("")}
+      className="m-auto max-h-[80dvh] w-[min(30rem,94vw)] rounded-lg bg-white p-4 text-sm font-normal text-zinc-800 shadow-xl backdrop:bg-black/30">
+      <header className="flex items-center gap-2 pb-3">
+        <strong className="mr-auto text-base">微信草稿</strong>
+        <button type="button" disabled={busy} aria-label="刷新草稿" title="刷新草稿" className="p-2"
+          onClick={() => void run(refresh)}><RefreshCw size={16} className={busy ? "animate-spin" : ""}/></button>
+        <button type="button" aria-label="关闭" title="关闭" className="p-2" onClick={() => modal.current?.close()}><X size={18}/></button>
+      </header>
+      {error && <p role="alert" className="mb-3 text-red-700">{error}</p>}
+      {inbox && <>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-y border-zinc-200 py-3">
+          {!inbox.enabled ? <span>微信接单未启用</span> : inbox.bound ? <span className="text-emerald-700">微信已绑定</span> :
+            code ? <label className="w-full">发给微信 ClawBot（10 分钟内有效）
+              <input className="mt-2 w-full rounded border p-2 font-mono" readOnly value={code} onFocus={e => e.target.select()}/>
+            </label> : <span>尚未绑定微信</span>}
+          {inbox.bound ? <button type="button" disabled={busy} className="text-red-700" onClick={() => {
+            if (confirm("解除微信绑定？已保存的草稿会保留。")) void run(async () => {
+              await api.delete(path + "/binding");
+              await refresh();
+            });
+          }}>解除绑定</button> : inbox.enabled && <button type="button" className="text-blue-700" disabled={busy}
+            onClick={() => void run(async () => setCode((await api.post(path + "/code")).data.command))}>
+            {code ? "重新生成" : "生成绑定码"}</button>}
+        </div>
+        {!!inbox.items.length && !empty && <p className="pt-3 text-amber-800">当前表单已有内容，请在空白新单中载入。</p>}
+        {!inbox.items.length && <p className="py-6 text-center text-zinc-500">近 30 天暂无微信草稿</p>}
+        {inbox.items.map(item => <div key={item.id} className="flex items-center gap-2 border-b border-zinc-100 py-3">
+          <div className="min-w-0 flex-1 break-all">
+            <p className="font-medium">{item.title}</p>
+            <p className="mt-1 text-xs text-zinc-500">{new Date(item.updated * 1000).toLocaleString("zh-CN")} · {item.question || "待核对"}</p>
+          </div>
+          <button type="button" className="shrink-0 text-blue-700 disabled:text-zinc-400" disabled={busy || !empty}
+            onClick={() => void run(async () => {
+              const { data } = await api.get<Draft>(path + "/drafts/" + item.id);
+              if (modal.current?.open) {
+                onLoad(data);
+                modal.current.close();
+              }
+            })}>载入核对</button>
+          <button type="button" title="删除草稿" aria-label="删除草稿" disabled={busy} className="p-2 text-zinc-500 hover:text-red-700"
+            onClick={() => {
+              if (confirm("删除这份微信草稿？此操作不可撤销。")) void run(async () => {
+                await api.delete(path + "/drafts/" + item.id);
+                await refresh();
+              });
+            }}><Trash2 size={16}/></button>
+        </div>)}
+      </>}
+    </dialog>
+  </>;
+}

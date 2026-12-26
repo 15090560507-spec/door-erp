@@ -1,0 +1,63 @@
+# 微信接单部署
+
+适用范围：同一台 Linux 主机上的 Door ERP Compose 项目和独立的 doorbot OpenClaw 用户。没有设置 WEIXIN_INTAKE_TOKEN 时接单接口关闭。既有微信频道和个人会话不等于 ERP 账号绑定。先确认 ERP 的报价 AI 在网页上能正常整理参数；后台调用的是它，不使用 OpenClaw 的模型配置。
+
+## 1. 准备与上线
+
+在 ubuntu 账户下进入**已经更新到本版本**的项目根目录。先备份 .env 和 data，检查服务器上的 Nginx 证书、ERPNext 自定义配置和本地修改。不要用仓库文件覆盖生产用户数据。确认本机 18089 端口未被占用。准备脚本仅为缺少密钥的项目生成新密钥，并将独立凭据和三份插件文件交给 doorbot；不转交 .env。不要打开 shell 调试或分享密钥。
+
+```bash
+cd ~/door-erp
+bash deploy/door-weixin/prepare.sh
+sudo docker compose config -q
+sudo docker compose build backend frontend
+```
+
+构建成功后在维护时段执行（重建期间 ERP 会短暂不可用）：
+
+```bash
+sudo docker compose up -d --force-recreate backend frontend https-proxy
+sudo docker compose ps
+sudo docker compose exec -T https-proxy nginx -t
+```
+
+代理只将微信接单转发入口发布到 127.0.0.1:18089。不要对外开放 18089、18789。若有其他反向代理，禁止外部访问 /api/door-intake/weixin/message。只给可信的操作员使用独立的 Gateway，私聊隔离不能替代系统账号和访问权限隔离。
+
+## 2. 安装本地插件
+
+先运行 `sudo -iu doorbot`。以下均在 doorbot 的普通命令行执行。核对本地插件源码；--force 仅用于确认本地链接来源，若已有同名的其他插件必须先停止核查。若有 plugins.allow 白名单，保留原列表并仅增加 door-weixin。该插件需要会话钩子权限，不需要给模型放开 shell、文件或网络工具。
+
+```bash
+openclaw config get session.dmScope
+openclaw config get tools.profile
+```
+
+应分别为 per-account-channel-peer 和 minimal。微信频道须已处于 running。确认后逐行执行：
+
+```bash
+openclaw plugins install --link "$HOME/.config/door-weixin/plugin" --force
+openclaw config set plugins.entries.door-weixin.hooks.allowConversationAccess true
+openclaw plugins enable door-weixin
+openclaw config validate
+openclaw gateway restart
+openclaw plugins inspect door-weixin --runtime
+openclaw channels status
+```
+
+检查 message_received 和 before_agent_reply 都已注册。遇到权限警告或钩子缺失先停下排查，不要放开全局权限。后续更新时重新准备文件并重启网关即可。撤回插件：`openclaw plugins disable door-weixin` 后重启网关。停用服务端接收还需撤销 .env 的 WEIXIN_INTAKE_TOKEN 并重建 backend；不要删除正式订单数据。
+
+## 3. 验收
+
+1. 在自己的微信 ClawBot **单独**发送“接单状态”。应收到“西州 ERP 接单服务已连接，表单规则可用。”未出现时不要发送绑定码或客户信息。
+2. 登录 ERP → 图纸绘制 → 图纸信息录入 → 新建图纸信息 → 自动识别 → 微信草稿 → 生成绑定码。将整条“绑定 …”私发给已验证的机器人。一次有效，10 分钟过期。不要转发或截图。刷新草稿列表检查“微信已绑定”。已有绑定需在原账号解除，未绑定用户不能发送订单到模型。
+3. 测试“杭州张老板，对开门，宽1800高2400，右外开，外包套160”。无歧义时只应追问颜色。继续“2号色，门扇厚90，正反面平板，工字形包套”，应追问正面拉手。测试“查看草稿”以及单独发送“新单”后上下文隔离。
+4. ERP 打开空白新单 → 微信草稿 → 载入核对。核对原文和字段后才点“确认填入”，再按原流程保存。载入的是快照，后续微信修改不覆盖已载入表单。历史草稿可手动删除。切换客户或同一客户的不同规格时先单独发“新单”。
+5. 支持文字、微信已有转写文本的语音、已下载到 OpenClaw 入站媒体目录的 JPG/PNG/WebP（每张不超过 8 MB，每次不超过 3 张，需要 ERP 端模型支持视觉）。图片只发送给报价模型提取参数，ERP 收件箱不会保存图片文件；需留图的用 ERP 款式或拉手参考图。没有转写的语音需转成文字。只使用获授权资料。
+
+## 数据与测试
+
+插件启用后专用于此网关的微信私聊。不要用于公开客服或不同安全边界的员工共享。绑定码和客户消息会经过微信和 OpenClaw；按业务要求配置聊天记录、日志和备份权限。ERP 按用户隔离，使用 data/weixin_intake.db，草稿和重试回执保留 30 天，在后续访问时清理。解绑不删除历史草稿。草稿需要人工核对，默认规格不代表客户确认。正式订单仍走原表单权限与校验。
+
+本地：在 frontend 运行 `npm run build:intake` 编译共享规则；在 backend 运行 `python -m pytest -q test_door_intake.py test_weixin_intake.py`；项目根目录运行 `node --test deploy/door-weixin/bridge.test.mjs`。使用模拟模型和钩子，不接触真实微信或 ERP 客户数据。
+
+参考：[OpenClaw 对话钩子](https://docs.openclaw.ai/plugins/hooks) · [腾讯微信插件](https://github.com/Tencent/openclaw-weixin/blob/main/README.zh_CN.md)

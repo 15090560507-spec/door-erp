@@ -1,0 +1,255 @@
+"""Private Weixin draft inbox. The gateway cannot submit orders or read ERP tasks."""
+import asyncio
+import hashlib
+import json
+import os
+import re
+import secrets
+import sqlite3
+import subprocess
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, Header, HTTPException
+from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
+
+from auth import ENTRY_ROLES, require_roles, user_db
+from config import DATA_DIR
+from door_intake import Intake, extract
+
+router = APIRouter(prefix="/api/door-intake/weixin")
+entry = require_roles(*ENTRY_ROLES)
+DATABASE = Path(DATA_DIR) / "weixin_intake.db"
+RULES = Path(__file__).with_name("review_intake.cjs")
+RETENTION = 30 * 86400
+locks = [asyncio.Lock() for _ in range(32)]
+
+
+def enabled():
+    return len(os.getenv("WEIXIN_INTAKE_TOKEN", "")) >= 32
+
+
+def gateway(authorization: str = Header("")):
+    if not enabled():
+        raise HTTPException(404, "未启用微信接单")
+    expected = "Bearer " + os.environ["WEIXIN_INTAKE_TOKEN"]
+    if not secrets.compare_digest(authorization.encode(), expected.encode()):
+        raise HTTPException(401, "微信接单凭据无效")
+
+
+@contextmanager
+def db():
+    con = sqlite3.connect(DATABASE)
+    con.row_factory = sqlite3.Row
+    try:
+        with con:
+            con.executescript("""
+                CREATE TABLE IF NOT EXISTS codes (uid TEXT PRIMARY KEY, digest TEXT UNIQUE, expires INTEGER);
+                CREATE TABLE IF NOT EXISTS bindings (peer TEXT PRIMARY KEY, uid TEXT UNIQUE, generation TEXT, revision INTEGER);
+                CREATE TABLE IF NOT EXISTS drafts (id TEXT PRIMARY KEY, uid TEXT, generation TEXT, active INTEGER,
+                    updated INTEGER, content TEXT);
+                CREATE INDEX IF NOT EXISTS inbox ON drafts(uid,updated);
+                CREATE TABLE IF NOT EXISTS receipts (generation TEXT, mid TEXT, created INTEGER, reply TEXT,
+                    PRIMARY KEY(generation,mid));
+            """)
+            con.execute("BEGIN IMMEDIATE")
+            cutoff = int(time.time()) - RETENTION
+            con.execute("DELETE FROM drafts WHERE updated < ?", (cutoff,))
+            con.execute("DELETE FROM receipts WHERE created < ?", (cutoff,))
+            con.execute("DELETE FROM codes WHERE expires <= ?", (int(time.time()),))
+            yield con
+    finally:
+        con.close()
+
+
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def check_user(uid):
+    if user_db.load_all_users().get(uid, {}).get("role") not in ENTRY_ROLES:
+        raise HTTPException(403, "绑定账号没有录入权限")
+
+
+@router.post("/code")
+def issue_code(user=Depends(entry)):
+    if not enabled():
+        raise HTTPException(503, "管理员尚未启用微信接单")
+    code = secrets.token_hex(6).upper()
+    with db() as con:
+        if con.execute("SELECT 1 FROM bindings WHERE uid=?", (user["uid"],)).fetchone():
+            raise HTTPException(409, "请先解除原绑定")
+        con.execute("INSERT OR REPLACE INTO codes VALUES (?,?,?)", (user["uid"], digest(code), int(time.time()) + 600))
+    return {"command": "绑定 " + code}
+
+
+@router.delete("/binding")
+def unbind(user=Depends(entry)):
+    with db() as con:
+        con.execute("DELETE FROM codes WHERE uid=?", (user["uid"],))
+        con.execute("DELETE FROM bindings WHERE uid=?", (user["uid"],))
+    return {"ok": True}
+
+
+@router.get("/drafts")
+def inbox(user=Depends(entry)):
+    with db() as con:
+        bound = con.execute("SELECT 1 FROM bindings WHERE uid=?", (user["uid"],)).fetchone()
+        rows = con.execute("SELECT * FROM drafts WHERE uid=? ORDER BY updated DESC, rowid DESC", (user["uid"],))
+        items = []
+        for row in rows:
+            content = json.loads(row["content"])
+            values = {f["key"]: f["value"] for f in content["fields"]}
+            items.append({"id": row["id"], "updated": row["updated"], "title": " · ".join(
+                str(values[k]) for k in ("dhdw", "door_type", "ys") if k in values) or "待补充客户",
+                "question": content["question"]})
+    return {"enabled": enabled(), "bound": bool(bound), "items": items}
+
+
+@router.get("/drafts/{draft_id}")
+def read_draft(draft_id: str, user=Depends(entry)):
+    with db() as con:
+        row = con.execute("SELECT content FROM drafts WHERE uid=? AND id=?", (user["uid"], draft_id)).fetchone()
+        if not row:
+            raise HTTPException(404, "草稿不存在或已过期")
+        return json.loads(row["content"])
+
+
+@router.delete("/drafts/{draft_id}")
+def remove_draft(draft_id: str, user=Depends(entry)):
+    with db() as con:
+        row = con.execute("SELECT generation FROM drafts WHERE uid=? AND id=?", (user["uid"], draft_id)).fetchone()
+        if not row:
+            raise HTTPException(404, "草稿不存在或已过期")
+        con.execute("UPDATE bindings SET revision=revision+1 WHERE generation=?", (row["generation"],))
+        con.execute("DELETE FROM drafts WHERE id=?", (draft_id,))
+    return {"ok": True}
+
+
+class Message(BaseModel):
+    peer: str = Field(pattern=r"^[a-f0-9]{64}$")
+    mid: str = Field(min_length=1, max_length=200)
+    text: str = Field(default="", max_length=24000)
+    images: list[str] = Field(default_factory=list, max_length=3)
+
+
+def bind(con, peer, code):
+    row = con.execute("SELECT uid FROM codes WHERE digest=?", (digest(code.upper()),)).fetchone()
+    if not row:
+        return "绑定码无效或已过期，请在 ERP 重新生成。"
+    check_user(row["uid"])
+    con.execute("INSERT INTO bindings VALUES (?,?,?,0)", (peer, row["uid"], secrets.token_hex(16)))
+    con.execute("DELETE FROM codes WHERE uid=?", (row["uid"],))
+    return "已绑定。请发客户、门型和尺寸。切换订单请先发“新单”，查看当前进度可发“查看草稿”。"
+
+
+def review(fields, question):
+    patch = {f["key"]: f["value"] for f in fields}
+    try:
+        result = subprocess.run(["node", str(RULES)], input=json.dumps({"patch": patch, "question": question}),
+                                capture_output=True, encoding="utf8", check=True, timeout=8)
+        return json.loads(result.stdout)["pending"]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+        raise HTTPException(503, "表单规则不可用，请检查接单服务构建") from None
+
+
+def describe(fields):
+    def show(value):
+        return ("是" if value else "否") if isinstance(value, bool) else str(value)
+    return "，".join(f"{f['label']}：{show(f['value'])}" for f in fields)
+
+
+def summary(draft):
+    return (describe(draft["fields"]) or "尚未识别到明确参数。") + "\n" + (
+        draft["question"] or "必填项已齐，请在 ERP 的微信草稿中核对。尚未正式提交。")
+
+
+async def advance(body, draft):
+    fields = {f["key"]: f for f in draft["fields"]}
+    context = {"known": {k: f["value"] for k, f in fields.items()}, "question": draft["question"],
+               "history": draft["text"][-1500:]}
+    result = await extract(Intake(text=body.text, images=body.images, context=json.dumps(context, ensure_ascii=False)))
+    updates = {f["key"]: f for f in result["fields"]}
+    if "dhdw" in updates and "dhdw" in fields and updates["dhdw"]["value"] != fields["dhdw"]["value"]:
+        return None, "客户与当前草稿不同，本条未合并。请先单独发“新单”，再发新客户的要求。"
+    # A correction must not leave mutually exclusive dimensions or disabled trim in review.
+    for keys, other in [(("dw", "dh"), ("light_w", "light_h")), (("light_w", "light_h"), ("dw", "dh"))]:
+        if updates.keys() & set(keys) and not updates.keys() & set(other):
+            for key in other:
+                fields.pop(key, None)
+    for side, width in (("outer", "trim_front_in"), ("inner", "trim_back_in")):
+        if updates.get("has_" + side, {}).get("value") is False:
+            for key in (width, "trim_style_" + side):
+                fields.pop(key, None)
+                updates.pop(key, None)
+    if "door_type" in updates:
+        if updates["door_type"]["value"] != "子母门":
+            fields.pop("mother_door_width", None)
+        if updates["door_type"]["value"] not in ("四开门", "折叠四开门", "两定两开"):
+            fields.pop("mid_clear_width", None)
+    if updates.get("sel_qc", {}).get("value") == "无":
+        fields.pop("qc_height", None)
+    fields.update(updates)
+    turn = draft["turn"] + 1
+    for field in updates.values():
+        field["turn"] = turn
+    text = "\n".join(filter(None, [draft["text"], body.text, f"[图片 {len(body.images)} 张]" if body.images else ""]))
+    if len(text) > 24000:
+        return None, "草稿原文已超过 24000 字，本条未保存，请到 ERP 核对。"
+    # Keep the model's single clarification only; never relay its unconstrained assistant reply.
+    ambiguity = result["questions"][0] if result["questions"] else ""
+    question = await run_in_threadpool(review, list(fields.values()), ambiguity)
+    data = {"fields": list(fields.values()), "questions": [ambiguity] if ambiguity else [],
+            "text": text, "turn": turn, "question": question}
+    if not question:
+        return data, summary(data)
+    return data, (describe(updates.values()) or "本轮没有识别到新参数。") + "\n" + question
+
+
+@router.post("/message", dependencies=[Depends(gateway)])
+async def receive(body: Message):
+    body.text = body.text.strip()
+    if body.text == "接单状态" and not body.images:
+        await run_in_threadpool(review, {}, "")
+        return {"reply": "西州 ERP 接单服务已连接，表单规则可用。"}
+    async with locks[int(body.peer[:2], 16) % len(locks)]:
+        with db() as con:
+            binding = con.execute("SELECT * FROM bindings WHERE peer=?", (body.peer,)).fetchone()
+            code = re.fullmatch(r"绑定\s*([0-9a-fA-F]{12})", body.text)
+            if not binding:
+                return {"reply": bind(con, body.peer, code[1]) if code else "请先在 ERP 的微信草稿中生成绑定码并发送绑定指令。"}
+            if body.text.startswith("绑定"):
+                return {"reply": "此微信已有绑定。更换账号前请先在原 ERP 账号解除绑定。"}
+            uid, generation = binding["uid"], binding["generation"]
+            check_user(uid)
+            receipt = con.execute("SELECT reply FROM receipts WHERE generation=? AND mid=?", (generation, body.mid)).fetchone()
+            if receipt:
+                return {"reply": receipt["reply"]}
+            current = con.execute("SELECT * FROM drafts WHERE generation=? AND active=1", (generation,)).fetchone()
+            draft = json.loads(current["content"]) if current else {"fields": [], "text": "", "question": "", "turn": 0}
+        new = body.text == "新单" and not body.images
+        data = None
+        if new:
+            reply = "已切换到新单。请发客户、门型和尺寸。"
+        elif body.text == "查看草稿" and not body.images:
+            reply = summary(draft) if current else "暂无当前草稿，请发客户、门型和尺寸。"
+        else:
+            data, reply = await advance(body, draft)
+        # Never hold a SQLite transaction during inference. Reject stale replies after unbind/delete.
+        check_user(uid)
+        now = int(time.time())
+        with db() as con:
+            changed = con.execute("UPDATE bindings SET revision=revision+1 WHERE generation=? AND revision=?",
+                                  (generation, binding["revision"]))
+            if not changed.rowcount:
+                raise HTTPException(409, "绑定或草稿已变化，请重试")
+            if new:
+                con.execute("UPDATE drafts SET active=0 WHERE generation=?", (generation,))
+            if data:
+                draft_id = current["id"] if current else secrets.token_hex(12)
+                con.execute("INSERT OR REPLACE INTO drafts VALUES (?,?,?,1,?,?)",
+                            (draft_id, uid, generation, now, json.dumps(data, ensure_ascii=False)))
+            con.execute("INSERT INTO receipts VALUES (?,?,?,?)", (generation, body.mid, now, reply))
+        return {"reply": reply}

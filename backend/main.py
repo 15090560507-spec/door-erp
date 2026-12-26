@@ -53,6 +53,7 @@ from utils import parse_dim_str, parse_gap_str
 from quote_routes import quote_router, quote_db
 from reference_pattern_routes import router as reference_pattern_router
 from door_intake import router as door_intake_router
+from weixin_intake import router as weixin_intake_router
 from render_routes import render_router
 from fulfillment_routes import (
     configure_sales_order_repository as configure_fulfillment_sales_orders,
@@ -109,6 +110,7 @@ app.add_middleware(
 app.include_router(quote_router)
 app.include_router(reference_pattern_router)
 app.include_router(door_intake_router)
+app.include_router(weixin_intake_router)
 app.include_router(render_router)
 if LEGACY_PRODUCTION_ENABLED:
     app.include_router(production_router)

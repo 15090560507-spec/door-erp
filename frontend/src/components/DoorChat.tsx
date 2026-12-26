@@ -11,6 +11,9 @@ type Turn = { text: string; images: File[]; reply: string; question: string };
 type Props = {
   text: string;
   editor: ReferenceEditor;
+  initialTranscript: string;
+  images: File[];
+  setImages: (images: File[]) => void;
   onTextChange: (text: string) => void;
   question: string;
   known: Record<string, unknown>;
@@ -43,10 +46,10 @@ function Thumbnail({ file, label }: { file: File; label: string }) {
   </>;
 }
 
-export default function DoorChat({ editor, text, onTextChange, question, known, onResult, onReset, busy, setBusy }: Props) {
-  const [turns, setTurns] = useState<Turn[]>([]);
+export default function DoorChat({ editor, images, setImages, initialTranscript, text, onTextChange, question, known, onResult, onReset, busy, setBusy }: Props) {
+  const [turns, setTurns] = useState<Turn[]>(initialTranscript
+    ? [{ text: initialTranscript, images: [], reply: "已载入微信原文，尚未填入表单。", question: "" }] : []);
   const [greeting] = useState(text ? "可以直接发送原文，也可以补充图片和录音。" : "这单是哪位客户的？先告诉我门型和尺寸吧，也可以发张图。");
-  const [images, setImages] = useState<File[]>([]);
   const [error, setError] = useState("");
   const [sending, setSending] = useState(false);
   const log = useRef<HTMLDivElement>(null);

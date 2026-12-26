@@ -1,5 +1,12 @@
 # ===================== 西州将军铜门 - 后端 Dockerfile =====================
 # 构建上下文：项目根目录 (F:\Door)
+# 编译网页端同一份校验规则；微信接单无需启动浏览器。
+FROM node:22-alpine AS intake-rules
+WORKDIR /rules
+RUN npm install -g typescript@5.9.3 --registry=https://registry.npmmirror.com
+COPY frontend/src/lib/ ./lib/
+RUN tsc --strict --target ES2022 --module commonjs --outDir dist lib/intakeRules.ts
+
 FROM python:3.12-slim
 
 WORKDIR /app
@@ -37,6 +44,7 @@ RUN cd /app/quote-template-pdf && npm ci --registry=https://registry.npmmirror.c
 
 # 复制后端源码、报价模板工程和 CAD 模板
 COPY backend/ .
+COPY --from=intake-rules /rules/dist/ /app/dist/
 COPY quote-template-pdf/ /app/quote-template-pdf/
 COPY template.xlsx .
 COPY template.dxf .
