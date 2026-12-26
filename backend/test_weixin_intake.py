@@ -48,16 +48,24 @@ def test_form_questions_corrections_and_new_order(setup):
     answer(model, text, dhdw="杭州张老板", door_type="对开门", dw=1800, dh=2400, sel_kx="右开",
            sel_nk="外开", has_outer=True, trim_front_in=160)
     first = send("1", text).json()["reply"]
-    assert first.endswith("门要做什么颜色？") and first.count("？") == 1
+    missing = first.split("请补充", 1)[1]
+    for label in ("颜色", "门扇厚度", "正面款式", "反面款式", "外包套款式", "正面拉手", "反面拉手",
+                  "锁体类型", "开启机构", "指纹锁", "数量", "产品名称"):
+        assert missing.count(label) == 1
+    assert not any(label in missing for label in ("门框总宽", "门框总高", "开向", "外包套宽", "内包套", "门型", "订货单位"))
     assert "付款" not in first and "子母" not in first
+    assert send("check", "查看草稿").json()["reply"] == first
     assert send("1", text).json()["reply"] == first
     model.assert_awaited_once()
     text = "2号色，门扇厚90，正反面平板，工字形包套"
     answer(model, text, ys="2号色", mshd=90, zmks="平板", fmks="平板", trim_style_outer="工字形包套")
-    assert send("2", text).json()["reply"].endswith("正面拉手用哪一款？")
-    assert "门要做什么颜色" in json.loads(model.call_args.kwargs["json"]["messages"][1]["content"])["context"]
-    text = "改3号色，正反面标配拉手，霸王锁体，三维可调合页，无指纹锁"
-    answer(model, text, ys="3号色", zmls="标配拉手", fmls="标配拉手", st_val="霸王锁体",
+    second = send("2", text).json()["reply"].split("请补充", 1)[1]
+    assert not any(label in second for label in ("颜色", "款式", "门扇厚度"))
+    assert all(label in second for label in ("正面拉手", "反面拉手", "锁体类型", "开启机构", "指纹锁"))
+    context = json.loads(model.call_args.kwargs["json"]["messages"][1]["content"])["context"]
+    assert json.loads(context)["question"] == "请补充" + missing
+    text = "不锈钢镀铜门1樘，改3号色，正反面标配拉手，霸王锁体，三维可调合页，无指纹锁"
+    answer(model, text, sl="1", product_name="不锈钢镀铜门", ys="3号色", zmls="标配拉手", fmls="标配拉手", st_val="霸王锁体",
            sel_hys="三维可调合页", fingerprint_lock="无")
     summary = send("3", text).json()["reply"]
     assert "3号色" in summary and "2号色" not in summary and "尚未正式提交" in summary
@@ -108,8 +116,25 @@ def test_probe_and_clarification(setup):
     assert "表单规则可用" in send("1", "接单状态").json()["reply"]
     model.assert_not_called()
     send("2", client.post(PATH + "/code").json()["command"])
-    model.return_value = {"choices": [{"message": {"content": '{"fields":{},"questions":["size"]}'}}]}
-    assert send("3", "门洞宽1800").json()["reply"].endswith("请确认是门框总尺寸还是见光尺寸？")
+    model.return_value = {"choices": [{"message": {"content": '{"fields":{},"questions":["size","transom","size"]}'}}]}
+    reply = send("3", "门洞宽1800，带气窗").json()["reply"]
+    assert reply.count("请确认是门框总尺寸还是见光尺寸？") == 1
+    assert "门框高度是否包含气窗" in reply and "颜色" in reply and "锁体类型" in reply
+
+
+def test_conditional_checklist():
+    def ask(**patch):
+        return wx.review([{"key": k, "value": v} for k, v in patch.items()], [])
+
+    plaque = ask(product_name="牌匾", dw=900, sl="1 樘")
+    assert "高度" in plaque and "颜色" in plaque and "订货单位" in plaque
+    assert not any(k in plaque for k in ("宽度", "门型", "包套", "拉手", "指纹锁", "数量", "产品名称"))
+    door = ask(light_w=900, has_outer=False, has_inner=True, sel_qc="玻璃", sel_kx="右开")
+    assert all(k in door for k in ("见光高", "内包套宽", "内包套款式", "气窗高", "内外开向"))
+    assert not any(k in door for k in ("门框总宽", "门框总高", "外包套", "左右开向", "见光宽", "压框建议"))
+    invalid = ask(dw=12, dh=18, has_outer=False, has_inner=False)
+    assert "宽度异常" in invalid and "高度异常" in invalid and "颜色" in invalid
+    assert "包套" not in invalid
 
 
 def test_unbind_during_inference(setup):

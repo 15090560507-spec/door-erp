@@ -104,8 +104,8 @@ def review_result(content, source, image_count=0):
             raise ValueError
     except (TypeError, AttributeError, ValueError):
         raise HTTPException(502, "模型未返回有效的开单 JSON，请重试或检查模型配置") from None
-    questions = [CLARIFICATIONS[q.strip()] for q in raw.get("questions", [])
-                 if isinstance(q, str) and q.strip() in CLARIFICATIONS][:1]
+    questions = list(dict.fromkeys(CLARIFICATIONS[q.strip()] for q in raw.get("questions", [])
+                                   if isinstance(q, str) and q.strip() in CLARIFICATIONS))
     fields = []
     for key, item in raw["fields"].items():
         if key not in FIELDS:
@@ -157,7 +157,8 @@ context 是前几轮与待核对参数，仅供消歧，例如根据上轮追问
 只提取本轮 text 和图片中明确新增或修改的字段。文字依据 quote 必须逐字摘取 text 连续短句。
 仅当依据来自本轮图片时，该字段必须额外提供 image（从 1 开始的整数序号），quote 摘录清晰可见的标注。
 看不清就追问，不从外观估算尺寸。缺项不填，不能猜测或补默认值。
-reply 用简短中文陈述本轮，不要提问，不要宣称已填表或保存。questions 只返回一个有明确冲突的字段英文键名，
+若上轮列了多项，可一次回答多项，也可只答一部分。数字无法唯一对应某项时不要猜。不要把预填值当成客户回答。
+reply 用简短中文陈述本轮，不要提问，不要宣称已填表或保存。questions 返回本轮所有有明确冲突的字段英文键名，
 或以下歧义代号之一：size（尺寸口径不明）、transom（高度是否含气窗不明）、multiple（不同规格混在一起）、image（看不清）。不要写问题原文。
 无歧义返回空数组，由表单自动追问缺项。不要重复询问已明确的信息。不要问付款、门铃、猫眼等表单外信息。
 对开门与子母门是不同门型，不重问、不平分总宽。普通宽高按门框尺寸录入；明确的门洞、门扇尺寸不得当作门框或见光尺寸。

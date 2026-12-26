@@ -17,7 +17,7 @@ from starlette.concurrency import run_in_threadpool
 
 from auth import ENTRY_ROLES, require_roles, user_db
 from config import DATA_DIR
-from door_intake import Intake, extract
+from door_intake import CLARIFICATIONS, FIELDS, Intake, extract
 
 router = APIRouter(prefix="/api/door-intake/weixin")
 entry = require_roles(*ENTRY_ROLES)
@@ -145,14 +145,45 @@ def bind(con, peer, code):
     return "已绑定。请发客户、门型和尺寸。切换订单请先发“新单”，查看当前进度可发“查看草稿”。"
 
 
-def review(fields, question):
+GROUPS = {
+    "基本信息": ("dhdw", "product_name", "sl", "door_type"),
+    "尺寸和开向": ("dw", "dh", "light_w", "light_h", "sel_kx", "sel_nk", "qc_height"),
+    "门体": ("ys", "mshd", "zmks", "fmks"),
+    "包套": ("trim_front_in", "trim_style_outer", "trim_back_in", "trim_style_inner"),
+    "五金": ("zmls", "fmls", "st_val", "sel_hys", "fingerprint_lock"),
+}
+
+
+def review(fields, questions):
     patch = {f["key"]: f["value"] for f in fields}
     try:
-        result = subprocess.run(["node", str(RULES)], input=json.dumps({"patch": patch, "question": question}),
+        result = subprocess.run(["node", str(RULES)], input=json.dumps({"patch": patch}),
                                 capture_output=True, encoding="utf8", check=True, timeout=8)
-        return json.loads(result.stdout)["pending"]
+        report = json.loads(result.stdout)
+        issues, defaults, checks = report["issues"], report["defaults"], report["checks"]
     except (OSError, subprocess.SubprocessError, ValueError, KeyError):
         raise HTTPException(503, "表单规则不可用，请检查接单服务构建") from None
+
+    # Do not ask twice when the model also flagged a missing form field.
+    covered = {CLARIFICATIONS[k] for k in issues if k in FIELDS}
+    covered.update(f"{FIELDS[k]}的依据不清楚，可以再确认一下吗？" for k in issues if k in FIELDS)
+    checks.extend(q for q in questions if q not in covered)
+    if "fingerprint_lock" in issues:
+        issues["fingerprint_lock"] = "指纹锁型号（不配请写“无”）"
+    lines = []
+    for title, keys in GROUPS.items():
+        labels = [issues.pop(k) for k in keys if k in issues]
+        if labels:
+            lines.append(title + "：" + "、".join(labels))
+    if issues:
+        lines.append("其他：" + "、".join(issues.values()))
+    if defaults:
+        lines.append("预填值（请回复具体内容确认）：" + "、".join(defaults))
+    lines.extend("需核对：" + item for item in dict.fromkeys(checks))
+    if not lines:
+        return ""
+    return "请补充或确认以下信息（可分次回复）：\n" + "\n".join(
+        f"{i}. {line}" for i, line in enumerate(lines, 1))
 
 
 def describe(fields):
@@ -198,10 +229,8 @@ async def advance(body, draft):
     text = "\n".join(filter(None, [draft["text"], body.text, f"[图片 {len(body.images)} 张]" if body.images else ""]))
     if len(text) > 24000:
         return None, "草稿原文已超过 24000 字，本条未保存，请到 ERP 核对。"
-    # Keep the model's single clarification only; never relay its unconstrained assistant reply.
-    ambiguity = result["questions"][0] if result["questions"] else ""
-    question = await run_in_threadpool(review, list(fields.values()), ambiguity)
-    data = {"fields": list(fields.values()), "questions": [ambiguity] if ambiguity else [],
+    question = await run_in_threadpool(review, list(fields.values()), result["questions"])
+    data = {"fields": list(fields.values()), "questions": result["questions"],
             "text": text, "turn": turn, "question": question}
     if not question:
         return data, summary(data)
@@ -212,7 +241,7 @@ async def advance(body, draft):
 async def receive(body: Message):
     body.text = body.text.strip()
     if body.text == "接单状态" and not body.images:
-        await run_in_threadpool(review, {}, "")
+        await run_in_threadpool(review, [], [])
         return {"reply": "西州 ERP 接单服务已连接，表单规则可用。"}
     async with locks[int(body.peer[:2], 16) % len(locks)]:
         with db() as con:
