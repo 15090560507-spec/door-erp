@@ -537,11 +537,11 @@ class AiConfigManager:
         with self._lock:
             return self._load()
 
-    def update(self, data: Dict) -> Dict:
+    def update(self, data: Dict, *, prepare=None) -> Dict:
         """合并更新配置，自动设置 updatedAt"""
         with self._lock:
             config = self._load()
-            config.update(data)
+            config.update(prepare(config, data) if prepare else data)
             config["updatedAt"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
             self._save(config)
             return dict(config)

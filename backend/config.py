@@ -80,9 +80,10 @@ class Config:
         "全钢暗合页": "暗合页块",
         "北京暗合页": "暗合页块",
         "明合页暗装": "明合页暗装块",
-        "明合页": "明合页块"
+        "明合页": "kcx",
+        "明合页+闭门器": "kcx",
     })
-    BRIGHT_HINGE_TYPES: List[str] = field(default_factory=lambda: ["明合页"])
+    BRIGHT_HINGE_TYPES: List[str] = field(default_factory=lambda: ["明合页", "明合页+闭门器"])
     HINGE_CONFIG: Dict[str, int] = field(default_factory=lambda: {
         "first_offset": 200,
         "second_offset": 200,

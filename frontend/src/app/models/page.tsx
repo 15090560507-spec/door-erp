@@ -1,31 +1,48 @@
 "use client";
 
 import { useEffect, useState, type ReactNode } from "react";
-import { ImageIcon, MessageSquareText, Mic, Pencil, Plus, RefreshCw } from "lucide-react";
+import { ImageIcon, ScanLine, Plug, MessageSquareText, Mic, Pencil, Plus, RefreshCw } from "lucide-react";
 import AiConfigModal, { type ModelEditor } from "@/components/AiConfigModal";
-import { getAiConfig } from "@/lib/quoteApi";
+import { getAiConfig, testModelConnection } from "@/lib/quoteApi";
 import type { AiConfig } from "@/lib/quoteTypes";
 import { listRenderModelConfigs, updateRenderModelConfig, type RenderModelConfig } from "@/lib/renderApi";
 
-function ModelRow({ name, address, ready, disabled, edit, children }: {
-  name?: string; address?: string; ready: boolean; disabled?: boolean;
+function ModelRow({ kind, imageId, name, address, ready, disabled, edit, children }: {
+  kind: ModelEditor["kind"]; imageId?: string; name?: string; address?: string; ready: boolean; disabled?: boolean;
   edit: () => void; children?: ReactNode;
 }) {
+  const [testing, setTesting] = useState(false);
+  const [status, setStatus] = useState("");
+  async function test() {
+    if (testing || (kind !== "image" && !window.confirm("将发送一条测试请求，可能产生少量费用。继续吗？"))) return;
+    setTesting(true);
+    setStatus("");
+    try {
+      setStatus(await testModelConnection(kind, imageId));
+    } catch (err) {
+      setStatus((err as { userMessage?: string }).userMessage || "连接测试失败");
+    } finally {
+      setTesting(false);
+    }
+  }
   return (
     <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-zinc-200 py-4">
       <div className="min-w-0 grow basis-52 break-all">
         <div className="text-sm font-semibold text-zinc-900">{name || "未配置"}</div>
         {address && <p className="mt-1 text-xs text-zinc-500">{address}</p>}
       </div>
-      <div className="flex items-center gap-3">
+      <div className="flex flex-wrap items-center gap-3">
         <span className={"flex items-center gap-1.5 whitespace-nowrap text-xs " +
           (disabled ? "text-zinc-500" : ready ? "text-emerald-700" : "text-amber-700")}>
           <span className="h-1.5 w-1.5 rounded-full bg-current" />
           {disabled ? "已停用" : ready ? "已配置" : "待配置"}
         </span>
         {children}
+        <button type="button" disabled={!ready || testing || disabled} onClick={test}
+          className="ui-button ui-button--secondary"><Plug size={14} />{testing ? "检查中…" : kind === "image" ? "查模型" : "测试"}</button>
         <button type="button" onClick={edit} className="ui-button ui-button--secondary"><Pencil size={14} />编辑</button>
       </div>
+      {status && <p role="status" className="w-full text-sm text-zinc-700">{status}</p>}
     </div>
   );
 }
@@ -89,10 +106,23 @@ export default function ModelsPage() {
         {error && <p role="alert" className="py-4 text-sm text-red-700">{error}</p>}
         {!loading && ai && <fieldset disabled={changing} className="min-w-0 border-0 p-0">
           <section className="pt-7">
-            <h2 className="flex items-center gap-2 font-semibold"><MessageSquareText size={18} className="text-blue-700" />对话与报价</h2>
-            <p className="mt-1.5 text-[13px] text-zinc-600">网页开单、微信接单、报价识别、图案识别</p>
-            <ModelRow name={ai.model} address={ai.baseUrl} ready={Boolean(ai.hasApiKey && ai.model && ai.baseUrl)}
+            <h2 className="flex items-center gap-2 font-semibold"><MessageSquareText size={18} className="text-blue-700" />对话</h2>
+            <p className="mt-1.5 text-[13px] text-zinc-600">网页开单、微信接单、转写文字整理</p>
+            <ModelRow kind="chat" key={ai.updatedAt} name={ai.model} address={ai.baseUrl} ready={Boolean(ai.hasApiKey && ai.model && ai.baseUrl)}
               edit={() => setEditor({ kind: "chat", config: ai })} />
+          </section>
+          <section className="pt-7">
+            <h2 className="flex items-center gap-2 font-semibold"><ScanLine size={18} className="text-blue-700" />图片理解</h2>
+            <p className="mt-1.5 text-[13px] text-zinc-600">开单读图、报价识别、图案识别</p>
+            <ModelRow kind="vision" key={ai.updatedAt} name={ai.visionModel} address={ai.visionBaseUrl}
+              ready={Boolean(ai.hasVisionKey && ai.visionModel && ai.visionBaseUrl)}
+              edit={() => setEditor({ kind: "vision", config: ai })} />
+          </section>
+          <section className="pt-7">
+            <h2 className="flex items-center gap-2 font-semibold"><Mic size={18} className="text-blue-700" />语音输入</h2>
+            <p className="mt-1.5 text-[13px] text-zinc-600">网页授权录音转写 · 微信不上传录音</p>
+            <ModelRow kind="speech" key={ai.updatedAt} name={ai.speechModel} address={ai.speechUrl} ready={Boolean(ai.hasSpeechKey && ai.speechModel && ai.speechUrl)}
+              edit={() => setEditor({ kind: "speech", config: ai })} />
           </section>
           <section className="pt-7">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -102,7 +132,7 @@ export default function ModelsPage() {
             <p className="mt-1.5 break-all text-[13px] text-zinc-600">效果渲染 · 微信效果图：{weixin?.name || "无可用图生图模型"}</p>
             {!images.length && <p className="border-b border-zinc-200 py-4 text-sm text-zinc-500">暂无生图模型</p>}
             {images.map(image => (
-              <ModelRow key={image.id} name={image.name} address={[image.model, image.baseUrl].filter(Boolean).join(" · ")}
+              <ModelRow kind="image" imageId={image.id} key={image.id + (image.updatedAt || "")} name={image.name} address={[image.model, image.baseUrl].filter(Boolean).join(" · ")}
                 ready={Boolean(image.hasApiKey && image.baseUrl && image.model)} disabled={!image.enabled}
                 edit={() => setEditor({ kind: "image", config: image })}>
                 <button type="button" role="switch" aria-label={image.name} aria-checked={image.enabled}
@@ -112,12 +142,6 @@ export default function ModelsPage() {
                 </button>
               </ModelRow>
             ))}
-          </section>
-          <section className="pt-7">
-            <h2 className="flex items-center gap-2 font-semibold"><Mic size={18} className="text-blue-700" />语音转写</h2>
-            <p className="mt-1.5 text-[13px] text-zinc-600">开单语音输入 · 可选</p>
-            <ModelRow name={ai.speechModel} address={ai.speechUrl} ready={Boolean(ai.hasSpeechKey && ai.speechModel && ai.speechUrl)}
-              edit={() => setEditor({ kind: "speech", config: ai })} />
           </section>
         </fieldset>}
       </div>

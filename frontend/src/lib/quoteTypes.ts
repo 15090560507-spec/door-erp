@@ -134,6 +134,13 @@ export interface QuoteListResponse {
 }
 
 export interface AiConfig {
+  visionBaseUrl?: string;
+  visionEndpointPath?: string;
+  visionModel?: string;
+  visionKey?: string;
+  hasVisionKey?: boolean;
+  visionUseChatKey?: boolean;
+  speechUseChatKey?: boolean;
   speechUrl?: string;
   speechModel?: string;
   speechKey?: string;

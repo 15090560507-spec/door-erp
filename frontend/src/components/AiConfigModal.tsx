@@ -7,7 +7,7 @@ import type { AiConfig } from "@/lib/quoteTypes";
 import { createRenderModelConfig, updateRenderModelConfig, type RenderModelConfig } from "@/lib/renderApi";
 
 export type ModelEditor =
-  | { kind: "chat" | "speech"; config: AiConfig }
+  | { kind: "chat" | "vision" | "speech"; config: AiConfig }
   | { kind: "image"; config?: RenderModelConfig };
 
 interface Props {
@@ -19,11 +19,21 @@ interface Props {
 
 const field = "mt-1 block w-full rounded-md border border-zinc-300 px-3 py-2 text-sm font-normal text-zinc-900 focus:border-blue-600 focus:outline-blue-600";
 
-function KeyField({ saved }: { saved?: boolean }) {
-  return <label>API Key
-    <input name="apiKey" type="password" autoComplete="new-password" className={field}
-      placeholder={saved ? "密钥已保存，留空不修改" : "填写 API Key"} />
-  </label>;
+const asrUrl = "https://api.deepseek.com/v1/tools/asr";
+const deepSeek = (url?: string) => ["https://api.deepseek.com", "https://api.deepseek.com/v1"].includes(url?.replace(/\/+$/, "") || "");
+
+function KeyField({ saved, canCopy }: { saved?: boolean; canCopy?: boolean }) {
+  const [copy, setCopy] = useState(false);
+  return <>
+    {canCopy && <label className="flex items-center gap-2">
+      <input type="checkbox" name="copyKey" checked={copy} onChange={e => setCopy(e.target.checked)} />
+      复制当前 DeepSeek 对话密钥
+    </label>}
+    {(!canCopy || !copy) && <label>API Key
+      <input name="apiKey" type="password" autoComplete="new-password" className={field}
+        placeholder={saved ? "密钥已保存，留空不修改" : "填写 API Key"} />
+    </label>}
+  </>;
 }
 
 export default function AiConfigModal({ editor, onClose, onAiSaved, onImageSaved }: Props) {
@@ -33,7 +43,12 @@ export default function AiConfigModal({ editor, onClose, onAiSaved, onImageSaved
   const image = editor.kind === "image" ? editor.config : undefined;
   const [apiType, setApiType] = useState(image?.apiType || "openai_images_edits");
   const [endpoint, setEndpoint] = useState(image?.endpoint || "/images/edits");
-  const title = editor.kind === "chat" ? "对话与报价" : editor.kind === "speech" ? "语音转写"
+  const ai = editor.kind === "image" ? undefined : editor.config;
+  const vision = editor.kind === "vision";
+  const [base, setBase] = useState(vision ? ai?.visionBaseUrl || "https://api.deepseek.com" : editor.config?.baseUrl || "");
+  const [asr, setAsr] = useState(!ai?.speechUrl || ai.speechUrl === asrUrl);
+  const canCopy = ai?.hasApiKey && deepSeek(ai.baseUrl);
+  const title = editor.kind === "chat" ? "对话" : vision ? "图片理解" : editor.kind === "speech" ? "语音输入"
     : image ? "编辑生图模型" : "新增生图模型";
 
   useEffect(() => {
@@ -62,9 +77,12 @@ export default function AiConfigModal({ editor, onClose, onAiSaved, onImageSaved
           : await createRenderModelConfig({ ...input, defaultSize: "original", timeoutSeconds: 180, enabled: true });
         onImageSaved(saved);
       } else {
+        const copy = data.has("copyKey");
         const patch = editor.kind === "speech"
-          ? { speechUrl: baseUrl, speechKey: apiKey, speechModel: model }
-          : { baseUrl, apiKey, model, endpointPath: value("endpointPath"), prompt: String(data.get("prompt") ?? "") };
+          ? { speechUrl: baseUrl, speechKey: apiKey, speechModel: model, speechUseChatKey: copy }
+          : vision ? { visionBaseUrl: baseUrl, visionKey: apiKey, visionModel: model,
+              visionEndpointPath: value("endpointPath"), visionUseChatKey: copy, prompt: String(data.get("prompt") ?? "") }
+          : { baseUrl, apiKey, model, endpointPath: value("endpointPath") };
         onAiSaved(await updateAiConfig(patch));
       }
       onClose();
@@ -85,9 +103,15 @@ export default function AiConfigModal({ editor, onClose, onAiSaved, onImageSaved
         <div className="ui-dialog__body">
           <fieldset disabled={saving} className="grid min-w-0 gap-4 text-[13px] font-medium text-zinc-700">
             {editor.kind === "speech" ? <>
-              <label>转写接口完整地址<input type="url" name="baseUrl" className={field} defaultValue={editor.config.speechUrl} placeholder="https://…/v1/audio/transcriptions" /></label>
-              <label>转写模型名<input name="model" className={field} defaultValue={editor.config.speechModel} /></label>
-              <KeyField saved={editor.config.hasSpeechKey} />
+              <label>语音服务<select className={field} value={asr ? "deepseek" : "custom"} onChange={e => setAsr(e.target.value === "deepseek")}>
+                <option value="deepseek">DeepSeek ASR · 每段最多 120 秒</option>
+                <option value="custom">兼容音频转写接口</option>
+              </select></label>
+              <label>转写接口完整地址<input key={String(asr)} type="url" required readOnly={asr} name="baseUrl" className={field}
+                defaultValue={asr ? asrUrl : ai?.speechUrl === asrUrl ? "" : ai?.speechUrl} placeholder="https://…/v1/audio/transcriptions" /></label>
+              {asr ? <input type="hidden" name="model" value="deepseek-asr" /> :
+                <label>转写模型名<input required name="model" className={field} defaultValue={ai?.speechUrl === asrUrl ? "" : ai?.speechModel} /></label>}
+              <KeyField saved={ai?.hasSpeechKey} canCopy={asr && canCopy} />
             </> : <>
               {editor.kind === "image" && <>
                 <label>配置名称<input required pattern=".*\S.*" name="name" className={field} defaultValue={image?.name} /></label>
@@ -107,13 +131,13 @@ export default function AiConfigModal({ editor, onClose, onAiSaved, onImageSaved
                   <option value="ark_images_generations">Ark Images Generations</option>
                 </select></label>
               </>}
-              <label>Base URL<input type="url" required name="baseUrl" className={field} defaultValue={editor.config?.baseUrl} /></label>
+              <label>Base URL<input type="url" required name="baseUrl" className={field} value={base} onChange={e => setBase(e.target.value)} /></label>
               <label>接口路径{editor.kind === "image"
                 ? <input required className={field} value={endpoint} onChange={e => setEndpoint(e.target.value)} />
-                : <input name="endpointPath" className={field} defaultValue={editor.config.endpointPath || "/chat/completions"} />}</label>
-              <label>模型名<input required pattern=".*\S.*" name="model" className={field} defaultValue={editor.config?.model ?? "image2"} /></label>
-              <KeyField saved={editor.config?.hasApiKey} />
-              {editor.kind === "chat" && <label>报价识别提示词<textarea name="prompt" rows={6} className={field} defaultValue={editor.config.prompt} /></label>}
+                : <input name="endpointPath" className={field} defaultValue={(vision ? ai?.visionEndpointPath : ai?.endpointPath) || "/chat/completions"} />}</label>
+              <label>模型名<input required pattern=".*\S.*" name="model" className={field} defaultValue={vision ? ai?.visionModel || "deepseek-flash" : editor.config?.model ?? "image2"} /></label>
+              <KeyField saved={vision ? ai?.hasVisionKey : editor.config?.hasApiKey} canCopy={vision && deepSeek(base) && canCopy} />
+              {editor.kind === "vision" && <label>报价识别提示词<textarea name="prompt" rows={6} className={field} defaultValue={editor.config.prompt} /></label>}
             </>}
           </fieldset>
         </div>

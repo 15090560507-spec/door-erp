@@ -119,6 +119,13 @@ export async function getQuoteTrimMetrics(params: DoorFormData): Promise<QuoteTr
 
 // ===================== AI 配置 API =====================
 
+export async function testModelConnection(kind: string, imageId?: string) {
+  const { data } = await api.post<{ message: string }>("/ai-config/test/" + kind, null, {
+    params: { image_id: imageId }, timeout: 35000,
+  });
+  return data.message;
+}
+
 export async function getAiConfig(): Promise<AiConfig> {
   const { data } = await api.get<{ config: AiConfig }>("/ai-config");
   return data.config;

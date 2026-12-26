@@ -12,6 +12,7 @@ export default function IntakeAudio({ disabled, onText, onBusy }: {
   const [phase, setPhase] = useState<"idle" | "opening" | "recording" | "uploading">("idle");
   const [clip, setClip] = useState<File | null>(null);
   const [seconds, setSeconds] = useState(0);
+  const [maxSeconds, setMaxSeconds] = useState(0);
   const [error, setError] = useState("");
   const fileInput = useRef<HTMLInputElement>(null);
   const recorder = useRef<MediaRecorder | null>(null);
@@ -34,10 +35,10 @@ export default function IntakeAudio({ disabled, onText, onBusy }: {
     const timer = setInterval(() => {
       const elapsed = Math.floor((Date.now() - start) / 1000);
       setSeconds(elapsed);
-      if (elapsed >= 1800 && recorder.current?.state === "recording") recorder.current.stop();
+      if (elapsed >= maxSeconds - 2 && recorder.current?.state === "recording") recorder.current.stop();
     }, 1000);
     return () => clearInterval(timer);
-  }, [phase]);
+  }, [phase, maxSeconds]);
 
   function select(file: File) {
     if (!file.size || file.size > limit) {
@@ -60,6 +61,9 @@ export default function IntakeAudio({ disabled, onText, onBusy }: {
     setError("");
     let stream: MediaStream | undefined;
     try {
+      const { data } = await api.get<{ maxSeconds: number }>("/door-intake/speech-limits", { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      setMaxSeconds(data.maxSeconds);
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (controller.signal.aborted) {
         stream.getTracks().forEach(t => t.stop());
@@ -88,10 +92,10 @@ export default function IntakeAudio({ disabled, onText, onBusy }: {
       };
       r.start(1000);
       setPhase("recording");
-    } catch {
+    } catch (err) {
       stream?.getTracks().forEach(t => t.stop());
       setPhase("idle");
-      setError("无法使用麦克风，请检查浏览器权限或上传录音");
+      setError((err as { userMessage?: string }).userMessage || "无法使用麦克风，请检查浏览器权限或上传录音");
     }
   }
 
@@ -121,7 +125,7 @@ export default function IntakeAudio({ disabled, onText, onBusy }: {
     <div className="flex flex-wrap items-center gap-1">
       {phase === "recording" ?
         <button type="button" className="ui-button ui-button--secondary !text-red-700" onClick={() => recorder.current?.stop()}>
-          <Square size={15} />停止录音 {Math.floor(seconds/60)}:{String(seconds%60).padStart(2,"0")}
+          <Square size={15} />停止录音 {Math.floor(seconds/60)}:{String(seconds%60).padStart(2,"0")} / {maxSeconds / 60} 分钟
         </button> : clip ? <>
           <span className="max-w-full truncate">{clip.name} · {(clip.size/1048576).toFixed(2)} MB</span>
           <button type="button" title="丢弃录音" aria-label="丢弃录音" disabled={busy} onClick={() => {setClip(null);setError("");}}><X size={16}/></button>
@@ -130,7 +134,7 @@ export default function IntakeAudio({ disabled, onText, onBusy }: {
           </button>
         </> : <>
           <button type="button" className="rounded-md p-2 text-zinc-700 hover:bg-zinc-100" disabled={busy}
-            title="开始录音（最多 30 分钟）" aria-label="开始录音" onClick={record}>
+            title="开始录音" aria-label="开始录音" onClick={record}>
             <Mic size={19}/>{phase === "opening" && "等待麦克风…"}
           </button>
           <button type="button" className="rounded-md p-2 text-zinc-700 hover:bg-zinc-100" disabled={busy}

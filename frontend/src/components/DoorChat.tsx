@@ -101,7 +101,7 @@ export default function DoorChat({ editor, images, setImages, initialTranscript,
       onResult(data, turns.length + 1);
     } catch (err) {
       const message = (err as { userMessage?: string }).userMessage || "发送失败，请重试";
-      setError(message + (images.length ? " 请确认「对话与报价」模型支持图片输入。" : ""));
+      setError(message + (images.length ? " 请确认「图片理解」模型支持图片输入。" : ""));
     } finally {
       if (!controller.signal.aborted) {
         setBusy(false);
@@ -171,7 +171,7 @@ export default function DoorChat({ editor, images, setImages, initialTranscript,
         </button>
       </div>
     </div>
-    <p className="text-xs text-zinc-500">发送至「对话与报价」模型 · 原文随表单保存，仅手动关联的图片随单保存</p>
+    <p className="text-xs text-zinc-500">文字由对话模型处理，上传图片由图片理解模型识别 · 原文随表单保存，仅手动关联的图片随单保存</p>
     {draft.length > 24000 && <p role="alert" className="text-red-700">单条消息超过 24000 字，请分段发送</p>}
     {error && <p role="alert" className="text-red-700">{error}</p>}
   </>;

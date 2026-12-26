@@ -147,6 +147,12 @@ class AiConfigUpdate(BaseModel):
     baseUrl: str = ""
     endpointPath: str = "/chat/completions"
     apiKey: str = ""
+    visionBaseUrl: str = ""
+    visionEndpointPath: str = "/chat/completions"
+    visionModel: str = ""
+    visionKey: str = ""
+    visionUseChatKey: bool = False
+    speechUseChatKey: bool = False
     speechUrl: str = ""
     speechModel: str = ""
     speechKey: str = ""
@@ -160,6 +166,10 @@ class AiConfigResponse(BaseModel):
     baseUrl: str = ""
     endpointPath: str = "/chat/completions"
     hasApiKey: bool = False
+    visionBaseUrl: str = ""
+    visionEndpointPath: str = "/chat/completions"
+    visionModel: str = ""
+    hasVisionKey: bool = False
     speechUrl: str = ""
     speechModel: str = ""
     hasSpeechKey: bool = False

@@ -504,7 +504,7 @@ def test_rectangular_glass_line_templates():
         return centers
 
     transom_req = CADRequest(
-        dw=1800,
+        sel_nk="外开", sel_kx="右开", dw=1800,
         dh=2200,
         sel_qc="玻璃",
         qc_shape="矩形气窗",
@@ -545,36 +545,18 @@ def test_rectangular_glass_line_templates():
         ]
         check("transom grid includes glass hatch in both views", len(glass_hatches) >= 2, len(glass_hatches))
 
-        vertical_xs = [
-            entity.dxf.start.x for entity in layer_lines(transom_doc)
-            if abs(float(entity.dxf.start.x) - float(entity.dxf.end.x)) < 0.01
-            and abs(float(entity.dxf.start.y) - float(entity.dxf.end.y)) > 200
-        ]
-        horizontal_ys = [
-            entity.dxf.start.y for entity in layer_lines(transom_doc)
-            if abs(float(entity.dxf.start.y) - float(entity.dxf.end.y)) < 0.01
-            and abs(float(entity.dxf.start.x) - float(entity.dxf.end.x)) > 500
-        ]
-        transom_x_centers = centers_of_paired_coordinates(vertical_xs)
-        transom_y_centers = centers_of_paired_coordinates(horizontal_ys)
-        check(
-            "transom six-grid uses two vertical configured 20mm divider bands",
-            len(transom_x_centers) >= 4,
-            transom_x_centers,
-        )
-        check(
-            "transom six-grid uses one horizontal configured 20mm divider band",
-            len(transom_y_centers) >= 1,
-            transom_y_centers,
-        )
-        if len(transom_x_centers) >= 4:
-            front_centers = sorted(transom_x_centers)[:2]
-            back_centers = sorted(transom_x_centers)[-2:]
-            check(
-                "transom six-grid divider centers are equally spaced in both views",
-                abs((front_centers[1] - front_centers[0]) - (back_centers[1] - back_centers[0])) < 0.05,
-                f"front={front_centers}, back={back_centers}",
-            )
+        # The two openings differ: 55/55/55 front, mirrored 62/85/75 back.
+        for side, left, right, top in (("front", -985, 665, 2525), ("back", 2162, 3775, 2505)):
+            lines = [e for e in glass_lines if left <= e.dxf.start.x <= right and e.dxf.start.y >= 2220]
+            xs = [e.dxf.start.x for e in lines if abs(e.dxf.start.y - e.dxf.end.y) > 200]
+            ys = [e.dxf.start.y for e in lines if abs(e.dxf.start.x - e.dxf.end.x) > 500]
+            centers = centers_of_paired_coordinates(xs)
+            check(f"{side} transom has two 20mm vertical bands", len(centers) == 2, xs)
+            check(f"{side} transom 20mm horizontal band bisects opening",
+                  centers_of_paired_coordinates(ys) == [(top + 2220) / 2], ys)
+            expected = [left + (right - left) * i / 3 for i in (1, 2)]
+            check(f"{side} six-grid centers divide the clear width into thirds",
+                  len(centers) == 2 and all(abs(a-b) < 0.05 for a, b in zip(centers, expected)), centers)
 
     panel_req = CADRequest(
         door_panel_style="H+型布局",
@@ -617,7 +599,7 @@ def test_rectangular_glass_line_templates():
 
     for style in ("无线条", "单圈外围线", "单圈外围线(封闭)", "四角回纹", "双边框", "双边框+花件", "六格线条", "八格线条"):
         style_req = CADRequest(
-            dw=1800,
+            sel_nk="外开", sel_kx="右开", dw=1800,
             dh=2200,
             sel_qc="玻璃",
             qc_shape="矩形气窗",
@@ -648,19 +630,18 @@ def test_rectangular_glass_line_templates():
                 if entity.dxf.name == "HJ01"
             ]
             check("glass flower style imports four real HJ01 blocks per view", len(flower_blocks) == 8, len(flower_blocks))
-            flower_xs = sorted(round(float(entity.dxf.insert.x), 3) for entity in flower_blocks)
-            flower_ys = sorted(round(float(entity.dxf.insert.y), 3) for entity in flower_blocks)
-            check(
-                "glass flower style places two flowers on each side of both views",
-                len(set(flower_xs)) == 4 and len(set(flower_ys)) == 2,
-                f"xs={flower_xs}, ys={flower_ys}",
-            )
-            check(
-                "glass flower style mirrors left and right HJ01 blocks",
-                len({round(abs(float(entity.dxf.xscale)), 3) for entity in flower_blocks}) == 1
-                and all(float(entity.dxf.xscale) > 0 for entity in flower_blocks),
-                [float(entity.dxf.xscale) for entity in flower_blocks],
-            )
+            for side, left, right, top in (("front", -985, 665, 2525), ("back", 2162, 3775, 2505)):
+                group = [e for e in flower_blocks if left <= e.dxf.insert.x <= right]
+                width = (top - 2220) / 6
+                mid_y = (top + 2220) / 2
+                expected = sorted((round(x, 3), round(y, 3), rotation)
+                                  for x in (left + width/2, right - width/2)
+                                  for y, rotation in ((mid_y - width/2 - 10, 180), (mid_y + width/2 + 10, 0)))
+                actual = sorted((round(e.dxf.insert.x, 3), round(e.dxf.insert.y, 3), e.dxf.rotation) for e in group)
+                check(f"{side} mirrors two flowers per side", actual == expected, actual)
+                check(f"{side} HJ01 fits the side channel without distortion",
+                      len(group) == 4 and all(abs(e.dxf.xscale * 68 - width) < 0.01 and
+                      e.dxf.xscale == e.dxf.yscale for e in group), group)
 
             flower_lines = layer_lines(style_doc)
             diagonal_lines = [
@@ -1099,7 +1080,7 @@ def test_frame_defaults_and_single_back_mirror():
     )
 
     req = CADRequest(
-        door_type="单门",
+        door_type="单门", sel_nk="内开", sel_kx="右开",
         fw_left_str="50/62",
         fw_right_str="55/85",
         fw_top_str="55/75",
@@ -1116,20 +1097,10 @@ def test_frame_defaults_and_single_back_mirror():
         entity for entity in doc.modelspace().query("LWPOLYLINE")
         if entity.dxf.layer == "A-DOOR-FRAME"
     ]
-    back_left_frames = []
-    back_right_frames = []
-    for entity in frame_polys:
-        x1, x2, y1, y2 = poly_bounds(entity)
-        if x1 > 1500 and abs(y1) < 0.01 and abs(y2 - req.dh) < 0.01:
-            if abs((x2 - x1) - 55) < 0.01:
-                back_left_frames.append(entity)
-            if abs((x2 - x1) - 50) < 0.01:
-                back_right_frames.append(entity)
-    check(
-        "single back view mirrors back-side left/right frame widths",
-        len(back_left_frames) >= 1 and len(back_right_frames) >= 1,
-        f"back 55-width frames: {len(back_left_frames)}, back 50-width frames: {len(back_right_frames)}",
-    )
+    back = sorted(poly_bounds(e) for e in frame_polys if poly_bounds(e)[0] > 1500
+                  and abs(poly_bounds(e)[2]) < 0.01 and abs(poly_bounds(e)[3] - req.dh) < 0.01)
+    check("single inward-opening back view mirrors left/right widths in order",
+          [round(x2 - x1, 2) for x1, x2, _, _ in back] == [55, 50], back)
 
 
 def test_single_door_front_back_panel_consistent_and_frame_overlap():
@@ -1339,7 +1310,7 @@ def test_large_board_horizontal_panels_and_outer_portal2():
 
 def test_dimension_spacing_and_trim_width_text():
     req = CADRequest(
-        has_outer=True,
+        sel_nk="内开", sel_kx="右开", has_outer=True,
         trim_front_in=160,
         trim_style_outer="\u5e73\u5305\u5957",
         mark_light_size=True,
@@ -1952,7 +1923,7 @@ def test_new_defaults_fingerprint_and_transom_shape():
 
 def test_integrated_door_sections_and_dimensions():
     req = CADRequest(
-        is_integrated_door=True,
+        sel_nk="外开", sel_kx="右开", is_integrated_door=True,
         integrated_panel_height=300,
         integrated_press_top_rail=20,
         integrated_glass_bottom_rail=20,
@@ -1987,13 +1958,14 @@ def test_integrated_door_sections_and_dimensions():
     door_top_frames = []
     for entity in frame_polys:
         x1, x2, y1, y2 = poly_bounds(entity)
-        if abs(y1 - 2400) < 0.01 and abs(y2 - 2475) < 0.01 and (x2 - x1) > 500:
+        top_width = 55 if x1 < 1000 else 75
+        if abs(y1 - 2400) < 0.01 and abs(y2 - (2400 + top_width)) < 0.01 and (x2 - x1) > 500:
             if x1 < 1000:
                 front_window_bottom_frames.append(entity)
             else:
                 back_window_bottom_frames.append(entity)
-        if abs(y1 - 2025) < 0.01 and abs(y2 - 2100) < 0.01 and (x2 - x1) > 500:
-            door_top_frames.append(entity)
+        if abs(y1 - (2100 - top_width)) < 0.01 and abs(y2 - 2100) < 0.01 and (x2 - x1) > 500:
+            door_top_frames.append(top_width)
         if abs(y1) < 0.01 and abs(y2 - 2900) < 0.01 and (x2 - x1) < 120 and x1 < 1000:
             front_full_side_frames.append(entity)
         if abs(y1 - 2080) < 0.01 and abs(y2 - 2420) < 0.01 and (x2 - x1) < 120:
@@ -2001,7 +1973,7 @@ def test_integrated_door_sections_and_dimensions():
                 back_seal_side_frames.append(entity)
     check("integrated front view keeps window bottom frame", len(front_window_bottom_frames) >= 1, len(front_window_bottom_frames))
     check("integrated back view keeps window bottom frame", len(back_window_bottom_frames) >= 1, len(back_window_bottom_frames))
-    check("integrated door top frame uses configured top frame width", len(door_top_frames) >= 2, len(door_top_frames))
+    check("integrated door top frame uses configured top frame width", sorted(door_top_frames) == [55, 75], door_top_frames)
     check("integrated front side frames are single continuous frames", len(front_full_side_frames) >= 2, len(front_full_side_frames))
     check("integrated back seal panel has no side frames", len(back_seal_side_frames) == 0, len(back_seal_side_frames))
     panel_polys = [

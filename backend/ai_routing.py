@@ -1,0 +1,135 @@
+"""Separate model connections, including the legacy single-connection upgrade."""
+import base64
+import io
+import subprocess
+import wave
+from urllib.parse import urlsplit
+
+import httpx
+from fastapi import HTTPException
+from PIL import Image
+
+ASR_URL = "https://api.deepseek.com/v1/tools/asr"
+DEEPSEEK_BASES = {"https://api.deepseek.com", "https://api.deepseek.com/v1"}
+VISION = {"visionModel": "model", "visionBaseUrl": "baseUrl",
+          "visionEndpointPath": "endpointPath", "visionKey": "apiKey"}
+
+
+def with_vision(config):
+    config = dict(config or {})
+    if "visionModel" not in config and config.get("model"):
+        for target, source in VISION.items():
+            config[target] = config.get(source, "")
+        if config["baseUrl"].rstrip("/") in DEEPSEEK_BASES:
+            config["visionModel"] = "deepseek-flash"
+    return config
+
+
+def vision_config(config):
+    cfg = with_vision(config)
+    return {**{dest: cfg.get(src, "") for src, dest in VISION.items()}, "prompt": cfg.get("prompt", "")}
+
+
+def prepare_update(old, patch):
+    legacy = "visionModel" not in old
+    old = with_vision(old)
+    patch = {k: v.strip() if isinstance(v, str) and k != "prompt" else v for k, v in patch.items()}
+    for secret in ("apiKey", "visionKey", "speechKey"):
+        if not patch.get(secret):
+            patch.pop(secret, None)
+    merged = {**old, **patch}
+    if old.get("apiKey") and "baseUrl" in patch and not patch.get("apiKey"):
+        if urlsplit(old.get("baseUrl", "")).netloc != urlsplit(patch["baseUrl"]).netloc:
+            raise HTTPException(400, "更换对话服务时，请同时填写对应的密钥")
+    for kind, url_key in (("vision", "visionBaseUrl"), ("speech", "speechUrl")):
+        secret = kind + "Key"
+        url = merged.get(url_key, "")
+        if patch.pop(kind + "UseChatKey", False):
+            trusted = url == ASR_URL if kind == "speech" else url.rstrip("/") in DEEPSEEK_BASES
+            if not trusted or merged.get("baseUrl", "").rstrip("/") not in DEEPSEEK_BASES or not merged.get("apiKey"):
+                raise HTTPException(400, "仅 DeepSeek 官方接口可以复用已保存的对话密钥")
+            patch[secret] = merged["apiKey"]
+        elif old.get(secret) and url != old.get(url_key, "") and secret not in patch:
+            raise HTTPException(400, "更换服务地址时，请同时填写对应的密钥")
+    if merged.get("visionModel", "").lower() == "deepseek-v4-pro" and any(k in patch for k in VISION):
+        raise HTTPException(400, "DeepSeek V4 Pro 不支持图片理解，请使用 deepseek-flash")
+    if "speechModel" in patch and patch["speechModel"].lower() in {"deepseek-v4-pro", "deepseek-flash"}:
+        raise HTTPException(400, "语音输入请使用 DeepSeek ASR，不是对话模型")
+    # Freeze the previous visual connection before a chat-only change.
+    if legacy and "visionModel" in old:
+        patch = {**{k: old.get(k, "") for k in VISION}, **patch}
+    return patch
+
+
+def wav_bytes(pcm):
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        wav.writeframes(pcm)
+    return buf.getvalue()
+
+
+def asr_wav(audio):
+    from imageio_ffmpeg import get_ffmpeg_exe
+    # Decode at most one second beyond the limit to detect (not truncate) long recordings.
+    try:
+        pcm = subprocess.run(
+            [get_ffmpeg_exe(), "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "pipe",
+             "-i", "pipe:0", "-vn", "-ac", "1", "-ar", "16000", "-t", "121", "-f", "s16le", "pipe:1"],
+            input=audio, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30, check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError, RuntimeError):
+        raise HTTPException(400, "录音解码失败，请检查音频格式或分段上传") from None
+    if not pcm or len(pcm) > 120 * 32000:
+        raise HTTPException(400, "DeepSeek ASR 需要非空且不超过 120 秒的录音，请分段上传")
+    return wav_bytes(pcm)
+
+
+async def probe_model(kind, config):
+    """Only use saved connections and synthetic data, never customer files."""
+    base = config.get("baseUrl", "").rstrip("/")
+    key = config.get("apiKey", "")
+    model = config.get("model", "")
+    method, kwargs = "POST", {}
+    if kind == "image":
+        method = "GET"
+        url = base + ("/models" if base.endswith("/v1") else "/v1/models")
+    elif kind == "speech":
+        url, key, model = (config.get(k, "") for k in ("speechUrl", "speechKey", "speechModel"))
+        kwargs["files"] = {"file": ("silence.wav", wav_bytes(bytes(32000)), "audio/wav")}
+        if url != ASR_URL:
+            kwargs["data"] = {"model": model, "language": "zh"}
+    elif kind in ("vision", "chat"):
+        url = base + "/" + (config.get("endpointPath") or "/chat/completions").lstrip("/")
+        content = "请只回答 OK"
+        if kind == "vision":
+            buf = io.BytesIO()
+            Image.new("RGB", (128, 128), "red").save(buf, format="PNG")
+            uri = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+            content = [{"type": "text", "text": "只回答图片颜色"},
+                       {"type": "image_url", "image_url": {"url": uri}}]
+        kwargs["json"] = {"model": model, "messages": [{"role": "user", "content": content}], "max_tokens": 256}
+        if base in DEEPSEEK_BASES:
+            kwargs["json"]["thinking"] = {"type": "disabled"}
+    else:
+        raise HTTPException(400, "未知配置")
+    if not key or not model or not url.startswith("https://"):
+        raise HTTPException(400, "请先保存完整的 HTTPS 模型配置")
+    try:
+        async with httpx.AsyncClient(timeout=25, follow_redirects=False) as client:
+            response = await client.request(method, url, headers={"Authorization": "Bearer " + key}, **kwargs)
+            response.raise_for_status()
+            result = response.json()
+            if kind == "image":
+                matches = any(item.get("id") == model for item in result["data"])
+                return "模型列表中已找到该模型，未生图" if matches else "模型列表可访问，未找到该名称，未生图"
+            if kind == "speech" and isinstance(result.get("text"), str):
+                return "转写接口已响应静音样本"
+            if kind in ("chat", "vision") and result["choices"][0]["message"]["content"].strip():
+                return "图片请求已响应" if kind == "vision" else "对话请求已响应"
+    except httpx.HTTPStatusError as exc:
+        label = "模型列表（未生图）" if kind == "image" else "测试接口"
+        raise HTTPException(502, f"{label}返回 {exc.response.status_code}，请核对地址和访问权限") from None
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, KeyError, IndexError, TypeError, AttributeError):
+        pass
+    raise HTTPException(502, "连接超时或响应不兼容，请检查接口及模型名")

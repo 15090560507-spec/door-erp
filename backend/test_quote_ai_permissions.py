@@ -39,7 +39,7 @@ class QuoteAiPermissionsTest(unittest.TestCase):
         self.assertTrue(result.json()["config"]["hasApiKey"])
         self.assertNotIn("apiKey", result.json()["config"])
         updated = self.client.post("/api/ai-config", json={
-            "baseUrl": "https://api.example.invalid", "endpointPath": "/chat/completions",
+            "baseUrl": "https://example.invalid/v1", "endpointPath": "/chat/completions",
             "model": "new-vision", "apiKey": "", "prompt": "",
         })
         self.assertEqual(updated.status_code, 200, updated.text)

@@ -285,9 +285,6 @@ class EzdxfDrawer:
         self.doc.header["$REGENMODE"] = 1
         if "HIDDEN" not in self.doc.linetypes:
             self.doc.linetypes.add("HIDDEN", pattern=[0.0, 8.0, -4.0], description="Hidden")
-        if self.hinge_block_name not in self.doc.blocks:
-            block = self.doc.blocks.new(name=self.hinge_block_name)
-            block.add_lwpolyline([(-5, -40), (5, -40), (5, 40), (-5, 40)], close=True)
 
     def update_progress(self, msg):
         self.progress_callback(msg)
@@ -533,6 +530,8 @@ class EzdxfDrawer:
         return self.occlusion.register(entity, "annotation")
 
     def insert_hinge_block(self, insert_point, layer="A-DOOR-FRAME"):
+        if self.hinge_block_name not in self.doc.blocks or not len(self.doc.blocks[self.hinge_block_name]):
+            raise ValueError(f"CAD模板缺少有效合页块：{self.hinge_block_name}")
         entity = self.ms.add_blockref(self.hinge_block_name, insert_point, dxfattribs={'layer': layer})
         return self.occlusion.register(entity, "hardware")
 
@@ -1415,10 +1414,8 @@ def draw_door_in_frame(
             break
 
     hinge_x_list = []
-    is_hinge_visible = (
-        hys_choice in CONFIG.HINGE_TYPES
-        and ((nk_choice == "外开" and not is_back) or (nk_choice == "内开" and is_back))
-    )
+    mechanism_visible = (nk_choice == "内开") == is_back
+    is_hinge_visible = hys_choice in CONFIG.HINGE_TYPES and mechanism_visible
     # 暗合页/明合页暗装：不画合页块，保持立面干净
     if "暗" in hys_choice:
         is_hinge_visible = False
@@ -2517,10 +2514,6 @@ def draw_door_in_frame(
             insert_required_block("cls", hx, panel_y_top - 15, xscale=toward_hinge)
 
     top_frame_bottom_y = panel_y_top + top_gap
-    mechanism_visible = (
-        (nk_choice == "外开" and not is_back)
-        or (nk_choice == "内开" and is_back)
-    )
     if hys_choice == "明合页+闭门器" and mechanism_visible:
         for px1, px2, _lock_edge, toward_hinge in active_leaf_specs():
             hinge_edge = px2 if toward_hinge > 0 else px1
@@ -2686,7 +2679,7 @@ def run_integrated_system(
                 insert.delete_attrib(tag)
 
         sel_hys = checks.get('hys', '葫芦头合页')
-        hinge_name = CONFIG.HINGE_TYPES.get(sel_hys, "hlt")
+        hinge_name = CONFIG.HINGE_TYPES.get(sel_hys)
         drawer = EzdxfDrawer(
             doc,
             ms,

@@ -64,6 +64,8 @@ def _signature(form, config, mode, missing):
 def _appearance(form, side):
     labels = {"product_name": "产品", "door_type": "门型", "ys": "颜色",
               "sel_kx": "开向", "sel_nk": "内外开向", "glass_spec": "玻璃"}
+    if form.get("sel_hys") in ("明合页", "明合页+闭门器"):
+        labels["sel_hys"] = "开启机构"
     if side == "front":
         labels.update(zmks="正面款式", zmls="正面拉手")
         if form.get("has_outer"):

@@ -24,6 +24,7 @@ from quote_models import (
     AiConfigUpdate,
 )
 from quote_database import AccessoryDatabaseManager, QuoteDatabaseManager, AiConfigManager
+from ai_routing import with_vision, vision_config, prepare_update, probe_model
 from quote_excel import generate_excel
 from quote_template_renderer import render_quote_template_artifacts
 from auth import ENTRY_ROLES, get_current_user, require_roles, require_business_admin
@@ -73,7 +74,8 @@ def valid_speech_url(url: str) -> bool:
 
 
 def _public_ai_config(config: dict) -> dict:
-    public = dict(config or {})
+    public = with_vision(config)
+    public["hasVisionKey"] = bool((public.pop("visionKey", "") or "").strip())
     api_key = (public.pop("apiKey", "") or "").strip()
     public["hasApiKey"] = bool(api_key)
     public["hasSpeechKey"] = bool((public.pop("speechKey", "") or "").strip())
@@ -682,7 +684,7 @@ async def analyze_drawing(file: UploadFile = File(...), current_user: dict = Dep
     if content_type not in {"image/jpeg", "image/png"}:
         raise HTTPException(status_code=400, detail="仅支持 JPG、JPEG、PNG 图纸")
 
-    config = ai_config_db.get()
+    config = vision_config(ai_config_db.get())
     base_url = (config.get("baseUrl") or "").strip().rstrip("/")
     endpoint_path = (config.get("endpointPath") or "/chat/completions").strip()
     api_key = (config.get("apiKey") or "").strip()
@@ -724,28 +726,19 @@ async def analyze_drawing(file: UploadFile = File(...), current_user: dict = Dep
     request = urllib.request.Request(
         url,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        headers={"Content-Type": "application/json"},
         method="POST",
     )
+    request.add_unredirected_header("Authorization", f"Bearer {api_key}")
 
     try:
         with urllib.request.urlopen(request, timeout=90) as response:
             response_data = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="ignore")
-        message = body[:300]
-        try:
-            error_payload = json.loads(body)
-            error_info = error_payload.get("error", error_payload)
-            if isinstance(error_info, dict):
-                message = error_info.get("message") or error_info.get("detail") or message
-        except json.JSONDecodeError:
-            pass
-        logger.warning("AI analysis HTTP error: %s %s", exc.code, body[:500])
-        raise HTTPException(status_code=502, detail=f"AI 接口返回错误 {exc.code}: {message}") from exc
-    except Exception as exc:
-        logger.exception("AI analysis request failed")
-        raise HTTPException(status_code=502, detail=f"AI 识别请求失败: {exc}") from exc
+        raise HTTPException(502, f"图片理解接口返回 {exc.code}，请检查模型、余额和访问权限") from None
+    except (OSError, ValueError):
+        raise HTTPException(502, "图片理解请求失败，请检查接口地址和响应格式") from None
+
 
     try:
         content = response_data["choices"][0]["message"]["content"]
@@ -772,17 +765,27 @@ async def analyze_drawing(file: UploadFile = File(...), current_user: dict = Dep
 def update_ai_config(data: AiConfigUpdate, current_user: dict = Depends(require_business_admin)):
     """更新 AI 识别配置"""
     patch = data.model_dump(exclude_unset=True)
-    if not (patch.get("apiKey") or "").strip():
-        patch.pop("apiKey", None)
-    if not (patch.get("speechKey") or "").strip():
-        patch.pop("speechKey", None)
-        old = ai_config_db.get()
-        if old.get("speechKey") and patch.get("speechUrl", old.get("speechUrl")) != old.get("speechUrl"):
-            raise HTTPException(400, "更换转写地址时，请同时填写对应的转写密钥")
-    if patch.get("speechUrl") and not valid_speech_url(patch["speechUrl"]):
-        raise HTTPException(400, "请提供有效的 HTTPS 语音转写接口地址")
-    config = ai_config_db.update(patch)
+    for field in ("visionBaseUrl", "speechUrl", "baseUrl"):
+        if patch.get(field) and not valid_speech_url(patch[field]):
+            raise HTTPException(400, "请提供有效的 HTTPS 模型接口地址")
+    config = ai_config_db.update(patch, prepare=prepare_update)
     return {"config": _public_ai_config(config)}
+
+
+@quote_router.post("/api/ai-config/test/{kind}")
+async def test_connection(kind: str, image_id: str = "", current_user: dict = Depends(require_business_admin)):
+    if kind == "image":
+        from rendering.database import render_db
+        config = render_db.get_model_config(image_id, include_secret=True)
+        if not config:
+            raise HTTPException(404, "生图模型不存在")
+    else:
+        config = ai_config_db.get()
+        if kind == "vision":
+            config = vision_config(config)
+        if kind in ("vision", "chat"):
+            config = {**config, "model": _normalize_ai_model(config.get("model"))}
+    return {"message": await probe_model(kind, config)}
 
 
 # ===================== 图纸分析（占位） =====================

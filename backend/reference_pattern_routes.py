@@ -6,13 +6,14 @@ from fastapi.responses import Response
 from auth import ENTRY_ROLES, TASK_ROLES, require_roles
 from config import DATA_DIR
 from quote_routes import ai_config_db, _normalize_ai_model
+from ai_routing import vision_config
 from reference_pattern_models import PatternPreviewRequest, PatternTemplateCreate
 from reference_pattern_geometry import pattern_contours
 from reference_pattern_service import MAX_UPLOAD, ReferencePatternService
 
 
 def shared_connection():
-    config = ai_config_db.get()
+    config = vision_config(ai_config_db.get())
     return {**config, "model": _normalize_ai_model(config.get("model") or "")}
 
 

@@ -113,7 +113,7 @@ export default function ReferencePatternDialog({ title, transom, snapshot, pendi
     <div className="mb-4 flex flex-wrap items-center gap-3 border-b border-[#E5E5EA] pb-3 text-sm"><span className="mr-auto min-w-0 break-all">报价共用模型：<strong>{connection?.model || "未配置"}</strong></span>
       <select aria-label="选择已有款式模板" className="h-9 min-w-0 max-w-full border border-[#C7C7CC] px-2" value="" disabled={busy} onChange={event => chooseTemplate(event.target.value)}><option value="">选择已有款式模板</option>{templates.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select>
     </div>
-    {!connection?.configured && connection && <p className="mb-3 text-sm text-[#B26A00]">请管理员在「模型配置」的「对话与报价」中配置视觉模型。</p>}
+    {!connection?.configured && connection && <p className="mb-3 text-sm text-[#B26A00]">请管理员在「模型配置」的「图片理解」中配置视觉模型。</p>}
     {error && <p role="alert" className="mb-3 break-words text-sm text-red-700">{error}</p>}
     {jobId && error && job?.status !== "failed" && <button type="button" className="ui-button ui-button--secondary mb-3" onClick={() => { setError(""); setPollVersion(value => value + 1); }}>重新查询结果</button>}
     <div className="grid min-w-0 gap-4 md:grid-cols-2">
