@@ -100,3 +100,27 @@ def test_sheet_cjk_strokes_do_not_fill_enclosed_spaces():
     _, _, width, _ = cv2.boundingRect(ink)
     assert width > 0
     assert cv2.distanceTransform(ink, cv2.DIST_L2, 5).max() < width * 0.12
+
+
+def test_sheet_chinese_labels_are_not_repeated_missing_glyphs():
+    # An empty .notdef rectangle passes the stroke-thickness check above.
+    def sample(char):
+        def draw(msp):
+            style = msp.doc.styles.new("工程字")
+            style.set_extended_font_data("SimSun")
+            msp.add_text(char, height=155, dxfattribs={"insert": (300, 730)})
+            msp.add_mtext(r"{\fSimSun|b1|i0|c134|p2;" + char + "}", dxfattribs={
+                "style": "工程字", "insert": (300, 610), "char_height": 155,
+            })
+            insert = next(iter(msp.query("INSERT")))
+            insert.add_attrib("CUSTOMER", char, (300, 65), dxfattribs={
+                "style": "工程字", "height": 155,
+            })
+        return _square_sheet(draw) < 128
+
+    first, second = sample("门"), sample("图")
+    for row, kind in enumerate(("TEXT", "MTEXT", "ATTRIB")):
+        region = np.s_[row * 200 + 6:(row + 1) * 200 - 6, 100:500]
+        a, b = first[region], second[region]
+        assert min(a.sum(), b.sum()) > 100, f"{kind}: Chinese label missing"
+        assert (a ^ b).sum() > 0.25 * (a | b).sum(), f"{kind}: repeated missing glyph"

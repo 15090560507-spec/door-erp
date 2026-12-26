@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import tempfile
 from typing import Iterable, Optional
 
 import ezdxf
 from ezdxf.addons.drawing import Frontend, RenderContext
+from ezdxf.fonts import fonts
 from ezdxf.addons.drawing.config import (
     BackgroundPolicy,
     ColorPolicy,
@@ -23,14 +25,12 @@ from cad_preview import Primitive, _bbox, _collect_entity
 ORDER_FORM_NAMES = {"ORDERFORM", "ORDER_FORM"}
 DEFAULT_OUTPUT_SIZE = (5940, 4200)
 DEFAULT_DPI = 100
-PLOT_CONFIG_VERSION = "autocad-monochrome-5940x4200-v3"
+PLOT_CONFIG_VERSION = "autocad-monochrome-5940x4200-v4"
 FONT_FILES = (
-    "C:/Windows/Fonts/simsun.ttc",
-    "C:/Windows/Fonts/msyh.ttc",
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
+    "simsun.ttc", "msyh.ttc", "uming.ttc",
+    "NotoSerifCJKsc-Regular.otf", "NotoSansCJKsc-Regular.otf",
+    "NotoSerifCJK-Regular.ttc", "NotoSansCJK-Regular.ttc",
 )
-FONT_FAMILIES = ("SimSun", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans CJK JP")
 
 
 def render_dxf_sheet_jpg(
@@ -121,7 +121,6 @@ def _plot(
 
         matplotlib.use("Agg")
         from matplotlib import pyplot as plt
-        from matplotlib import font_manager
         from matplotlib.patches import PathPatch
         from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
         from ezdxf.npshapes import to_matplotlib_path
@@ -145,6 +144,7 @@ def _plot(
                     facecolor=properties.color, edgecolor="none", zorder=self._get_z(),
                 ))
 
+    _configure_cad_fonts(doc)
     width_px, height_px = output_size
     figure = plt.figure(
         figsize=(width_px / DEFAULT_DPI, height_px / DEFAULT_DPI),
@@ -155,7 +155,6 @@ def _plot(
     axes.set_axis_off()
     axes.set_aspect("auto")
 
-    _configure_cad_fonts(doc, font_manager)
     context = RenderContext(doc)
     backend = SheetBackend(axes, adjust_figure=False)
     config = Configuration(
@@ -187,28 +186,35 @@ def _plot(
         plt.close(figure)
 
 
-def _configure_cad_fonts(doc, font_manager) -> None:
-    """Map Chinese CAD text to a CJK font available on Windows or Linux."""
-    for path in FONT_FILES:
-        if os.path.exists(path):
-            try:
-                font_manager.fontManager.addfont(path)
-            except Exception:
-                pass
-
-    selected_family = ""
-    for family in FONT_FAMILIES:
-        try:
-            font_manager.findfont(family, fallback_to_default=False)
-            selected_family = family
-            break
-        except ValueError:
+def _configure_cad_fonts(doc) -> None:
+    # ezdxf converts text to outlines before Matplotlib sees it. Its font
+    # registry can silently return a Latin fallback for an unknown family.
+    for filename in FONT_FILES:
+        if not fonts.font_manager.has_font(filename):
             continue
-    if not selected_family:
-        return
+        cmap = fonts.font_manager.get_ttf_font(filename).getBestCmap() or {}
+        if all(ord(c) in cmap for c in "浙江西州将军铜门订货单图纸樘"):
+            break
+    else:
+        raise RuntimeError("CAD 打印缺少可用中文字体，请安装 fonts-arphic-uming 或 fonts-noto-cjk")
 
+    face = fonts.find_font_face(filename)
     for style in doc.styles:
-        family, bold, italic = style.get_extended_font_data()
-        if style.dxf.name == "Standard" or family in {"", "SimSun"}:
-            style.dxf.font = ""
-            style.set_extended_font_data(selected_family, bold=bold, italic=italic)
+        family, _, _ = style.get_extended_font_data()
+        if style.dxf.name == "Standard" or family in {"", "SimSun", "宋体"}:
+            style.dxf.font = face.filename
+
+    # Inline font runs override the style, including inside the ORDER_FORM block.
+    for entity in doc.entitydb.values():
+        kind = entity.dxftype()
+        if kind == "MTEXT":
+            entity.text = re.sub(
+                r"(\\[fF])(?:SimSun|宋体)(?=[|;])", lambda m: m[1] + face.family, entity.text
+            )
+        # UMing's smaller Latin cap height inflates CJK glyphs at the same DXF
+        # height. Leave clearance for the sheet's fixed checkbox positions.
+        if filename == "uming.ttc":
+            if kind == "MTEXT":
+                entity.dxf.char_height *= 0.80
+            elif kind in {"TEXT", "ATTRIB", "ATTDEF"}:
+                entity.dxf.height *= 0.88
