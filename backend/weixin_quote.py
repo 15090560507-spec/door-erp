@@ -32,6 +32,34 @@ class Result:
     quote_id: int | None = None
 
 
+def init_log(con):
+    # Keep a receipt for every confirmed version, not just the latest pending/saved offer.
+    if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='quote_log'").fetchone():
+        con.execute("CREATE TABLE quote_log (request_key TEXT PRIMARY KEY, draft_id TEXT, turn INTEGER, "
+                    "quote_id INTEGER, saved_at TEXT)")
+        con.execute("CREATE INDEX quote_versions ON quote_log(draft_id, turn, quote_id)")
+        con.execute("INSERT INTO quote_log SELECT q.request_key, q.draft_id, json_extract(d.content,'$.turn'), "
+                    "q.quote_id, q.saved_at FROM quote_offers q JOIN drafts d ON d.id=q.draft_id "
+                    "WHERE q.quote_id IS NOT NULL")
+    con.execute("DELETE FROM quote_log WHERE draft_id NOT IN (SELECT id FROM drafts)")
+
+
+def previous_for(con, row, draft):
+    if not row:
+        return None
+    return (con.execute("SELECT * FROM quote_offers WHERE draft_id=?", (row["id"],)).fetchone()
+            or con.execute("SELECT * FROM quote_log WHERE draft_id=? AND turn=? ORDER BY quote_id DESC LIMIT 1",
+                           (row["id"], draft["turn"])).fetchone())
+
+
+def direct_price(text):
+    """Only a standalone price command can skip semantic customer resolution."""
+    value = re.sub(r"[\s,，]", "", unicodedata.normalize("NFKC", text).lower()).strip("。!.")
+    return bool(re.fullmatch(
+        rf"(?:给这单|这个|这单|本单)?(?:报价单?|报个价)?(?:生成一个)?(?:单价|每{UNIT})?"
+        rf"(?:改成|换成|改为|按|是|为|:)?[¥￥]?{NUMBER}元?(?:(?:/|一|每)?{UNIT})?(?:帮我算一下)?", value))
+
+
 def intent(text, pending=False):
     """Price inputs must come from this message, never a dimension, prior chat or model guess."""
     value = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text).lower()).strip("。!,.")
@@ -148,6 +176,22 @@ def linked_quote(task_id, customer):
     return None
 
 
+def saved_result(saved, action):
+    if action != "info":
+        return Result(f"报价单 {saved['id']} 已保存。", image=jpeg(saved), quote_id=saved["id"])
+    group, = saved["doorGroups"]
+    amounts = subprocess.run(["node", str(RULES)], input=json.dumps({"savedGroup": group}),
+                             capture_output=True, encoding="utf8", check=True, timeout=10)
+    total = json.loads(amounts.stdout)["total"]
+    rate = next((item["unitPrice"] for item in group["items"] if item.get("pricingRole") == "mainDoor"), None)
+    if not isinstance(rate, (float, int)):
+        raise ValueError("Missing main door rate")
+    rate = f"{rate:.2f}".rstrip("0").rstrip(".")
+    return Result(f"{saved['customerName']} · {saved['quoteDate']} · 报价单 #{saved['id']}\n"
+                  f"门体单价：{rate} 元/㎡，共 {group['doorQuantity']} 樘，报价合计：{total} 元。\n"
+                  "可发“查看报价单”取回图片。")
+
+
 async def prepare(action, previous, draft, review, app, source):
     if action == "cancel":
         return Result("已取消待确认的报价，未新增报价单。")
@@ -160,15 +204,15 @@ async def prepare(action, previous, draft, review, app, source):
     try:
         if action == "confirm" and not previous:
             return Result(EXPIRED)
-        if previous and action in {"confirm", "view"}:
+        if previous and action in {"confirm", "view", "info"}:
             if previous["quote_id"]:
                 saved = await run_in_threadpool(quote_db.get_by_id, previous["quote_id"])
                 if not saved or saved.get("weixinRequest") != previous["request_key"] or saved["updatedAt"] != previous["saved_at"]:
                     return Result("原报价已删除或修改，请在 ERP 报价历史中核对。")
-                return Result(f"报价单 {saved['id']} 已保存。", image=await run_in_threadpool(jpeg, saved), quote_id=saved["id"])
+                return await run_in_threadpool(saved_result, saved, action)
             if previous["expires"] <= time.time():
                 return Result(EXPIRED)
-            if action == "view":
+            if action in {"view", "info"}:
                 return Result(previous["summary"])
             # Render exactly the reviewed snapshot. A failed export must not create a quote.
             return Result("", image=await run_in_threadpool(jpeg, json.loads(previous["payload"])))
@@ -180,11 +224,11 @@ async def prepare(action, previous, draft, review, app, source):
             explicit_date = any(f["key"] == "dhrq" for f in draft["fields"])
             if not await run_in_threadpool(app.weixin_task_matches, task_id, source, report.form, explicit_date):
                 return Result(f"任务 {task_id} 已在网页处理、删除或与微信参数不一致，未报价。请在 ERP 核对原图纸。")
-        if action == "view":
+        if action in {"view", "info"}:
             saved = await run_in_threadpool(linked_quote, task_id, report.form["dhdw"]) if task_id else None
             if not saved:
                 return Result("这单没有可直接取回的微信报价单。请发每平方单价，例如“单价1000元/平方”。")
-            return Result(f"报价单 {saved['id']} 已保存。", image=await run_in_threadpool(jpeg, saved), quote_id=saved["id"])
+            return await run_in_threadpool(saved_result, saved, action)
         return await run_in_threadpool(preview, app, report.form, task_id, action)
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError, HTTPException):
         logging.getLogger(__name__).exception("Weixin quote preparation failed")
@@ -208,8 +252,10 @@ def commit(con, draft_id, previous, action, result, now, app, source):
             return Result("保存未完成，请核对 ERP 中的任务和报价历史。若图纸已在网页修改，请用网页报价。")
         con.execute("UPDATE quote_offers SET quote_id=?, saved_at=? WHERE draft_id=?",
                     (saved["id"], saved["updatedAt"], draft_id))
+        con.execute("INSERT OR IGNORE INTO quote_log SELECT ?, id, json_extract(content,'$.turn'), ?, ? "
+                    "FROM drafts WHERE id=?", (previous["request_key"], saved["id"], saved["updatedAt"], draft_id))
         result.reply = f"报价单 {saved['id']} 已保存。可发“查看报价单”取回图片。"
         result.quote_id = saved["id"]
-    elif action not in {"view", "confirm"}:
+    elif action not in {"view", "confirm", "info"}:
         con.execute("DELETE FROM quote_offers WHERE draft_id=? AND quote_id IS NULL", (draft_id,))
     return result

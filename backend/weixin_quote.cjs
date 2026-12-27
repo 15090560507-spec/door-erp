@@ -7,7 +7,13 @@ const {
   DEFAULT_QUOTE_NOTICE_TEXT,
 } = require("./dist/quoteTypes.js");
 
-const { form, accessories, metrics, price } = JSON.parse(readFileSync(0, "utf8"));
+const { form, accessories, metrics, price, savedGroup } = JSON.parse(readFileSync(0, "utf8"));
+if (savedGroup) {
+  const total = quoteGroupTotal(savedGroup);
+  if (!Number.isSafeInteger(total) || total <= 0) throw Error("Invalid saved quote total");
+  process.stdout.write(JSON.stringify({ total }));
+  return;
+}
 const count = /^(\d+)\s*樘?$/.exec(String(form.sl).trim());
 const rows = buildQuoteRowsFromTask(form, accessories, "outerArea", 0, metrics);
 const main = rows.find(row => row.pricingRole === "mainDoor");

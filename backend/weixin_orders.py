@@ -10,6 +10,7 @@ class Selection(NamedTuple):
     row: sqlite3.Row | None = None
     command: str = ""
     reply: str = ""
+    unresolved: bool = False
 
 
 PAGE_SIZE = 8
@@ -97,7 +98,8 @@ def select(con, uid, generation, text):
         if not (switch or code or "的" in target or re.search(VERB, prefix)
                 or action[0] in {"报价", "单价", "报个价", "订单图"}):
             return None
-        return Selection(reply="近 30 天本次绑定未找到匹配的订单，未出图、未报价。请发“最近订单”核对当前客户和门型。")
+        return Selection(reply="近 30 天本次绑定未找到匹配的订单，未出图、未报价。请发“最近订单”核对当前客户和门型。",
+                         unresolved=not (switch or code))
     if len(matches) > 1:
         lines = ["找到多份订单，请核对客户和门型，未切换："] + [label(row) for row in matches[:PAGE_SIZE]]
         lines.append(f"请指定编号，例如：#{matches[0]['id'][:8]} {command}")

@@ -20,6 +20,7 @@ from starlette.concurrency import run_in_threadpool
 from auth import ENTRY_ROLES, require_roles, user_db
 from config import DATA_DIR
 from door_intake import CLARIFICATIONS, FIELDS, Intake, extract_fields
+import weixin_agent
 import weixin_effect
 import weixin_orders
 import weixin_quote
@@ -64,6 +65,7 @@ def db():
                 CREATE TABLE IF NOT EXISTS drafts (id TEXT PRIMARY KEY, uid TEXT, generation TEXT, active INTEGER,
                     updated INTEGER, content TEXT);
                 CREATE INDEX IF NOT EXISTS inbox ON drafts(uid,updated);
+                CREATE TABLE IF NOT EXISTS focus (draft_id TEXT PRIMARY KEY, action TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS effects (draft_id TEXT PRIMARY KEY, offer TEXT, expires INTEGER,
                     task_id TEXT, started INTEGER);
                 CREATE TABLE IF NOT EXISTS quote_offers (draft_id TEXT PRIMARY KEY, request_key TEXT,
@@ -82,6 +84,8 @@ def db():
                 con.execute("ALTER TABLE effects ADD COLUMN display TEXT NOT NULL DEFAULT 'preview'")
             cutoff = int(time.time()) - RETENTION
             con.execute("DELETE FROM drafts WHERE updated < ?", (cutoff,))
+            con.execute("DELETE FROM focus WHERE draft_id NOT IN (SELECT id FROM drafts)")
+            weixin_quote.init_log(con)
             # Keep completed work when switching customers, never an approval or a pending delivery.
             con.execute("DELETE FROM effects WHERE draft_id NOT IN (SELECT id FROM drafts)")
             con.execute("UPDATE effects SET offer='', expires=0 WHERE offer<>'' AND draft_id IN "
@@ -399,9 +403,11 @@ def drawing_request(text, draft=None):
     return None
 
 
-async def understand(body, draft):
+async def understand(body, draft, recent=()):
     context = {"known": {f["key"]: f["value"] for f in draft["fields"]},
                "question": draft.get("last_prompt", draft["question"]), "history": draft["text"][-1500:]}
+    if recent:
+        context["recent"] = recent
     return await extract_fields(
         Intake(text=body.text, images=body.images, context=json.dumps(context, ensure_ascii=False)), weixin=True)
 
@@ -533,6 +539,12 @@ async def poll_delivery(body, app):
     return Response(result.image, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
+def order_state(con, row):
+    draft = json.loads(row["content"]) if row else empty_draft()
+    state = row and con.execute("SELECT * FROM effects WHERE draft_id=?", (row["id"],)).fetchone()
+    return draft, state, weixin_quote.previous_for(con, row, draft)
+
+
 @router.post("/message", dependencies=[Depends(gateway)])
 async def receive(body: Message, request: Request):
     started = time.monotonic()
@@ -564,19 +576,20 @@ async def receive(body: Message, request: Request):
             receipt = con.execute("SELECT reply FROM receipts WHERE generation=? AND mid=?", (generation, body.mid)).fetchone()
             if receipt:
                 return {"reply": receipt["reply"]}
+            original = body.text
             selection = None
             if not body.images and not menu and drawing_request(body.text) in (None, "check_order"):
                 selection = weixin_orders.select(con, uid, generation, body.text)
-            navigation_reply = selection.reply if selection else ""
+            unresolved = selection.reply if selection and selection.unresolved else ""
+            navigation_reply = selection.reply if selection and not unresolved else ""
+            active = con.execute("SELECT * FROM drafts WHERE generation=? AND active=1", (generation,)).fetchone()
             if selection and selection.row:
                 current = selection.row
                 body.text = selection.command
             else:
-                current = con.execute("SELECT * FROM drafts WHERE generation=? AND active=1", (generation,)).fetchone()
-            activate = current is not None and not current["active"]
-            draft = json.loads(current["content"]) if current else empty_draft()
-            state = current and con.execute("SELECT * FROM effects WHERE draft_id=?", (current["id"],)).fetchone()
-            previous_quote = current and con.execute("SELECT * FROM quote_offers WHERE draft_id=?", (current["id"],)).fetchone()
+                current = active
+            draft, state, previous_quote = order_state(con, current)
+            history = weixin_agent.recent(con, uid, generation)
         new = body.text == "新单" and not body.images
         # An explicit new order must never send the previous customer's context to the model.
         inline = re.fullmatch(r"(?:新单|开新单|另开一单|新订单)[\s:：,，、]+(.+)", body.text, re.S)
@@ -594,12 +607,39 @@ async def receive(body: Message, request: Request):
         if inline:
             view, drawing = False, None
         quote_action = None
-        if not inline and not body.images and not navigation_reply:
+        if not inline and not body.images and not navigation_reply and not unresolved:
             quote_action = weixin_quote.intent(body.text, previous_quote and not previous_quote["quote_id"])
+        # A price question need not be a request to start a new quotation.
+        ask = ((quote_action == "ask" and not re.search(r"\d", body.text) and not re.fullmatch(
+            r"(?:生成|出|做)?(?:报价单?|报个价|单价)[。！! ]*", body.text))
+            or (isinstance(quote_action, float) and not selection and not weixin_quote.direct_price(body.text)))
+        if ask:
+            quote_action = None
+        tool_action = ""
         if not (menu or new or view or drawing or quote_action or navigation_reply):
-            result = await understand(body, draft)
+            if selection and selection.row and not original.startswith("#"):
+                body.text = original
+                current = active
+                with db() as con:
+                    draft, state, previous_quote = order_state(con, current)
+            result = await understand(body, draft, () if inline or body.images else history)
             # Let the model decide intent, but require fresh customer evidence and order details.
-            if inline or (current and independent_order(body, result)):
+            if "tool" in result and not inline and not body.images:
+                with db() as con:
+                    plan = weixin_agent.plan(con, uid, generation, body.text, result, FIELDS,
+                                             unresolved=bool(unresolved))
+                    if plan.row:
+                        current = plan.row
+                        draft, state, previous_quote = order_state(con, current)
+                        tool_action = result["tool"]["name"]
+                navigation_reply, drawing, quote_action, view = plan.reply, plan.drawing, plan.quote, plan.view
+                if plan.change:
+                    result = {"fields": [plan.change], "questions": []}
+            elif unresolved:
+                navigation_reply = unresolved
+            elif ask and not result.get("lookup"):
+                quote_action = "ask"
+            elif inline or (current and independent_order(body, result)):
                 switch = True
                 draft = empty_draft()
             elif result.get("drawing") == "edit" and result.get("orderIntent") not in ("new", "clarify"):
@@ -614,6 +654,7 @@ async def receive(body: Message, request: Request):
                     if (drawing in {"sheet", "effect"} and re.search(r"订单|订货单|线稿", body.text)
                             and re.search(r"效果图|渲染图", body.text)):
                         drawing = "check_order"
+        activate = current is not None and not current["active"]
         data = None
         sheet = None
         sync_form = None
@@ -672,6 +713,10 @@ async def receive(body: Message, request: Request):
                 reply = "还没识别到新单参数，原草稿没有改动。请把客户和门的要求一起发来。"
             else:
                 data, reply, sync_form = await advance(body, draft, result)
+                if data and tool_action == "resize":
+                    item = result["fields"][0]
+                    old = next(f["value"] for f in draft["fields"] if f["key"] == item["key"])
+                    reply = f"{item['label']}：{old} → {item['value']} mm。\n" + reply
                 if switch and data:
                     reply = ("已另开新草稿，上一单已保留。\n" if current else "已开新草稿。\n") + reply
         # Never hold a SQLite transaction during inference. Reject stale replies after unbind/delete.
@@ -746,6 +791,9 @@ async def receive(body: Message, request: Request):
                             (draft_id, uid, generation, now, json.dumps(data, ensure_ascii=False)))
             if activate and sheet is None:
                 reply = f"已切换：{weixin_orders.label(current)}\n" + reply
+            if draft_id and not navigation_reply and not menu:
+                action = tool_action or ("price" if quote_action else drawing or ("open" if view else "intake"))
+                con.execute("INSERT OR REPLACE INTO focus VALUES (?,?)", (draft_id, action))
             if (view or data) and drawing_status(data or draft):
                 reply += "\n" + drawing_status(data or draft)
             if not menu and sheet is None and needs_entry(con, generation, now):

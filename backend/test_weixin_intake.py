@@ -506,6 +506,153 @@ def test_history_scoped_to_binding_and_stale_forms_cannot_be_quoted(preview, quo
     assert len(quotes.get_all()) == 1
 
 
+def tool_reply(model, name, **args):
+    payload = {"fields": {}, "questions": [], "tool": {"name": name, **args}}
+    model.return_value = {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+
+def test_agent_switch_reprice_recall_and_count(preview, quotes, setup):
+    send, render, _, model = preview
+    add_single_door(send, model)
+    tool_reply(model, "price", target={"customer": "张老板"}, unitPrice=1500)
+    before = model.await_count
+    offer = send("reprice", "张老板那个门按1500重新算一下").json()["reply"]
+    assert "已切换" in offer and "杭州张老板" in offer and "6480 元" in offer
+    assert model.await_count == before + 1
+    messages = model.call_args.kwargs["json"]["messages"]
+    assert "quote_info" in messages[0]["content"]
+    assert "杭州张老板" not in messages[1]["content"]
+    assert not quotes.get_all()
+    assert send("ok", "确认报价").headers["x-door-quote"] == "1"
+    assert send("again", "确认报价").headers["x-door-quote"] == "1"
+    assert "5184" in send("other-rate", "单价1200").json()["reply"]
+    send("no", "取消")
+    tool_reply(model, "quote_info", target={"door": "对开门"})
+    reply = send("amount", "刚才那个对开门多少钱来着").json()["reply"]
+    assert "6480 元" in reply and "1500 元/㎡" in reply and "5184" not in reply
+    tool_reply(model, "price", unitPrice=1200)
+    assert "5184 元" in send("follow-up", "那按1200呢？").json()["reply"]
+    send("decline", "取消")
+    send("wang", "切换到王老板")
+    tool_reply(model, "price", target={"customer": "张老板"}, unitPrice=1500)
+    assert "6480 元" in send("with-unit", "张老板那个门按1500/平方重新算").json()["reply"]
+    send("decline2", "取消")
+    tool_reply(model, "quote_count", target={"day": "今天"})
+    assert "1 份" in send("count", "今天我一共做了几份报价").json()["reply"]
+    tool_reply(model, "quote_image", target={"customer": "张老板"})
+    assert send("image", "把张老板之前那张价格表再发我看看").content == b"quote-jpeg"
+    assert len(quotes.get_all()) == 1
+    assert len(setup[0].get(PATH + "/drafts").json()["items"]) == 2
+    render.assert_not_called()
+
+
+def test_agent_previous_compare_date_and_dimension_change(preview, setup):
+    send, _, _, model = preview
+    add_single_door(send, model)
+    tool_reply(model, "compare")
+    diff = send("diff", "这两份订单有什么区别").json()["reply"]
+    assert "王老板" in diff and "杭州张老板" in diff and "门框总宽：① 870 / ② 1800" in diff
+    context = json.loads(json.loads(model.call_args.kwargs["json"]["messages"][1]["content"])["context"])
+    assert [item["current"] for item in context["recent"]] == [True, False]
+    tool_reply(model, "open", target={"previous": True})
+    assert "杭州张老板" in send("prev", "回到刚才那份吧").json()["reply"]
+    with wx.db() as con:
+        con.execute("UPDATE drafts SET updated=updated-86400 WHERE active=0")
+    tool_reply(model, "open", target={"day": "昨天"})
+    assert "王老板" in send("day", "不对，我说的是昨天那个").json()["reply"]
+    tool_reply(model, "resize", axis="dh", delta=100)
+    reply = send("adjust", "其他不变，高度增加100").json()["reply"]
+    assert "2120 → 2220 mm" in reply
+    assert send("adjust", "其他不变，高度增加100").json()["reply"] == reply
+    assert "870 × 2220" in setup[0].get(PATH + "/drafts").json()["items"][0]["dimensions"]
+    tool_reply(model, "resize", axis="dh", delta=-50)
+    assert "2220 → 2170" in send("minus", "再把门框高度减少50毫米").json()["reply"]
+    tool_reply(model, "front", target={"customer": "张老板"})
+    prompt = send("front", "给张老板出个正面有彩色实景的单子").json()["reply"]
+    assert "需渲染正面" in prompt and "杭州张老板" in prompt
+    setup[0].app.state.render_weixin_sheet.assert_not_called()
+
+
+def test_agent_bad_arguments_cannot_save_render_or_edit(preview, quotes, setup):
+    send, render, _, model = preview
+    assert "待确认" in send("quote", "单价1000").json()["reply"]
+    for i, (text, name, args) in enumerate([
+        ("把这份存一下", "confirm", {}),
+        ("再帮我算算", "price", {"unitPrice": 1100}),
+        ("按1200再算", "price", {"unitPrice": 999}),
+        ("上次那个客户的单子", "sheet", {"target": {"customer": "张老板"}}),
+        ("生成不存在的客户的报价单", "quote_image", {}),
+        ("杭州张老板的单子", "sheet", {"target": {}}),
+        ("明天再看吧", "open", {"target": {"day": "昨天"}}),
+        ("把高度增加100", "resize", {"axis": "dh", "delta": -100}),
+        ("假如高度增加100呢", "resize", {"axis": "dh", "delta": 100}),
+        ("把高度增加100厘米", "resize", {"axis": "dh", "delta": 100}),
+        ("查看他上次的", "quote_image", {"draft_id": "invalid"}),
+    ]):
+        tool_reply(model, name, **args)
+        reply = send(f"bad{i}", text).json()["reply"]
+        assert "已更新" not in reply and "报价合计" not in reply and "需渲染" not in reply
+    assert "没有有效" in send("expired", "确认报价").json()["reply"]
+    assert "1800 × 2400" in setup[0].get(PATH + "/drafts").json()["items"][0]["dimensions"]
+    assert not quotes.get_all()
+    setup[0].app.state.render_weixin_sheet.assert_not_called()
+    render.assert_not_called()
+
+
+def test_agent_upgrade_preserves_receipts_and_checks_web_edits(preview, quotes):
+    send, _, _, model = preview
+    send("offer", "单价1000")
+    send("approve", "确认报价")
+    # Simulate the previous schema: only quote_offers had a record of the confirmed version.
+    with sqlite3.connect(wx.DATABASE) as con:
+        con.execute("DROP TABLE quote_log")
+        con.execute("DROP TABLE focus")
+    tool_reply(model, "quote_count")
+    assert "1 份" in send("count", "今天保存了几份报价").json()["reply"]
+    send("next", "单价1200")
+    send("cancel", "取消报价")
+    tool_reply(model, "quote_info")
+    assert "4320 元" in send("price", "上次总价多少钱").json()["reply"]
+    saved = quotes.get_by_id(1)
+    saved["doorGroups"][0]["items"][0]["unitPrice"] = 999
+    quotes.update(1, saved)
+    assert "删除或修改" in send("check", "上次总价多少钱").json()["reply"]
+    assert len(quotes.get_all()) == 1
+
+
+def test_agent_lookup_and_per_customer_comparison(preview, setup):
+    send, _, _, model = preview
+    add_single_door(send, model)
+    tool_reply(model, "compare", target={"customer": "张老板"}, other={"customer": "王老板"})
+    reply = send("compare", "张老板和王老板的单子有什么区别").json()["reply"]
+    assert "门框总宽：① 1800 / ② 870" in reply
+    assert "王老板" in send("original", "查看草稿").json()["reply"]
+    payload = {"fields": {}, "lookup": ["ys", "dw", "unknown"], "questions": [],
+               "tool": {"name": "lookup", "target": {"customer": "张老板"}}}
+    model.return_value = {"choices": [{"message": {"content": json.dumps(payload)}}]}
+    reply = send("lookup", "查一下张老板的门什么颜色，多宽").json()["reply"]
+    assert "杭州张老板" in reply and "颜色：2号色" in reply and "门框总宽：1800" in reply and "unknown" not in reply
+    assert len(setup[0].get(PATH + "/drafts").json()["items"]) == 2
+
+
+def test_agent_ambiguous_suffix_and_rebinding(preview, quotes, setup):
+    send, _, _, model = preview
+    send("offer", "单价1000")
+    send("approve", "确认报价")
+    add_single_door(send, model, "宁波张老板")
+    tool_reply(model, "price", target={"customer": "张老板"}, unitPrice=1200)
+    reply = send("multi", "张老板那扇按1200重新算").json()["reply"]
+    assert "多份" in reply and "杭州张老板" in reply and "宁波张老板" in reply
+    client, user, *_ = setup
+    wx.unbind(user)
+    send("rebind", client.post(PATH + "/code").json()["command"])
+    tool_reply(model, "quote_count")
+    assert "0 份" in send("count", "今天我做了几份报价").json()["reply"]
+    tool_reply(model, "quote_image", target={"customer": "张老板"})
+    assert "未找到" in send("bad", "张老板的价格表再发我").json()["reply"]
+    assert len(quotes.get_all()) == 1
+
+
 def test_quote_confirmation_matches_preview_and_never_saves_twice(preview, quotes, monkeypatch):
     import main
     send, render, _, model = preview

@@ -141,6 +141,8 @@ def review_result(content, source, image_count=0, *, weixin=False):
         fields.append({**back, "key": key, "label": FIELDS[key], "value": False})
     reply = raw.get("reply")
     result = {"fields": fields, "questions": questions, "reply": reply.strip()[:300] if isinstance(reply, str) else ""}
+    if weixin and not image_count and "tool" in raw:
+        result["tool"] = raw["tool"] if not raw["fields"] and not raw.get("questions") else None
     if weixin and raw.get("orderIntent") in ("new", "update", "clarify"):
         result["orderIntent"] = raw["orderIntent"]
     if weixin and not image_count and not raw["fields"] and not raw.get("questions") and not questions:
@@ -207,6 +209,9 @@ reply 用简短中文陈述本轮，不要提问，不要宣称已填表或保�
 修改订单参数不是改图；没有明确指向图片时不要返回 edit。
 此时 fields 为 {}、questions 为 []。不能替用户确认付费。否定、取消、假设、引用、仅表示同意、
 询问用法、含改动或新增参数、意图不清时省略 drawing。不能从历史消息推断本轮要出图。"""
+        if not body.images:
+            from weixin_agent import PROMPT
+            prompt += PROMPT
     message = {"context": body.context, "text": body.text}
     if not body.images:
         return await _extract(config, prompt, json.dumps(message, ensure_ascii=False), body, weixin)
