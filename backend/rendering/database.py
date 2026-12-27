@@ -78,6 +78,7 @@ class RenderDatabase:
         self.assets = JsonTable(ASSETS_FILE, [])
         self.tasks = JsonTable(TASKS_FILE, [])
         self.answers = JsonTable(os.path.join(RENDER_DB_DIR, "answers.json"), {})
+        self.conversations = JsonTable(os.path.join(RENDER_DB_DIR, "conversations.json"), {})
         self.line_art_extractions = JsonTable(LINE_ART_EXTRACTIONS_FILE, [])
         self.segmentations = JsonTable(SEGMENTATIONS_FILE, [])
         self._ensure_default_config()
@@ -204,6 +205,52 @@ class RenderDatabase:
             return False
 
         return self.assets.update(mutate)
+
+    def conversation_history(self, uid: str, key: str = ""):
+        # Drawings are shared by the ERP, but questions and sidebar changes
+        # belong to one user. Deleting a conversation never deletes a drawing.
+        prefs = self.conversations.load().get(uid, {})
+        groups = {}
+        for records, kind in ((self.tasks.load(), "tasks"), (self.answers.load().get(uid, []), "answers")):
+            for record in records:
+                thread = (record.get("chat") or {}).get("threadId") or record.get("threadId") or record["id"]
+                if (key and thread != key) or prefs.get(thread, {}).get("deleted"):
+                    continue
+                groups.setdefault(thread, {"tasks": [], "answers": []})[kind].append(record)
+        if key:
+            turns = groups.get(key)
+            if turns:
+                turns["tasks"] = [_task_defaults(t) for t in turns["tasks"]]
+            return turns
+        summaries = []
+        for thread, turns in groups.items():
+            rows = sorted(turns["tasks"] + turns["answers"], key=lambda item: item["createdAt"])
+            first = rows[0]
+            image_task = next((r for r in reversed(rows) if "question" not in r), {})
+            images = image_task.get("images") or []
+            title = (first.get("chat") or {}).get("message") or first.get("question") or first.get("prompt")
+            summaries.append({
+                "id": thread, "title": (title or "历史效果图")[:100],
+                "updatedAt": rows[-1]["createdAt"], "count": len(rows),
+                "src": images[0]["src"] if images else "", "status": image_task.get("status", ""),
+                **prefs.get(thread, {}),
+            })
+        return sorted(summaries, key=lambda item: item["updatedAt"], reverse=True)
+
+    def change_conversation(self, uid: str, key: str, patch: dict):
+        if not self.conversation_history(uid, key):
+            return None
+
+        def mutate(users):
+            prefs = users.setdefault(uid, {}).setdefault(key, {})
+            if prefs.get("deleted"):
+                return None
+            if patch.get("deleted"):
+                prefs.clear()
+            prefs.update(patch)
+            return prefs
+
+        return self.conversations.update(mutate)
 
     def list_answers(self, uid: str, thread_id: str = "") -> list[dict]:
         records = self.answers.load().get(uid, [])

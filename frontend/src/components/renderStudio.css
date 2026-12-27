@@ -1,0 +1,55 @@
+dialog.rs[open] {display:flex;flex-direction:column;gap:14px;position:fixed;inset:0;margin:0;width:100%;height:100dvh;max-width:none;max-height:none;border:none;background:transparent;color:#24242b;padding:12px;overflow:hidden;font-size:13px;}
+dialog.rs::backdrop {background:#fbfafbd9;backdrop-filter:blur(14px);}
+.rs .rs-top,.rs .rs-body,.rs .rs-tools,.rs .rs-controls,.rs .rs-prompt,.rs .rs-modal section>div {display:flex;align-items:center;gap:6px;}
+.rs .rs-top {flex:none;}
+.rs .rs-top button,.rs .rs-top select,.rs .rs-tools,.rs .rs-prompt,.rs .rs-controls,.rs .rs-notes,.rs .rs-modal section {
+  box-shadow:0 2px 14px #1515210c;background:#fff;border:1px solid #2626351a;border-radius:12px;
+}
+.rs .rs-top button,.rs .rs-top select {padding:0 12px;height:36px;min-width:36px;max-width:140px;border-radius:22px;font-size:13px;}
+.rs .rs-top button:not(:has(span)) {padding:0;}
+.rs button {border-radius:7px;white-space:nowrap;color:inherit;flex:none;min-width:32px;min-height:32px;}
+.rs button:hover:not(:disabled) {background:#eeeef1;}
+.rs .rs-body {flex:1;min-height:0;align-items:stretch;gap:12px;}
+.rs .rs-rail {display:flex;flex:none;flex-direction:column;gap:8px;overflow:auto;scrollbar-width:none;}
+.rs .rs-rail button {width:54px;height:54px;border:2px solid transparent;padding:2px;}
+.rs .rs-rail button[aria-pressed=true] {border-color:#333338;background:white;}
+.rs .rs-rail img {width:100%;height:100%;object-fit:contain;border-radius:4px;background:white;}
+.rs .rs-stage {flex:1;display:flex;min-width:0;min-height:0;overflow:auto;padding:8px;overscroll-behavior:none;}
+.rs .rs-image {position:relative;flex:none;margin:auto;overflow:hidden;box-shadow:0 2px 12px #12121819;border-radius:6px;background:white;}
+.rs .rs-image img {display:block;width:100%;height:100%;max-width:none;object-fit:contain;}
+.rs .rs-image canvas {position:absolute;inset:0;width:100%;height:100%;touch-action:none;opacity:.54;}
+.rs .rs-dock {display:flex;align-items:center;flex-direction:column;gap:10px;flex:none;max-height:48dvh;overflow:auto;padding:4px 0;}
+.rs .rs-tools,.rs .rs-controls,.rs .rs-notes {max-width:100%;padding:4px;gap:2px;overflow:auto;flex-shrink:0;}
+.rs .rs-tools i {width:1px;flex:none;height:16px;margin:0 3px;background:#dedee2;}
+.rs .rs-controls {gap:12px;padding:4px 10px;}
+.rs .rs-controls input[type=range] {max-width:95px;}
+.rs .rs-controls input[type=color] {width:28px;height:26px;}
+.rs .rs-notes {max-height:84px;width:min(690px,100%);}
+.rs .rs-notes label {display:flex;gap:8px;align-items:center;padding:3px 10px;}
+.rs .rs-notes input {flex:1;padding:4px;}
+.rs .rs-prompt {width:min(690px,100%);border-radius:20px;gap:6px;padding:12px 14px 10px;flex-wrap:wrap;flex:none;}
+.rs .rs-prompt textarea {flex-basis:100%;resize:none;background:transparent;font:inherit;font-size:15px;line-height:1.5;border:none;outline:none;}
+.rs .rs-prompt small {flex:1;}
+.rs .rs-prompt button {border-radius:50%;color:white;background:#1764c4;}
+.rs .rs-prompt button:hover:not(:disabled) {background:#124c97;}
+.rs p {text-align:center;overflow-wrap:anywhere;color:#9c341d;}
+.rs .rs-modal {display:grid;place-items:center;position:absolute;inset:0;background:#16161b52;}
+.rs .rs-modal section {width:min(340px,94%);display:grid;gap:12px;padding:18px;}
+.rs .rs-modal canvas {max-height:44dvh;max-width:100%;margin:auto;background:repeating-conic-gradient(#ddd 0% 25%,#fff 0% 50%) 0/16px 16px;}
+.rs .rs-modal label {display:flex;gap:8px;align-items:center;}
+.rs .rs-modal input {max-width:124px;padding:6px;border:1px solid #ddd;}
+.rs .rs-modal section>div {justify-content:flex-end;}
+.rs .rs-modal button:last-child {background:#1764c4;color:white;}
+@media(max-width:840px) {
+  dialog.rs[open] {gap:6px;padding:6px;}
+  .rs .rs-top span,.rs .rs-tools span {display:none;}
+  .rs .rs-top button,.rs .rs-top select {font-size:12px;max-width:86px;padding:0 6px;min-width:30px;height:32px;}
+  .rs .rs-body {flex-direction:column;gap:4px;}
+  .rs .rs-rail {flex-direction:row;}
+  .rs .rs-rail button {height:42px;width:42px;}
+  .rs .rs-tools {justify-content:center;flex-wrap:wrap;gap:1px;}
+  .rs .rs-tools button {padding:4px;}
+  .rs .rs-dock {gap:4px;}
+  .rs .rs-prompt {padding:8px 12px;}
+  .rs .rs-prompt textarea {height:32px;}
+}

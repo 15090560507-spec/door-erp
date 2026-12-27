@@ -54,6 +54,18 @@ openclaw channels status
 
 检查 message_received、before_dispatch 和 before_agent_reply 都已注册。遇到权限警告或钩子缺失先停下排查，不要放开全局权限。后续更新时重新准备文件并重启网关即可。撤回插件：`openclaw plugins disable door-weixin` 后重启网关。停用服务端接收还需撤销 .env 的 WEIXIN_INTAKE_TOKEN 并重建 backend；不要删除正式订单数据。
 
+## 增加同事（每人一个微信、一个 ERP 账号）
+
+已有接单助手正常运行时，不用重装插件，也不用解绑原微信。以下只用于同一公司内获准使用该网关的同事，不要公开二维码。
+
+1. 超级管理员在 ERP「任务总览 → 管理设置 → 账号管理」给同事创建独立的录入员账号。已有录入员或绘图员账号可以直接用。
+2. 管理员登录**运行现有网关的服务器**，用 `sudo -iu doorbot` 切换到实际运行网关的用户。执行 `openclaw config get session.dmScope`，应为 `per-account-channel-peer`。如果不一致，先核对网关配置，按官方文档设置会话隔离后再接入。
+3. 运行 `openclaw channels login --channel openclaw-weixin`。让**新同事本人**用手机微信扫一扫，扫描本次终端显示的二维码并按手机提示确认。每人重新运行一次命令。二维码是微信渠道授权，不是 ERP 绑定码。不要把二维码、验证码或登录凭据发到群里。
+4. 用 `openclaw channels status` 检查新旧账号。若新账号未启动，待在途任务结束后执行 `openclaw gateway restart`，再查状态（重启会短暂影响其他人）。同事在自己的微信里私聊 ClawBot，单独发「接单状态」。若收到配对要求，管理员用 `openclaw pairing list openclaw-weixin` 核对人和码，只对已确认的同事执行 `openclaw pairing approve openclaw-weixin <配对码>`，再发「接单状态」。
+5. 收到下方验收步骤中的正确回复后，同事用**自己的 ERP 账号**生成绑定码，在自己的助手私聊中完成绑定，再发「查询绑定」核对姓名与账号。一个私聊只能绑定一个 ERP 账号，一个 ERP 账号也只能绑定一个私聊。各自的微信草稿按账号隔离，正式任务仍按 ERP 原有权限处理。
+
+[腾讯微信渠道插件：多账号](https://github.com/Tencent/openclaw-weixin/blob/main/README.zh_CN.md#多账号) · [OpenClaw：登录与配对](https://docs.openclaw.ai/zh-CN/channels/wechat)
+
 ## 3. 验收
 
 1. 在自己的微信 ClawBot **单独**发送“接单状态”。应收到“西州 ERP 接单服务已连接，表单规则可用。”未出现时不要发送绑定码或客户信息。

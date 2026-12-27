@@ -3,6 +3,7 @@ import { api } from "./api";
 export { RENDER_CATEGORIES } from "./renderAssetCategories";
 export type RenderMode = "quick" | "precise";
 export type RenderReferenceRole = "panel" | "trim" | "frame" | "glass" | "hardware";
+export type RenderReferenceUse = "component" | "texture" | "color" | "door-texture" | "door-color";
 
 export interface RenderReferenceBinding {
   reuseIds?: string[];
@@ -96,7 +97,8 @@ export interface RenderGeometryManifest {
 }
 
 export interface RenderTask {
-  chat?: { threadId: string; parentId: string; imageIndex: number; message: string; references?: string[] } | null;
+  chat?: { threadId: string; parentId: string; imageIndex: number; message: string; references?: string[];
+    referenceUses?: Record<string, RenderReferenceUse> } | null;
   id: string;
   status: "pending" | "running" | "completed" | "failed" | string;
   modelConfigId: string;
@@ -287,8 +289,30 @@ export async function askRenderQuestion(input: {
   }
 }
 
+export type RenderConversation = {
+  id: string; title: string; name?: string; pinned?: boolean; updatedAt: string;
+  count: number; src: string; status: string;
+};
+
+export async function listRenderConversations(signal: AbortSignal) {
+  const {data} = await api.get<{history: RenderConversation[]}>("/render/conversations", {signal});
+  return data.history || [];
+}
+
+export async function getRenderConversation(id: string) {
+  const {data} = await api.get<{tasks:RenderTask[]; answers:RenderAnswer[]}>("/render/conversations/"+encodeURIComponent(id));
+  return data;
+}
+
+export async function changeRenderConversation(id: string, patch: {name?:string; pinned?:boolean} | null) {
+  const path = "/render/conversations/"+encodeURIComponent(id);
+  if (patch) await api.patch(path,patch);
+  else await api.delete(path);
+}
+
 export async function createRenderTask(input: {
-  chat?: { parentId: string; imageIndex: number; referenceOrder: string[]; threadId?: string };
+  editMask?: Blob;
+  chat?: { parentId: string; imageIndex: number; referenceOrder: string[]; referenceUses: RenderReferenceUse[]; threadId?: string };
   modelConfigId: string;
   prompt: string;
   size: string;
@@ -317,6 +341,8 @@ export async function createRenderTask(input: {
     formData.append("parentTaskId", input.chat.parentId);
     formData.append("parentImageIndex", String(input.chat.imageIndex));
     formData.append("referenceOrder", JSON.stringify(input.chat.referenceOrder));
+    formData.append("referenceUses", JSON.stringify(input.chat.referenceUses));
+    if (input.editMask) formData.append("editMask",input.editMask,"selection.png");
   }
   formData.append("selectedAssetIds", JSON.stringify(input.selectedAssetIds || []));
   formData.append("renderMode", input.renderMode || "quick");

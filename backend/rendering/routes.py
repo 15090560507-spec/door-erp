@@ -5,6 +5,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, StrictBool
 
 from .database import render_db
 from .answers import ask
@@ -113,6 +114,48 @@ def delete_asset(asset_id: str, current_user: dict = Depends(get_current_user)):
     return {"ok": True}
 
 
+class ConversationChange(BaseModel):
+    name: str | None = None
+    pinned: StrictBool | None = None
+
+
+@render_router.get("/api/render/conversations")
+def conversations(current_user: dict = Depends(get_current_user)):
+    return {"history": render_db.conversation_history(current_user["uid"])}
+
+
+@render_router.get("/api/render/conversations/{key}")
+def get_conversation(key: str, current_user: dict = Depends(get_current_user)):
+    result = render_db.conversation_history(current_user["uid"], key)
+    if not result:
+        raise HTTPException(404, "对话已不存在")
+    return result
+
+
+@render_router.patch("/api/render/conversations/{key}")
+def edit_conversation(key: str, data: ConversationChange, current_user: dict = Depends(get_current_user)):
+    patch = {}
+    if data.name is not None:
+        name = " ".join(data.name.split())
+        if not 1 <= len(name) <= 80:
+            raise HTTPException(400, "对话名称须为 1 至 80 字")
+        patch["name"] = name
+    if data.pinned is not None:
+        patch["pinned"] = data.pinned
+    if not patch:
+        raise HTTPException(400, "请选择要修改的内容")
+    if not render_db.change_conversation(current_user["uid"], key, patch):
+        raise HTTPException(404, "对话已不存在")
+    return {"ok": True}
+
+
+@render_router.delete("/api/render/conversations/{key}")
+def delete_conversation(key: str, current_user: dict = Depends(get_current_user)):
+    if not render_db.change_conversation(current_user["uid"], key, {"deleted": True}):
+        raise HTTPException(404, "对话已不存在")
+    return {"ok": True}
+
+
 @render_router.get("/api/render/answers")
 def list_answers(current_user: dict = Depends(get_current_user)):
     return {"answers": render_db.list_answers(current_user["uid"])}
@@ -138,6 +181,8 @@ async def create_render_task(
     parentTaskId: str = Form(""),
     parentImageIndex: int = Form(-1),
     referenceOrder: str = Form("[]"),
+    referenceUses: str = Form("[]"),
+    editMask: UploadFile | None = File(None),
     styleReference: UploadFile | None = File(None),
     tempAssets: list[UploadFile] | None = File(None),
     modelConfigId: str = Form(...),
@@ -190,6 +235,8 @@ async def create_render_task(
             parent_id=parentTaskId,
             parent_index=parentImageIndex,
             reference_order=_parse_string_list(referenceOrder),
+            reference_uses=_parse_string_list(referenceUses),
+            edit_mask=editMask,
         )
         executor = execute_precise_render_task if task.get("renderMode") == "precise" else execute_render_task
         background_tasks.add_task(executor, task["id"], provider_request)

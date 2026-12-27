@@ -91,7 +91,7 @@ function buildRenderPrompt(prompt: string, guidance: string) {
 }
 
 export default function RenderPage() {
-  const [dialog, setDialog] = useState<"source" | "advanced" | null>(null);
+  const [dialog, setDialog] = useState<"source" | "advanced" | "model" | null>(null);
   const [configs, setConfigs] = useState<RenderModelConfig[]>([]);
   const [selectedConfigId, setSelectedConfigId] = useState("");
   const [assets, setAssets] = useState<RenderAsset[]>([]);
@@ -146,15 +146,9 @@ export default function RenderPage() {
 
     const initialize = async () => {
       try {
-        const [nextConfigs, nextTasks, drawings] = await Promise.all([
-          listRenderModelConfigs(false, controller.signal),
-          listRenderTasks(TASK_LIST_LIMIT, controller.signal),
-          getTasks({ limit: 100, offset: 0 }, controller.signal),
-        ]);
+        const nextConfigs = await listRenderModelConfigs(false, controller.signal);
         if (cancelled) return;
         setConfigs(nextConfigs);
-        setTasks(nextTasks);
-        setDrawingTasks(drawings.tasks || []);
         const defaultConfig = pickDefaultConfig(nextConfigs);
         setSelectedConfigId(defaultConfig?.id || "");
         const linkedId = new URLSearchParams(location.search).get("taskId");
@@ -173,16 +167,6 @@ export default function RenderPage() {
             if (!cancelled) setLineArtBusy(false);
           }
         }
-        try {
-          const initialAssets = await listRenderAssets({ category: "门扇款式", limit: ASSET_PAGE_SIZE }, controller.signal);
-          if (cancelled || assetRequestId.current !== 0) return;
-          setAssets(current => Array.from(new Map([...current, ...initialAssets].map(asset => [asset.id, asset])).values()));
-          setKnownAssets(current => ({ ...current, ...Object.fromEntries(initialAssets.map(asset => [asset.id, asset])) }));
-          setAssetOffset(initialAssets.length);
-          setAssetHasMore(initialAssets.length === ASSET_PAGE_SIZE);
-        } catch {
-          if (!cancelled) setMessage("素材库暂时无法加载，请重新选择分类重试");
-        }
       } catch (error) {
         if (cancelled || controller.signal.aborted) return;
         setMessage(`效果渲染数据加载失败：${(error as Error).message || "请检查网络连接"}`);
@@ -195,6 +179,27 @@ export default function RenderPage() {
       controller.abort();
     };
   }, []);
+
+  useEffect(()=>{
+    if (dialog !== "source" && dialog !== "advanced") return;
+    const controller = new AbortController();
+    const signal = controller.signal;
+    const fail = () => { if (!signal.aborted) setMessage("工具数据加载失败，请重试"); };
+    getTasks({limit:100,offset:0},signal).then(({tasks:items})=>{
+      if (!signal.aborted) setDrawingTasks(old=>Array.from(new Map([...old, ...(items||[])].map(t=>[t.id,t])).values()));
+    }).catch(fail);
+    if (dialog === "advanced") {
+      listRenderTasks(TASK_LIST_LIMIT,signal).then(items=>{if (!signal.aborted) setTasks(items);}).catch(fail);
+      if (!assetRequestId.current) listRenderAssets({category:"门扇款式",limit:ASSET_PAGE_SIZE},signal).then(items=>{
+        if (signal.aborted || assetRequestId.current) return;
+        setAssets(items);
+        setKnownAssets(old=>({...old,...Object.fromEntries(items.map(a=>[a.id,a]))}));
+        setAssetOffset(items.length);
+        setAssetHasMore(items.length===ASSET_PAGE_SIZE);
+      }).catch(fail);
+    }
+    return ()=>controller.abort();
+  },[dialog]);
 
   async function refreshAll() {
     const [nextConfigs, nextTasks] = await Promise.all([
@@ -724,7 +729,6 @@ export default function RenderPage() {
     <div className="render-workspace">
       <RenderChat
         dialog={dialog} configs={configs} configId={selectedConfigId} selectConfig={setSelectedConfigId}
-        tasks={tasks} setTasks={setTasks} preview={(src,title) => setPreviewImage({ src, title })}
         open={(target, source) => {
           setMessage("");
           if (source && source !== lineArtSource) { setLineArtSource(source); setLineArtExtraction(null); }
@@ -802,13 +806,13 @@ export default function RenderPage() {
       )}
 
       {dialog && <div className="rc-overlay" onMouseDown={e => { if (e.target === e.currentTarget && !lineArtBusy) setDialog(null); }}>
-      <div role="dialog" aria-modal="true" className="rc-options space-y-4" aria-label="渲染设置">
+      <div role="dialog" aria-modal="true" className="rc-options space-y-4" style={dialog==="model"?{maxWidth:460}:undefined} aria-label="渲染设置">
         <div className="rc-options-title">
-          <strong>{dialog === "source" ? "结构线稿" : "专业工具与历史记录"}</strong>
+          <strong>{dialog === "source" ? "结构线稿" : dialog==="model"?"渲染设置":"旧版专业工具"}</strong>
           <button type="button" disabled={lineArtBusy} aria-label="关闭设置" onClick={() => setDialog(null)}><X size={19}/></button>
         </div>
         {message && <p role="status" className="text-sm break-all text-blue-700">{message}</p>}
-        {dialog === "advanced" && <label className="flex items-center gap-3 text-sm">
+        {dialog !== "source" && <label className="flex items-center gap-3 text-sm">
           图片模型
           <select className="min-w-0 flex-1 rounded-lg border border-[#E5E5EA] bg-white px-3 py-2"
             value={selectedConfigId} onChange={event=>setSelectedConfigId(event.target.value)}>
@@ -817,7 +821,10 @@ export default function RenderPage() {
               .map(c=><option key={c.id} value={c.id} disabled={!c.hasApiKey}>{c.name || c.model}{!c.hasApiKey && "（缺少密钥）"}</option>)}
           </select>
         </label>}
-      <section aria-label="图纸上传" tabIndex={0} onPaste={pasteSourceImage} className="rounded-lg border border-[#E5E5EA]/60 bg-white p-4 outline-none focus-within:border-[#007AFF]/40">
+      {dialog==="model" ? <div className="flex items-center justify-between">
+        <button type="button" className="ui-button" onClick={()=>setDialog("advanced")}>旧版专业工具</button>
+        <button type="button" className="ui-button ui-button--primary" onClick={()=>setDialog(null)}>完成</button>
+      </div> : <section aria-label="图纸上传" tabIndex={0} onPaste={pasteSourceImage} className="rounded-lg border border-[#E5E5EA]/60 bg-white p-4 outline-none focus-within:border-[#007AFF]/40">
         <div className="mb-3 flex flex-wrap items-center gap-2">
           <div className="mr-2">
             <h2 className="text-[15px] font-semibold text-[#1C1C1E]">图纸 / 线稿 *</h2>
@@ -880,7 +887,7 @@ export default function RenderPage() {
             </div>
           </div>
         )}
-      </section>
+      </section>}
       {dialog === "source" && <button className="ui-button ui-button--primary" disabled={lineArtBusy || !(lineArtSource === "direct" ? lineArt : lineArtExtraction)} onClick={() => {setMessage(""); setDialog(null);}}>使用线稿</button>}
       {dialog === "advanced" && <>
       <section

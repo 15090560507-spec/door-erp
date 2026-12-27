@@ -3,11 +3,12 @@ import copy
 import logging
 import os
 import urllib.request
+from io import BytesIO
 from typing import Iterable
 
 import numpy as np
 from fastapi import HTTPException, UploadFile
-from PIL import Image
+from PIL import Image, ImageOps
 from psd_tools.constants import Compression
 
 from .database import render_db
@@ -177,6 +178,8 @@ async def create_render_task_request(
     parent_id: str = "",
     parent_index: int = -1,
     reference_order: list[str] | None = None,
+    reference_uses: list[str] | None = None,
+    edit_mask: UploadFile | None = None,
     thread_id: str = "",
 ) -> tuple[dict, RenderProviderRequest]:
     config = render_db.get_model_config(model_config_id, include_secret=True)
@@ -216,6 +219,11 @@ async def create_render_task_request(
         line_info = await save_upload_info(line_art, "line_art", "temp")
     else:
         raise HTTPException(400, "请先选择结构线稿")
+    mask_info = None
+    if edit_mask:
+        if not chat or (parent and not previous):
+            raise HTTPException(400, "请先选择要局部修改的图片版本")
+        mask_info = await _save_edit_mask(edit_mask, (previous or line_info)["filePath"])
     style_info = await save_upload_info(style_reference, "style_reference", "temp") if style_reference else None
     dxf_info = next((f for f in parent["files"] if f.get("role") == "source_dxf"), None) if parent else None
     if source_dxf:
@@ -317,16 +325,40 @@ async def create_render_task_request(
         if reference_order and (len(reference_order) != len(ordered_refs) or set(reference_order) != set(ordered_refs)):
             raise HTTPException(400, "参考图顺序已变化，请检查后重新提交")
         references = [ordered_refs[k] for k in reference_order] if reference_order else list(ordered_refs.values())
+        if reference_uses and (
+            not reference_order or len(reference_uses) != len(references)
+            or any(use not in {"component", "texture", "color", "door-texture", "door-color"} for use in reference_uses)
+        ):
+            raise HTTPException(400, "参考图用途与图片不匹配，请检查后重新提交")
+        uses = {}
+        prior_uses = ((parent or {}).get("chat") or {}).get("referenceUses") or {}
         chat_info = {"message": prompt.strip(), "parentId": parent_id, "imageIndex": parent_index,
                      "references": [r.get("assetId") or r["id"] for r in references],
+                     "referenceUses": uses,
                      "threadId": ((parent.get("chat") or {}).get("threadId") or parent_id) if parent else thread_id}
         labels = ["图1：结构线稿，门框覆盖门扇线条，保持门框、分区、比例与开向。"]
         if previous:
             labels.append("图2：用户选中的上一版效果。只修改本轮要求的部分，其他外观和构图保持不变。")
-        for ref in references:
-            label = {"panel": "门扇", "frame": "门框", "trim": "门套", "glass": "玻璃", "hardware": "五金"}[ref["targetRole"]]
-            name = ref.get("name") or ref["originalName"]
-            labels.append(f"图{len(labels)+1}：{ref['category']}「{name}」，只参考{label}区域。")
+        for i, ref in enumerate(references):
+            # Keep the use attached to a stable asset/file id, not a picture number:
+            # the previous result can occupy picture 2 on the next turn.
+            key = ref.get("assetId") or ref["id"]
+            default = {"颜色": "color", "纹理": "texture"}.get(ref.get("category"), "component")
+            if default != "component" and ref["targetRole"] == "panel":
+                default = "door-" + default
+            use = reference_uses[i] if reference_uses else prior_uses.get(key, default)
+            uses[key] = use
+            if ref["role"] == "component_reference" and use != "component":
+                ref["category"] = "纹理" if use.endswith("texture") else "颜色"
+            labels.append(_chat_reference_label(len(labels) + 1, ref, use))
+        if mask_info:
+            base_number = 2 if previous else 1
+            if not previous:
+                labels[0] = "图1：需要局部修改的原图，保留原图构图和全部未选中的细节。"
+            labels.append(
+                f"图{len(labels)+1}：图{base_number}的精确选区蒙版，白色为可编辑范围，黑色必须原样保留。"
+                f"以图{base_number}为底图，仅修改白色区域内的指定内容。返回完整原构图，不缩放、不移动，不输出蒙版。"
+            )
         effective_prompt = "\n".join(labels) + "\n本轮要求：" + effective_prompt
         if count == 2:
             effective_prompt += (
@@ -342,7 +374,7 @@ async def create_render_task_request(
         "chat": chat_info,
         "count": output_count,
         "selectedAssetIds": selected_asset_ids,
-        "files": [line_info] + ([dxf_info] if dxf_info else []) + ([style_info] if style_info else []) + temp_infos + bound_upload_infos,
+        "files": [line_info] + ([dxf_info] if dxf_info else []) + ([style_info] if style_info else []) + temp_infos + bound_upload_infos + ([mask_info] if mask_info else []),
         "renderMode": normalized_mode,
         "sourceType": source_type if source_type in {"task", "dxf", "image"} else "image",
         "sourceSide": source_side if source_side in {"front", "back"} else "front",
@@ -360,8 +392,27 @@ async def create_render_task_request(
         assets=references if chat else library_assets,
         temp_assets=[] if chat else bound_upload_infos + temp_infos,
         labeled_prompt=chat,
+        edit_mask=mask_info,
     )
     return task, provider_request
+
+
+def _chat_reference_label(number: int, ref: dict, use: str) -> str:
+    role = ref["targetRole"]
+    name = ref.get("name") or ref["originalName"]
+    part = {"panel": "门扇", "frame": "门框", "trim": "门套", "glass": "玻璃", "hardware": "五金"}[role]
+    target = "整门金属面（门扇、门框和门套，不含五金和玻璃）" if use.startswith("door-") else part
+    if use in {"texture", "door-texture"}:
+        return (f"图{number}：纹理「{name}」，仅将表面纹路、走向和质感应用于{target}。"
+                "不取样板颜色、形状或款式，不改变原有分格、压纹和结构。")
+    if use in {"color", "door-color"}:
+        return f"图{number}：颜色「{name}」，仅将色调和明暗应用于{target}，不采用其纹理、款式或结构。"
+    if role == "panel":
+        return (f"图{number}：门扇款式「{name}」，只将门扇的造型和装饰细节用于图1的门扇。"
+                "分格、尺寸和比例服从图1，不复制门框、五金或背景。颜色和纹理以专用样板为准。")
+    category = ref.get("category")
+    label = category if role == "hardware" and category in {"花件", "拉手", "合页", "锁具"} else part
+    return f"图{number}：{label}「{name}」，只参考{label}的款式，保持图1的位置、比例和其他部件不变。"
 
 
 def _normalize_reference_bindings(raw: dict | None, legacy_asset_ids: list[str]) -> dict:
@@ -401,11 +452,48 @@ def _role_label(role: str) -> str:
     }.get(role, "其他")
 
 
+def _png(image: Image.Image) -> bytes:
+    buf = BytesIO()
+    image.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+async def _save_edit_mask(upload: UploadFile, original: str) -> dict:
+    data = await upload.read(8 * 1024 * 1024 + 1)
+    if len(data) > 8 * 1024 * 1024:
+        raise HTTPException(413, "选区过大，请缩小图片后重试")
+    try:
+        with Image.open(BytesIO(data), formats=["PNG"]) as image, Image.open(original) as base:
+            if (image.width * image.height > 20_000_000 or base.width * base.height > 20_000_000
+                    or image.size != ImageOps.exif_transpose(base).size):
+                raise HTTPException(400, "选区与原图尺寸不一致或图片过大，请重新选择")
+            mask = image.convert("L")
+            if not mask.getbbox():
+                raise HTTPException(400, "选区为空，请重新涂选")
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise HTTPException(400, "无法读取选区或原图") from exc
+    saved = save_bytes(_png(mask), "selection.png", "temp")
+    return {**saved, "id": saved["fileId"], "role": "edit_mask", "mimeType": "image/png"}
+
+
+def _apply_selection(data: bytes, request: RenderProviderRequest | None) -> bytes:
+    if not request or not request.edit_mask:
+        return data
+    # Recompose in original pixel coordinates even for multi-image providers
+    # that interpret the supplied mask only as visual guidance.
+    source = request.style_reference or request.line_art
+    with Image.open(source["filePath"]) as base, Image.open(request.edit_mask["filePath"]) as mask, \
+            Image.open(BytesIO(data)) as output:
+        original = ImageOps.exif_transpose(base).convert("RGBA")
+        edited = ImageOps.exif_transpose(output).convert("RGBA").resize(original.size, Image.Resampling.LANCZOS)
+        return _png(Image.composite(edited, original, mask))
+
+
 def execute_render_task(task_id: str, provider_request: RenderProviderRequest) -> dict | None:
     render_db.update_task(task_id, {"status": "running", "startedAt": utc_now_iso()})
     try:
         response = get_provider(provider_request.config.get("provider")).render(provider_request)
-        images = _persist_results(task_id, response.get("images", []), provider_request.count)
+        images = _persist_results(task_id, response.get("images", []), provider_request.count, provider_request)
         if not images:
             raise ProviderError("模型未返回效果图，请检查模型和参考图")
         return render_db.update_task(task_id, {
@@ -762,7 +850,8 @@ def _decode_dxf(content: bytes) -> str:
         return content.decode("gb18030", errors="ignore")
 
 
-def _persist_results(task_id: str, images: list[dict], count: int = OUTPUT_IMAGE_COUNT) -> list[dict]:
+def _persist_results(task_id: str, images: list[dict], count: int = OUTPUT_IMAGE_COUNT,
+                     request: RenderProviderRequest | None = None) -> list[dict]:
     results = []
     for index, image in enumerate((images or [])[:count]):
         image_type = image.get("type")
@@ -770,16 +859,18 @@ def _persist_results(task_id: str, images: list[dict], count: int = OUTPUT_IMAGE
         file_path = ""
         if image_type == "b64_json" and src:
             raw = src.split(",", 1)[1] if "," in src else src
-            saved = save_bytes(base64.b64decode(raw), f"{task_id}_{index + 1}.png", "results")
+            saved = save_bytes(_apply_selection(base64.b64decode(raw), request), f"{task_id}_{index + 1}.png", "results")
             src = saved["url"]
             file_path = saved["filePath"]
             image_type = "file"
         elif image_type == "url" and src:
-            saved = _try_save_remote_image(src, task_id, index)
+            saved = _try_save_remote_image(src, task_id, index, request)
             if saved:
                 src = saved["url"]
                 file_path = saved["filePath"]
                 image_type = "file"
+        if request and request.edit_mask and not file_path:
+            raise ProviderError("无法读取局部修改结果，原图未变动")
         results.append({"id": f"{task_id}-{index + 1}", "type": image_type or "url", "src": src, "filePath": file_path})
         if image.get("caption"):
             results[-1]["caption"] = image["caption"]
@@ -798,7 +889,7 @@ def file_response_path(path: str) -> str:
     return full_path
 
 
-def _try_save_remote_image(url: str, task_id: str, index: int) -> dict | None:
+def _try_save_remote_image(url: str, task_id: str, index: int, edit: RenderProviderRequest | None = None) -> dict | None:
     try:
         request = urllib.request.Request(url, headers={"User-Agent": "DoorERP-Render/1.0"})
         with urllib.request.urlopen(request, timeout=60) as response:
@@ -806,6 +897,8 @@ def _try_save_remote_image(url: str, task_id: str, index: int) -> dict | None:
             if not content_type.startswith("image/"):
                 return None
             data = response.read()
+        if edit and edit.edit_mask:
+            return save_bytes(_apply_selection(data, edit), f"{task_id}_{index + 1}.png", "results")
         ext = ".jpg" if "jpeg" in content_type or "jpg" in content_type else ".png"
         return save_bytes(data, f"{task_id}_{index + 1}{ext}", "results")
     except Exception:

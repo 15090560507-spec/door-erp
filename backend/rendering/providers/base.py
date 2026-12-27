@@ -18,6 +18,7 @@ class RenderProviderRequest:
     assets: list[dict]
     temp_assets: list[dict]
     labeled_prompt: bool = False
+    edit_mask: dict | None = None
 
     @property
     def all_references(self) -> list[dict]:
@@ -26,6 +27,8 @@ class RenderProviderRequest:
             refs.append(self.style_reference)
         refs.extend(self.assets)
         refs.extend(self.temp_assets)
+        if self.edit_mask:
+            refs.append(self.edit_mask)
         return refs
 
 

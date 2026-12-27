@@ -1,7 +1,9 @@
 import base64
 import json
+from io import BytesIO
 
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from auth import create_token
 from main import app
@@ -68,3 +70,110 @@ def test_chat_reuses_selected_version_and_only_selected_materials(monkeypatch, t
     data.update(parentImageIndex="0", referenceBindings=json.dumps({"panel":{"reuseIds":["unknown"]}}))
     assert client.post("/api/render/tasks", data=data).status_code == 409
     assert len(calls) == 2
+
+    # Temporary photos and swatches share the panel upload bucket, not the
+    # same purpose. Their actual numbering changes when editing a result.
+    data = {"chat":"true", "modelConfigId":"test", "prompt":"按所选素材生成门类效果图",
+            "referenceBindings":json.dumps({"panel":{"assetIds":[asset["id"]]}}),
+            "referenceOrder":json.dumps(["new:panel:0", "new:panel:1", "asset:"+asset["id"]]),
+            "referenceUses":json.dumps(["component", "door-texture", "door-color"])}
+    res = client.post("/api/render/tasks", data=data, files=[
+        ("lineArt", ("line.png", PNG, "image/png")),
+        ("panelReferences", ("door.png", PNG, "image/png")),
+        ("panelReferences", ("sample.png", PNG, "image/png")),
+    ])
+    assert res.status_code == 200, res.text
+    mixed = render_db.get_task(res.json()["task"]["id"])
+    style, texture = mixed["referenceBindings"]["panel"]["files"]
+    assert texture["category"] == "纹理"
+    assert mixed["chat"]["referenceUses"] == {
+        style["id"]: "component", texture["id"]: "door-texture", asset["id"]: "door-color"}
+    prompt = calls[-1].prompt
+    assert "图2：门扇款式「door.png」" in prompt and "分格、尺寸和比例服从图1" in prompt
+    assert "图3：纹理「sample.png」" in prompt and "不取样板颜色" in prompt
+    assert "图4：颜色「2.5号色」" in prompt and "不采用其纹理" in prompt
+    assert prompt.count("整门金属面（门扇、门框和门套，不含五金和玻璃）") == 2
+    data.update(parentTaskId=mixed["id"], parentImageIndex="0", prompt="再亮一点",
+                referenceBindings=json.dumps({"panel":{"reuseIds":[style["id"]],"assetIds":[asset["id"]]},
+                                              "frame":{"reuseIds":[texture["id"]]}}),
+                referenceOrder=json.dumps(["stored:"+style["id"],"stored:"+texture["id"],"asset:"+asset["id"]]),
+                referenceUses=json.dumps(["component","texture","door-color"]))
+    res = client.post("/api/render/tasks", data=data)
+    assert res.status_code == 200, res.text
+    assert "图3：门扇款式" in calls[-1].prompt
+    assert "图4：纹理「sample.png」，仅将表面纹路、走向和质感应用于门框" in calls[-1].prompt
+    assert "图5：颜色" in calls[-1].prompt
+    data["referenceUses"] = '["unknown"]'
+    assert client.post("/api/render/tasks", data=data).status_code == 400
+    assert len(calls) == 4
+
+
+def test_conversations_are_scoped_and_keep_shared_drawings(monkeypatch, tmp_path):
+    for name in ("tasks", "answers", "conversations"):
+        monkeypatch.setattr(getattr(render_db, name), "file_path", str(tmp_path / (name + ".json")))
+    client = TestClient(app, headers={"Authorization": f"Bearer {create_token('B')}"})
+    root = render_db.create_task({"prompt": "门框"})
+    key = root["id"]
+    render_db.create_task({"chat": {"threadId": key, "message": "加深"}})
+    render_db.save_answer("B", {"id": "q1", "threadId": key, "createdAt": "2030", "question": "提问"})
+    base = "/api/render/conversations"
+    url = base + "/" + key
+    assert client.get(base).json()["history"][0]["count"] == 3
+    assert client.patch(url, json={"name": " "}).status_code == 400
+    assert client.patch(url, json={"name": "样板房", "pinned": True}).status_code == 200
+    item = client.get(base).json()["history"][0]
+    assert item["name"] == "样板房" and item["pinned"]
+    assert len(client.get(url).json()["tasks"]) == 2
+    assert client.delete(url).status_code == 200
+    assert client.get(url).status_code == 404
+    assert client.get(base).json()["history"] == []
+    other = render_db.conversation_history("A")[0]
+    assert other["count"] == 2 and "name" not in other and "pinned" not in other
+    assert render_db.get_task(key)
+
+
+def test_edit_mask_only_changes_selected_pixels(monkeypatch, tmp_path):
+    client = TestClient(app, headers={"Authorization": f"Bearer {create_token('B')}"})
+    for name in ("RESULTS_DIR", "TEMP_DIR", "THUMB_DIR"):
+        monkeypatch.setattr(storage, name, str(tmp_path))
+    monkeypatch.setattr(render_db.tasks, "file_path", str(tmp_path / "tasks.json"))
+    monkeypatch.setattr(render_db, "get_model_config", lambda *a, **k: {
+        "enabled": True, "apiKey": "test", "apiType": "openai_images_edits", "id": "test"})
+    calls = []
+
+    def png(image):
+        buf = BytesIO()
+        image.save(buf, "PNG")
+        return buf.getvalue()
+
+    class MockImages:
+        def render(self, req):
+            calls.append(req)
+            data = png(Image.new("RGB", (12, 8), "red"))
+            return {"images": [{"type": "b64_json", "src": base64.b64encode(data).decode()}]}
+
+    monkeypatch.setattr(service, "get_provider", lambda *_: MockImages())
+    source = Image.new("RGB", (6, 4), "navy")
+    path = tmp_path / "base.png"
+    source.save(path)
+    root = render_db.create_task({"files": [{"role": "line_art", "filePath": str(path)}]})
+    render_db.update_task(root["id"], {"images": [{"filePath": str(path), "src": "/base.png"}]})
+    data = {"chat":"true", "modelConfigId":"test", "prompt":"改为红色",
+            "parentTaskId":root["id"], "parentImageIndex":"0"}
+
+    def submit(mask):
+        return client.post("/api/render/tasks", data=data, files={"editMask": ("sel.png", png(mask), "image/png")})
+
+    mask = Image.new("L", source.size)
+    assert submit(mask).status_code == 400
+    assert submit(Image.new("L", (2, 2), 255)).status_code == 400
+    mask.paste(255, (1, 1, 4, 3))
+    response = submit(mask)
+    assert response.status_code == 200, response.text
+    task = render_db.get_task(response.json()["task"]["id"])
+    assert len(calls) == 1 and calls[0].all_references[-1]["role"] == "edit_mask"
+    assert "图3：图2的精确选区" in calls[0].prompt
+    with Image.open(task["images"][0]["filePath"]) as result:
+        source.paste("red", (1, 1, 4, 3))
+        assert result.size == source.size and result.convert("RGB").tobytes() == source.tobytes()
+    assert Image.open(path).getpixel((1, 1)) == (0, 0, 128)

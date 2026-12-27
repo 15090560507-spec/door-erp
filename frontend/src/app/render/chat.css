@@ -17,8 +17,15 @@
 .rc main,.rc aside { height:calc(100% - 58px); min-height:0; min-width:0; }
 .rc aside { background:#fafafc; padding:14px; overflow:auto; }
 .rc aside .rc-row,.rc-options-title { justify-content:space-between; margin-bottom:12px; }
-.rc-history { width:206px; border-right:1px solid var(--edge); }
-.rc-history .rc-recent { width:100%; text-align:left; justify-content:start; padding:10px 6px; margin-bottom:4px; }
+.rc-history { width:248px; border-right:1px solid var(--edge); }
+.rc-history .rc-recent { width:100%; text-align:left; justify-content:start; padding:10px 36px 10px 6px; }
+.rc-thread {position:relative;margin:4px 0;}
+.rc-more {position:absolute;right:2px;top:12px;}
+.rc-menu {position:absolute;right:0;top:100%;z-index:3;background:white;padding:4px;min-width:128px;border:1px solid var(--edge);border-radius:8px;box-shadow:0 4px 18px #1417381a;}
+.rc-menu button {width:100%;justify-content:start;}
+.rc .rc-danger {color:#b22323;}
+.rc-skeleton i {display:block;height:48px;margin:10px 0;border-radius:6px;background:#eeeef2;}
+.rc-save p {overflow-wrap:anywhere;}
 .rc-recent span { min-width:0; }
 .rc-recent img,.rc-choice img,.rc-mentions img { width:36px; height:36px; object-fit:contain; border-radius:4px; flex:none; }
 .rc main { flex:1 1 1px; display:flex; flex-direction:column; overflow:auto; }
@@ -82,6 +89,13 @@
 .rc-pictures figcaption {display:flex;align-items:center;justify-content:center;gap:8px;min-width:0;margin-top:8px;}
 .rc-pictures b {min-width:0;font-size:12px;}
 .rc-pictures .rc-row {gap:2px;}
+.rc-pictures .rc-reference {flex-direction:column;gap:3px;}
+.rc-pictures .rc-reference .rc-row {max-width:100%;justify-content:center;}
+.rc-pictures .rc-reference b {min-width:0;}
+.rc-pictures .rc-purpose {flex-wrap:wrap;gap:4px;}
+.rc-pictures[data-compact=true] .rc-purpose {flex-wrap:nowrap;}
+.rc-start .rc-pictures figcaption {flex-direction:column;gap:3px;}
+.rc-start .rc-pictures b {max-width:100%;line-height:28px;}
 .rc-pictures select {height:28px;padding:0 4px;background:#f5f6f8;border-radius:5px;}
 .rc-pictures button:not(.rc-photo) {min-width:28px;min-height:28px;padding:4px;color:#50535b;font-size:12px;white-space:nowrap;}
 .rc-pictures figcaption>button {color:var(--accent);}
@@ -94,10 +108,6 @@
 @container (min-width:600px) {
   .rc-start .rc-pictures:has(figure:nth-child(3)) figure {width:calc((100% - 32px) / 3);}
   .rc-start .rc-pictures:has(figure:nth-child(4)) figure {width:calc((100% - 48px) / 4);}
-}
-@container (max-width:800px) {
-  .rc-start .rc-pictures figcaption {flex-direction:column;gap:4px;}
-  .rc-start .rc-pictures b {max-width:100%;}
 }
 @container (max-width:599px) {
   .rc-start .rc-pictures figure:not(:only-child) .rc-photo {height:clamp(140px,28dvh,280px);}
@@ -115,7 +125,16 @@
 .rc-pick img {width:100%;aspect-ratio:1;object-fit:contain;}
 .rc-pick b {padding-top:5px;font-size:12px;}
 .rc-grid .rc-star {position:absolute;top:7px;right:7px;background:#ffffffef;min-height:26px;padding:4px;}
-.rc-library .rc-manage {margin-top:auto;border-top:1px solid var(--edge);padding-top:12px;}
+.rc-grid .rc-add {border:1px dashed #afb7c8;flex-direction:column;color:var(--accent);background:#f7faff;min-height:144px;border-radius:6px;}
+.rc-grid .rc-add svg {width:24px;height:24px;}
+.rc-grid .rc-asset-edit {left:7px;right:auto;}
+@media(hover:hover) {
+  .rc-grid>div:not(:hover,:focus-within) .rc-asset-edit {opacity:0;}
+  .rc-thread:not(:hover,:focus-within) .rc-more>button[aria-expanded=false] {opacity:0;}
+}
+.rc-save .rc-photo img {width:100%;height:160px;object-fit:contain;}
+.rc .rc-save select {max-width:100%;background:white;}
+.rc .rc-save .rc-send {width:auto;height:34px;padding:6px 16px;border-radius:6px;}
 .rc-overlay {position:fixed;inset:0;z-index:38;background:#191e2f52;display:grid;place-items:center;padding:12px;}
 .rc-options,.rc-save {width:min(1180px,100%);min-width:0;max-height:90dvh;overflow:auto;border-radius:8px;background:#f6f7fa;padding:0 14px 14px;font-size:13px;}
 .rc-options-title {position:sticky;top:0;padding:10px 2px;background:#f6f7fa;z-index:3;}
