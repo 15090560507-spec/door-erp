@@ -258,8 +258,11 @@ export interface HistoryEntry {
   changes: ChangeEntry[];
 }
 
+export type WeixinSource = { id: string; turn: number };
+
 export interface TaskItem {
   id: string;
+  from_weixin?: boolean;
   date: string;
   created_at?: string | null;
   approved_at?: string | null;

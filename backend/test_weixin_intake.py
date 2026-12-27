@@ -23,13 +23,20 @@ TOKEN = "test-only-" * 5
 
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
+    import main
+    from database import ImageStore, TaskDatabaseManager
+    tasks = TaskDatabaseManager(str(tmp_path / "drawings.json"), str(tmp_path / "history"),
+                                ImageStore(str(tmp_path / "photos")))
+    monkeypatch.setattr(main, "task_db", tasks)
     app = FastAPI()
     app.include_router(wx.router)
-    user = {"uid": "A", "role": "录入员"}
+    app.state.sync_weixin_task = main._sync_weixin_task
+    app.state.render_weixin_sheet = Mock(return_value=b"jpg")
+    user = {"uid": "A", "name": "测试销售", "role": "录入员"}
     app.dependency_overrides[auth.get_current_user] = lambda: user
     monkeypatch.setattr(wx, "DATABASE", tmp_path / "drafts.db")
     monkeypatch.setenv("WEIXIN_INTAKE_TOKEN", TOKEN)
-    monkeypatch.setattr(wx.user_db, "load_all_users", lambda: {"A": {"role": "录入员"}, "B": {"role": "绘图员"}})
+    monkeypatch.setattr(wx.user_db, "load_all_users", lambda: {"A": {"role": "录入员", "name": "测试销售"}, "B": {"role": "绘图员"}})
     monkeypatch.setattr(door_intake.ai_config_db, "get", lambda: dict(baseUrl="https://example.invalid", apiKey="test", model="mock"))
     model = AsyncMock()
     monkeypatch.setattr(door_intake, "request_model", model)
@@ -176,7 +183,8 @@ def test_erp_menu_and_private_links(setup):
     assert link not in send("after", "菜单").json()["reply"]
 
 
-def test_print_bound_draft_without_mutating_order(setup):
+def test_print_bound_draft_links_one_pending_drawing(setup):
+    import main
     client, _, model, send = setup
     plot = client.app.state.render_weixin_sheet = Mock(return_value=b"jpg bytes")
     send("0", client.post(PATH + "/code").json()["command"])
@@ -194,6 +202,7 @@ def test_print_bound_draft_without_mutating_order(setup):
     assert "更新" in send("old", "生成线稿", accept="*/*").json()["reply"]
     plot.assert_not_called()
     before = send("5", "查看草稿").json()
+    assert not main.task_db.load_all_tasks() and "尚未正式提交" in before["reply"]
     response = send("6", "生成线稿")
     assert response.headers["content-type"] == "image/jpeg" and response.content == b"jpg bytes"
     assert response.headers["cache-control"] == "no-store"
@@ -201,19 +210,142 @@ def test_print_bound_draft_without_mutating_order(setup):
     assert form["trim_style_outer"] == "工字形包套"
     assert form["zmls"] == form["fmls"] == "标配拉手"
     assert (form["dw"], form["dh"], form["fw_left_str"], form["trim_front_in"]) == (1800, 2400, "55/62", 160)
-    assert send("7", "查看草稿").json() == before
+    after = send("7", "查看草稿").json()
+    task, = main.task_db.load_all_tasks()
+    assert task["id"] in after["reply"] and "未送审" in after["reply"] and "尚未正式提交" not in after["reply"]
+    assert task["status"] == "待绘制" and task["from_weixin"] and not task["ref_text"]
+    assert task["customer"] == "测试客户" and task["size"] == "1800 x 2400 (门框)"
+    assert response.headers["x-door-task"] == task["id"] and response.headers["x-door-sync"] == "ok"
+    item, = client.get(PATH + "/drafts").json()["items"]
+    assert item["taskId"] == task["id"] and item["dimensions"] == "1800 × 2400"
+    assert item["id"] not in json.dumps(task)
     assert "已处理" in send("6", "生成线稿").json()["reply"]
     plot.assert_called_once()
     for phrase in ("重新生成线稿图", "是的 生成线稿图", "麻烦帮我再出一张线稿吧！", "请生成线稿图。"):
         assert send(phrase, phrase).content == b"jpg bytes"
         assert plot.call_args.args[0] == form
-    assert send("view-after", "查看草稿").json() == before
+    assert send("view-after", "查看草稿").json() == after
+    assert main.task_db.load_all_tasks() == [task]
     assert model.await_count == 2
     answer(model, "改成1850", dw=1850)
-    send("8", "改成1850")
+    assert task["id"] in send("8", "改成1850").json()["reply"]
+    updated, = main.task_db.load_all_tasks()
+    assert updated["id"] == task["id"] and updated["params"]["dw"] == 1850
+    assert len(updated["history"]) == 1 and updated["status"] == "待绘制"
     plot.side_effect = lambda _: wx.unbind({"uid": "A"}) or b"jpg bytes"
     assert send("9", "重新生成线稿").status_code == 409
     assert plot.call_args.args[0]["dw"] == 1850
+    assert main.task_db.load_all_tasks() == [updated]
+
+
+def test_binding_identity_and_private_inbox(setup):
+    client, user, model, send = setup
+    assert "测试销售（A）" in send("bind", client.post(PATH + "/code").json()["command"]).json()["reply"]
+    answer(model, "测试客户", dhdw="测试客户")
+    send("draft", "测试客户")
+    inbox = client.get(PATH + "/drafts").json()
+    account = send("query", "查询绑定").json()["reply"]
+    assert inbox["bound"] and inbox["account"] in account and "1 份" in account
+    assert "测试销售" not in send("other", "查询绑定", peer="b").json()["reply"]
+    model.assert_awaited_once()
+    user.update(uid="B", name="另一用户")
+    other = client.get(PATH + "/drafts").json()
+    assert not other["bound"] and not other["items"] and other["account"] == "另一用户（B）"
+    missing = client.get(PATH + "/drafts/" + inbox["items"][0]["id"])
+    assert missing.status_code == 404 and "查询绑定" in missing.text and "测试销售" not in missing.text
+
+
+def test_legacy_draft_print_visible_in_drawing_list_and_overview(setup, monkeypatch):
+    import main
+    client, user, model, send = setup
+    monkeypatch.setitem(main.app.dependency_overrides, auth.get_current_user, lambda: user)
+    erp = TestClient(main.app)
+    send("bind", client.post(PATH + "/code").json()["command"])
+    text = "测试客户 单门 870×2120 3号色 右内开 有内包套60 斜包套"
+    answer(model, text, dhdw="测试客户", product_name="不锈钢镀铜门", sl="1", door_type="单门", dw=870, dh=2120,
+           sel_kx="右开", sel_nk="内开", has_outer=False, has_inner=True, trim_back_in=60, trim_style_inner="斜包套",
+           mshd=80, ys="3号色", zmks="平板", fmks="平板", zmls="标配", fmls="标配",
+           st_val="标准锁体", sel_hys="可拆卸合页", fingerprint_lock="无")
+    assert "必填项已齐" in send("enter", text).json()["reply"]
+    item, = client.get(PATH + "/drafts").json()["items"]
+    original = client.get(PATH + "/drafts/" + item["id"]).json()
+    assert "taskId" not in original
+    assert erp.get("/api/tasks/overview").json()["today_created"] == 0
+    client.app.state.render_weixin_sheet = main._weixin_sheet
+    sheet = send("print", "生成线稿")
+    assert sheet.content.startswith(b"\xff\xd8")
+    task_id = sheet.headers["x-door-task"]
+    for query in (task_id, "测试客户"):
+        page = erp.get("/api/tasks", params={"status": "待绘制,待修改", "compact": True, "q": query}).json()
+        assert page["total"] == page["status_counts"]["待绘制"] == 1
+        task, = page["tasks"]
+        assert task["id"] == task_id and task["from_weixin"] and task["size"] == "870 x 2120 (门框)"
+        assert task["door_type"] == "单门" and "weixin_source" not in task
+    # Lost SQLite commit after the task was already saved: retry via the same draft.
+    with wx.db() as con:
+        con.execute("UPDATE drafts SET content=? WHERE id=?", (json.dumps(original), item["id"]))
+    assert send("retry", "生成线稿").headers["x-door-task"] == task_id
+    assert erp.get("/api/tasks/overview").json()["today_created"] == 1
+    assert client.get(PATH + "/drafts/" + item["id"]).json()["taskId"] == task_id
+    client.delete(PATH + "/binding")
+    assert not client.get(PATH + "/drafts").json()["bound"]
+    assert client.get(PATH + "/drafts").json()["items"][0]["taskId"] == task_id
+    client.delete(PATH + "/drafts/" + item["id"])
+    assert erp.get("/api/tasks/" + task_id).json()["params"]["ys"] == "3号色"
+
+
+def test_failed_or_stale_sheet_and_effect_do_not_create_task(preview, setup):
+    import main
+    send, *_ = preview
+    send("offer", "生成效果图")
+    send("ok", "确认")
+    plot = setup[0].app.state.render_weixin_sheet
+    plot.side_effect = RuntimeError("no sheet")
+    assert send("fail", "生成线稿").status_code == 503
+    plot.side_effect = lambda _: (wx.unbind({"uid": "A"}), b"jpg")[1]
+    assert send("stale", "生成线稿").status_code == 409
+    assert not main.task_db.load_all_tasks()
+
+
+@pytest.mark.parametrize("change", [{"status": "待初审"}, {"ref_text": "网页记录"}, {"quote_status": "已报价"}, None])
+def test_never_replace_erp_changes_or_recreate_deleted_task(preview, change):
+    import main
+    send, _, _, model = preview
+    task_id = send("sheet", "生成线稿").headers["x-door-task"]
+    if change:
+        main.task_db.update_task(task_id, change)
+    else:
+        main.task_db.delete_task(task_id)
+    original = main.task_db.load_all_tasks()
+    answer(model, "改成1850", dw=1850)
+    assert ("未覆盖" if change else "未重新建单") in send("edit", "改成1850").json()["reply"]
+    assert send("sheet2", "生成线稿").headers["x-door-sync"] == "check"
+    assert main.task_db.load_all_tasks() == original
+    send("new", "新单：改成1850")
+    assert task_id not in send("view", "查看草稿").json()["reply"]
+    assert main.task_db.load_all_tasks() == original
+
+
+def test_manual_import_shares_link_and_rejects_other_users_or_stale_forms(preview, setup):
+    import main
+    from fastapi import HTTPException
+    client, user, _, send = setup
+    item, = client.get(PATH + "/drafts").json()["items"]
+    draft = client.get(PATH + "/drafts/" + item["id"]).json()
+    req = main.TaskCreateRequest(params=wx.review(draft["fields"], []).form,
+                                 weixin={"id": item["id"], "turn": draft["turn"]})
+    with pytest.raises(HTTPException) as error:
+        main.create_task(req, {"uid": "B"})
+    assert error.value.status_code == 404
+    with pytest.raises(HTTPException) as error:
+        main.create_task(req.model_copy(update={"weixin": req.weixin.model_copy(update={"turn": 1})}), user)
+    assert error.value.status_code == 409
+    saved = main.create_task(req, user)
+    assert send("sheet", "生成线稿").headers["x-door-task"] == saved["id"]
+    with pytest.raises(HTTPException) as error:
+        main.create_task(req, user)
+    assert error.value.status_code == 409
+    assert len(main.task_db.load_all_tasks()) == 1
 
 
 def test_drawing_intents_do_not_swallow_edits_or_negations():

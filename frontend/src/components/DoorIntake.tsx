@@ -3,7 +3,7 @@
 import { useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { Sparkles } from "lucide-react";
 import { inspectDoor } from "@/lib/doorChecks";
-import type { DoorFormData } from "@/lib/types";
+import type { DoorFormData, WeixinSource } from "@/lib/types";
 import { reviewIntake } from "@/lib/intakeRules";
 import DoorChat from "./DoorChat";
 import WeixinDrafts from "./WeixinDrafts";
@@ -14,7 +14,11 @@ type Candidate = { key: Key; value: string | number | boolean; label: string; qu
 export type IntakeResult = { fields: Candidate[]; questions: string[]; reply?: string };
 export type IntakeSource = {
   checksRef: React.Ref<() => void>;
-  weixin?: { empty: boolean; ready: boolean };
+  weixin?: {
+    empty: boolean; ready: boolean;
+    onSource: (source?: WeixinSource) => void;
+    onTask: (id: string) => void;
+  };
   text: string;
   onTextChange: (text: string) => void;
   references: ReferenceEditor;
@@ -97,7 +101,9 @@ export default function DoorIntake({ checksRef, data, onChange, text, onTextChan
         <div className="door-form-section__title flex flex-wrap items-center gap-2">
           <h4 className="flex items-center gap-2"><Sparkles size={17} className="text-blue-600"/>自动识别</h4>
           {weixin && <WeixinDrafts disabled={busy} ready={weixin.ready} empty={weixin.empty && !text && !review && !images.length && !references.photos.length}
-            onLoad={draft => {
+            onTask={weixin.onTask}
+            onLoad={(draft, source) => {
+              weixin.onSource(source);
               setReview(draft);
               setExcluded([]);
               setConfirmed({});
@@ -109,7 +115,10 @@ export default function DoorIntake({ checksRef, data, onChange, text, onTextChan
         </div>
         <DoorChat key={imported ? "weixin" : "web"} initialTranscript={imported} editor={references} text={text} onTextChange={onTextChange} question={question} known={{ ...known, ...patch }}
           images={images} setImages={setImages} busy={busy} setBusy={setBusy} onResult={merge}
-          onReset={() => { setReview(null); setExcluded([]); setNotice(""); setConfirmed({}); setImported(""); }}/>
+          onReset={() => {
+            if (!change) weixin?.onSource();
+            setReview(null); setExcluded([]); setNotice(""); setConfirmed({}); setImported("");
+          }}/>
         {!!review?.fields.length && <div className="space-y-2">
           <div className="max-h-52 overflow-y-auto">
           {review.fields.map(f => <label key={f.key} className="flex cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 border-b border-zinc-100 py-2">

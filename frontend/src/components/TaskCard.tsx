@@ -1,6 +1,6 @@
 "use client";
 
-import { Calculator, Copy, Trash2 } from "lucide-react";
+import { Calculator, Copy, MessageCircle, Trash2 } from "lucide-react";
 import type { TaskItem } from "@/lib/types";
 import StatusBadge from "./StatusBadge";
 
@@ -70,9 +70,12 @@ export default function TaskCard({
             </div>
           )}
         </div>
-        <div className="flex items-center gap-2 text-[12px] text-[#8E8E93] mt-1.5">
+        <div className="flex flex-wrap items-center gap-2 text-[12px] text-[#8E8E93] mt-1.5">
           <span className="bg-[#F2F2F7] px-2 py-0.5 rounded font-medium">{productType}</span>
           {productSize && <span>{productSize}</span>}
+          {task.from_weixin && <span className="inline-flex items-center gap-1 whitespace-nowrap text-emerald-700">
+            <MessageCircle size={13}/>微信接单 · {task.id}
+          </span>}
           <span className="ml-auto">{task.date}</span>
         </div>
       </div>

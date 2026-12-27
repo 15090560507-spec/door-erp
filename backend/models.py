@@ -277,11 +277,17 @@ class UserDeleteRequest(BaseModel):
 
 
 # ===================== 任务相关模型 =====================
+class WeixinDraftSource(BaseModel):
+    id: str = Field(pattern=r"^[a-f0-9]{24}$")
+    turn: int = Field(ge=1)
+
+
 class TaskCreateRequest(BaseModel):
     """创建新任务的请求"""
     params: Dict[str, Any]              # 表单数据（即 get_current_form_data 的结果）
     ref_text: str = ""                  # 沟通要求文字
     ref_images: List[str] = []          # 参考图片 base64 数组
+    weixin: Optional[WeixinDraftSource] = None
 
     @field_validator('params')
     @classmethod
@@ -325,6 +331,7 @@ class TaskUpdateRequest(BaseModel):
 class TaskResponse(BaseModel):
     """任务响应"""
     id: str
+    from_weixin: bool = False
     date: str
     created_at: Optional[str] = None
     approved_at: Optional[str] = None

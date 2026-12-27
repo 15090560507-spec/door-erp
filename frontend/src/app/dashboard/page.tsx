@@ -22,7 +22,7 @@ import {
   type RenderTask,
 } from "@/lib/renderApi";
 import { DEFAULT_FORM_DATA } from "@/lib/types";
-import type { TaskItem, DoorFormData, UserInfo, HistoryEntry, TaskOverviewData } from "@/lib/types";
+import type { TaskItem, DoorFormData, UserInfo, HistoryEntry, TaskOverviewData, WeixinSource } from "@/lib/types";
 import { validateDoorForm } from "@/lib/doorChecks";
 import DoorForm from "@/components/DoorForm";
 import DrawingFormActions from "@/components/DrawingFormActions";
@@ -67,8 +67,8 @@ function cadRequestFingerprint(data: DoorFormData) {
   return JSON.stringify(data);
 }
 
-function drawingEditSnapshot(data: DoorFormData, refText: string, refImages: string[]) {
-  return JSON.stringify({ data, refText, refImages });
+function drawingEditSnapshot(data: DoorFormData, refText: string, refImages: string[], weixin?: WeixinSource) {
+  return JSON.stringify({ data, refText, refImages, weixin });
 }
 
 function base64ImageToFile(value: string, index: number): File {
@@ -98,6 +98,7 @@ export default function DashboardPage() {
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [activeTask, setActiveTask] = useState<TaskItem | null>(null);
   const [entryTaskId, setEntryTaskId] = useState<string | null>(null);
+  const [weixinSource, setWeixinSource] = useState<WeixinSource>();
   const [entryFormRevision, setEntryFormRevision] = useState(0);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [loading, setLoading] = useState(false);
@@ -164,8 +165,8 @@ export default function DashboardPage() {
   }, []);
 
   const currentEditSnapshot = useMemo(
-    () => drawingEditSnapshot(orderData, refText, refImages),
-    [orderData, refImages, refText],
+    () => drawingEditSnapshot(orderData, refText, refImages, weixinSource),
+    [orderData, refImages, refText, weixinSource],
   );
   const hasUnsavedChanges = Boolean(
     ((activeTaskId && activeTask && savedEditSnapshot) || activeModule === "图纸信息录入") &&
@@ -180,6 +181,7 @@ export default function DashboardPage() {
     ? JSON.stringify([user.uid, activeTaskId || entryTaskId || null]) : null;
   const draft = useDrawingDraft(draftKey, currentEditSnapshot, savedEditSnapshot, hasUnsavedChanges, snapshot => {
     const restored = JSON.parse(snapshot);
+    setWeixinSource(restored.weixin);
     setFormData({ ...DEFAULT_FORM_DATA, ...restored.data });
     setRefText(restored.refText);
     setPhotos(readPhotos(restored.refImages, restored.data));
@@ -287,6 +289,17 @@ export default function DashboardPage() {
     return () => window.clearTimeout(timer);
   }, [fetchOverview, activeModule]);
 
+  const refreshDrawingList = useCallback(() => {
+    void fetchTasks(filterDate, filterStatus, page);
+    void fetchOverview();
+  }, [fetchTasks, filterDate, filterStatus, page, fetchOverview]);
+
+  useEffect(() => {
+    if (activeTaskId || activeModule !== "图纸绘制") return;
+    window.addEventListener("focus", refreshDrawingList);
+    return () => window.removeEventListener("focus", refreshDrawingList);
+  }, [activeModule, activeTaskId, refreshDrawingList]);
+
   // Consume an overview selection only after the module reset, including StrictMode retries.
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -297,6 +310,7 @@ export default function DashboardPage() {
       setActiveTaskId(pendingTaskId);
       setActiveTask(null);
       setEntryTaskId(null);
+      setWeixinSource(undefined);
       if (activeModule === "图纸信息录入") setFormData({ ...DEFAULT_FORM_DATA });
       setTaskLoading(false);
       setRefText("");
@@ -379,6 +393,7 @@ export default function DashboardPage() {
   }, [activeTaskId]);
 
   const resetTaskView = () => {
+    setWeixinSource(undefined);
     setActiveTaskId(null);
     setActiveTask(null);
     setEntryTaskId(null);
@@ -501,7 +516,7 @@ export default function DashboardPage() {
     setSubmitting(true);
     const saving = (async () => {
       try {
-        const updated = taskId ? await updateTask(taskId, payload) : await createTask(payload);
+        const updated = taskId ? await updateTask(taskId, payload) : await createTask({ ...payload, weixin: weixinSource });
         if (activeTaskId) setActiveTask(updated);
         else setEntryTaskId(updated.id);
         draft.clear();
@@ -793,6 +808,7 @@ export default function DashboardPage() {
   };
 
   const startNewDrawing = () => {
+    setWeixinSource(undefined);
     setActiveTaskId(null);
     setActiveTask(null);
     setEntryTaskId(null);
@@ -859,6 +875,7 @@ export default function DashboardPage() {
                         if (!(await requestAppNavigation())) return;
                         draft.clear();
                         setEntryTaskId(null);
+                        setWeixinSource(undefined);
                         setEntryFormRevision(value => value + 1);
                         setSavedEditSnapshot(null);
                         setSavedAt("");
@@ -1275,7 +1292,13 @@ export default function DashboardPage() {
               </div>
 
               <DrawingFormWorkspace key={`entry-${entryFormRevision}`} data={formData} actions={workspaceActions} svg={cadPreviewSvg} renderedKey={cadPreviewKey} manualLoading={previewLoading} onPreview={acceptPreview}>
-                <DoorForm intake={{ ...intake, weixin: entryTaskId ? undefined : { empty: !hasUnsavedChanges, ready: draft.ready } }} data={formData} onChange={setFormData} />
+                <DoorForm intake={{ ...intake, weixin: entryTaskId ? undefined : {
+                  empty: !hasUnsavedChanges, ready: draft.ready, onSource: setWeixinSource,
+                  onTask: id => {
+                    pendingDrawingTaskRef.current = id;
+                    setModule("图纸绘制");
+                  },
+                } }} data={formData} onChange={setFormData} />
               </DrawingFormWorkspace>
 
               <div className="mt-6 space-y-4">
@@ -1331,7 +1354,7 @@ export default function DashboardPage() {
                   type="text"
                   value={filterQ}
                   onChange={(e) => handleSearchChange(e.target.value)}
-                  placeholder="搜索客户/项目/订单号"
+                  placeholder="客户/项目/订单号/任务编号"
                   className="px-3 py-1.5 text-sm w-56 rounded-md bg-[#FAFAFC] border border-[#C7C7CC] outline-none focus:border-[#007AFF]"
                 />
                 <input
@@ -1355,6 +1378,11 @@ export default function DashboardPage() {
                   <option value="待修改">待修改</option>
                   <option value="已通过">已通过</option>
                 </select>
+                {activeModule === "图纸绘制" && <button type="button" disabled={loading}
+                  onClick={refreshDrawingList} title="刷新绘制任务" aria-label="刷新绘制任务"
+                  className="p-2 text-zinc-600 hover:text-blue-700 disabled:opacity-50">
+                  <RefreshCw size={16} className={loading ? "animate-spin" : ""}/>
+                </button>}
                 {(filterDate || filterStatus || filterQ) && (
                   <button
                     onClick={() => { setFilterDate(""); setFilterStatus(""); clearSearch(); }}

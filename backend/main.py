@@ -54,7 +54,7 @@ from utils import parse_dim_str, parse_gap_str
 from quote_routes import quote_router, quote_db
 from reference_pattern_routes import router as reference_pattern_router
 from door_intake import router as door_intake_router
-from weixin_intake import router as weixin_intake_router
+import weixin_intake
 from render_routes import render_router
 from fulfillment_routes import (
     configure_sales_order_repository as configure_fulfillment_sales_orders,
@@ -111,7 +111,7 @@ app.add_middleware(
 app.include_router(quote_router)
 app.include_router(reference_pattern_router)
 app.include_router(door_intake_router)
-app.include_router(weixin_intake_router)
+app.include_router(weixin_intake.router)
 app.include_router(render_router)
 if LEGACY_PRODUCTION_ENABLED:
     app.include_router(production_router)
@@ -1396,13 +1396,11 @@ def get_task(task_id: str, current_user: Dict = Depends(get_current_user)):
     return task
 
 
-@app.post("/api/tasks", response_model=TaskResponse)
-def create_task(req: TaskCreateRequest, current_user: Dict = Depends(require_roles(*ENTRY_ROLES))):
-    """创建新任务（录入员提交订单）"""
+def _new_drawing_task(req: TaskCreateRequest):
     _validate_task_params(req.params)
     task_id = str(uuid.uuid4())[:8]
     created_at = shanghai_now().isoformat()
-    new_task = {
+    return {
         "id": task_id,
         **_task_summary_from_params(req.params),
         "created_at": created_at,
@@ -1417,12 +1415,21 @@ def create_task(req: TaskCreateRequest, current_user: Dict = Depends(require_rol
         "quote_status": "未报价",
         "confirm_status": "未确认",
     }
+
+
+@app.post("/api/tasks", response_model=TaskResponse)
+def create_task(req: TaskCreateRequest, current_user: Dict = Depends(require_roles(*ENTRY_ROLES))):
+    """创建新任务（录入员提交订单）"""
+    new_task = _new_drawing_task(req)
     try:
-        task_db.add_task(new_task)
+        if req.weixin:
+            weixin_intake.save_from_web(current_user["uid"], req.weixin, new_task, task_db)
+        else:
+            task_db.add_task(new_task)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     # 返回完整任务（包含已还原的图片）
-    return task_db.get_task(task_id)
+    return task_db.get_task(new_task["id"])
 
 
 @app.post("/api/tasks/{task_id}/copy", response_model=TaskResponse)
@@ -1470,6 +1477,15 @@ def _build_history(old_params: Dict, new_params: Dict, user_name: str) -> Dict:
         "modified_at": shanghai_now().strftime("%Y.%m.%d %H:%M:%S"),
         "changes": changes,
     }
+
+
+def _sync_weixin_task(form, source, task_id, account):
+    task = _new_drawing_task(TaskCreateRequest(params=form))
+    return task_db.save_weixin_task(task, source, task_id,
+                                    lambda old, new: _build_history(old, new, "微信接单 · " + account))
+
+
+app.state.sync_weixin_task = _sync_weixin_task
 
 
 @app.put("/api/tasks/{task_id}", response_model=TaskResponse)
@@ -1542,6 +1558,8 @@ def admin_list_all_tasks(current_user: Dict = Depends(require_roles(*TASK_ROLES)
         t = dict(t)
         t.pop("ref_img_b64", None)
         t.pop("drawing_img_b64", None)
+        t.pop("weixin_source", None)
+        t.pop("weixin_locked", None)
         stripped.append(t)
     return {"tasks": stripped, "total": len(stripped)}
 

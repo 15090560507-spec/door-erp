@@ -591,6 +591,37 @@ class TaskDatabaseManager:
             tasks.insert(0, new_task)
             self._atomic_save(tasks)
 
+    def save_weixin_task(self, new_task: Dict, source: str, expected_id: str, history=None):
+        """Link one private draft to one task, including retries after a SQLite rollback."""
+        self._validate_task(new_task)
+        with self._lock:
+            # A failed read must never look like an empty drawing database.
+            with open(self.file_path, encoding="utf-8") as f:
+                tasks = json.load(f)
+            existing = next((t for t in tasks if t.get("weixin_source") == source), None)
+            if expected_id and (not existing or existing["id"] != expected_id):
+                return expected_id, "原任务不存在，未重新建单。"
+            if not existing:
+                if any(t["id"] == new_task["id"] for t in tasks):
+                    raise ValueError("任务编号冲突，请重试")
+                task = dict(new_task, from_weixin=True, weixin_source=source, weixin_locked=history is None)
+                tasks.insert(0, self.image_store.save_from_task(task))
+                self._atomic_save(tasks)
+                return task["id"], ""
+            task_id = existing["id"]
+            if history is None:
+                return task_id, "这份草稿已有任务，请打开原任务核对。"
+            if (existing.get("weixin_locked") or existing["status"] != "待绘制"
+                    or existing.get("quote_status") != "未报价" or existing.get("confirm_status") != "未确认"):
+                return task_id, "ERP 已处理，微信修改未覆盖原任务，请在网页核对。"
+            changes = history(existing["params"], new_task["params"])
+            if changes["changes"]:
+                for key in ("params", "customer", "door_type", "size", "project", "date"):
+                    existing[key] = new_task[key]
+                existing.setdefault("history", []).append(changes)
+                self._atomic_save(tasks)
+            return task_id, ""
+
     def update_task(self, task_id: str, updated_data: Dict):
         """原子操作：持锁完成读-改-写，并处理图片字段"""
         with self._lock:
@@ -598,6 +629,8 @@ class TaskDatabaseManager:
             found = False
             for i, task in enumerate(tasks):
                 if task["id"] == task_id:
+                    if task.get("from_weixin") and any(task.get(k) != v for k, v in updated_data.items()):
+                        task["weixin_locked"] = True
                     tasks[i].update(updated_data)
                     # 将该任务的图片字段提取到文件
                     tasks[i] = self.image_store.save_from_task(tasks[i])

@@ -7,6 +7,7 @@ import type {
   TaskOverviewData,
   UserInfo,
   VerifyResponse,
+  WeixinSource,
 } from "./types";
 
 export const api = axios.create({
@@ -197,6 +198,7 @@ export async function getTask(taskId: string): Promise<TaskItem> {
 
 export async function createTask(req: {
   params: DoorFormData;
+  weixin?: WeixinSource;
   ref_text: string;
   ref_images: string[];
 }): Promise<TaskItem> {

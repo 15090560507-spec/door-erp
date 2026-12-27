@@ -102,6 +102,10 @@ async function send(message, signal) {
         jpeg.length < 4 || jpeg.readUInt16BE(0) !== 0xffd8 || jpeg.readUInt16BE(jpeg.length - 2) !== 0xffd9) {
       throw Error("invalid sheet");
     }
+    const sync = response.headers.get("x-door-sync");
+    if (!message.delivery && sync) {
+      return { sheet: jpeg, sync, taskId: response.headers.get("x-door-task") || "" };
+    }
     return jpeg;
   }
   const result = await response.json();
@@ -246,6 +250,12 @@ export function registerBridge(api, submit = send, wait = sleep) {
           api.logger?.warn("Weixin render notification could not be sent");
         });
         return reply(result.reply);
+      }
+      if (Buffer.isBuffer(result?.sheet)) {
+        const text = result.sync === "ok" && /^[a-f0-9]{8}$/.test(result.taskId)
+          ? "已同步到图纸绘制 · 待绘制，未送审。任务编号：" + result.taskId
+          : "线稿已生成，本次未同步到绘制任务。请发“查看草稿”核对原因。";
+        return { handled: true, reply: { text, mediaUrl: await saveSheet(api, result.sheet) } };
       }
       if (!Buffer.isBuffer(result)) return await menuReply(api, message, result, ctx.hookInvocation?.signal);
       return { handled: true, reply: { mediaUrl: await saveSheet(api, result) } };

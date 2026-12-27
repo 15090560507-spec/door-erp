@@ -119,6 +119,18 @@ test("a printed draft is sent from the host outbound media store", async () => {
   assert.deepEqual(result, { handled: true, reply: { mediaUrl: "/media/outbound/printed.jpg" } });
 });
 
+test("only synced line sheets carry a pending drawing ID", async () => {
+  for (const sync of ["ok", "check"]) {
+    const runtime = { channel: { media: { async saveMediaBuffer() { return { path: "/outbound/line.jpg" }; } } } };
+    const { hooks, context } = fixture({ sheet: Buffer.from("jpeg"), sync, taskId: "abc12345" }, runtime);
+    const ctx = context("a", "owner");
+    hooks.message_received({ from: "owner", content: "生成线稿", messageId: "15" }, ctx);
+    const { reply } = await hooks.before_agent_reply({ cleanedBody: "生成线稿" }, ctx);
+    assert.equal(reply.mediaUrl, "/outbound/line.jpg");
+    assert.match(reply.text, sync === "ok" ? /待绘制.*未送审.*abc12345/ : /未同步.*查看草稿/);
+  }
+});
+
 function autoFixture(outcomes, failMedia = false) {
   const sent = [];
   const ticket = "c".repeat(32);
