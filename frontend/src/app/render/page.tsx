@@ -1272,7 +1272,7 @@ function Select({ label, value, onChange, options }: { label: string; value: str
 
 function pickDefaultConfig(configs: RenderModelConfig[]): RenderModelConfig | undefined {
   return [...configs]
-    .filter((item) => item.enabled && item.hasApiKey)
+    .filter((item) => item.enabled && item.hasApiKey && item.apiType !== "openai_images_generations" && item.capabilities?.imageToImage !== false)
     .sort((a, b) => String(b.updatedAt || b.createdAt || "").localeCompare(String(a.updatedAt || a.createdAt || "")))[0];
 }
 

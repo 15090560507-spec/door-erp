@@ -257,6 +257,39 @@ def preview(setup, monkeypatch, tmp_path):
     return send, provider.render, client.app.state.render_weixin_side, model
 
 
+def test_edit_uses_previous_result_once_and_preserves_order(preview):
+    send, render, line, _ = preview
+    assert "还没有" in send("no", "修改效果图：铜色深一点").json()["reply"]
+    send("preview", "生成效果图")
+    send("go", "确认")
+    first = render.call_args.args[0]
+    offer = send("edit", "修改效果图：铜色深一点").json()["reply"]
+    assert "铜色深一点" in offer and "可能产生费用" in offer
+    render.assert_called_once()
+    assert send("approve", "确认").content.startswith(b"\xff\xd8")
+    second = render.call_args.args[0]
+    assert second.line_art == first.line_art and second.style_reference["role"] == "previous"
+    assert "铜色深一点" in second.prompt and "图2" in second.prompt
+    send("approve", "确认")
+    assert send("again", "查看效果图").content.startswith(b"\xff\xd8")
+    assert "2号色" in send("summary", "查看草稿").json()["reply"]
+    assert render.call_count == 2 and line.call_count == 1
+
+
+def test_edit_sides_and_model_change(preview):
+    send, render, _, _ = preview
+    send("offer", "生成正反面效果图订单")
+    send("ok", "确认")
+    assert "指定" in send("both", "修改效果图：换色").json()["reply"]
+    assert "共 1 张" in send("edit", "修改反面效果图：换色，正面不变").json()["reply"]
+    effect.render_db.update_model_config(effect._model()["id"], {"name": "新配置"})
+    assert "未调用" in send("invalid", "确认").json()["reply"]
+    assert render.call_count == 2
+    send("edit2", "修改反面效果图：换色")
+    assert send("accept", "确认").content == b"composite"
+    assert render.call_count == 3 and "反面" in render.call_args.args[0].prompt
+
+
 def test_upgrade_keeps_existing_front_for_order(preview, setup):
     send, render, _, _ = preview
     send("preview", "生成效果图")

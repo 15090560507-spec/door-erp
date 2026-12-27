@@ -6,6 +6,7 @@ import urllib.request
 import uuid
 
 from rendering.storage import image_size
+from .responses import render_responses
 
 from .base import (
     BaseProvider,
@@ -22,7 +23,7 @@ from .base import (
 class OpenAIImagesProvider(BaseProvider):
     def render(self, request: RenderProviderRequest) -> dict:
         api_type = request.config.get("apiType") or "openai_images_edits"
-        endpoint = request.config.get("endpoint") or "/images/edits"
+        endpoint = request.config.get("endpoint") or ("/responses" if api_type == "openai_responses" else "/images/edits")
         url = openai_join_url(request.config.get("baseUrl", ""), endpoint)
         timeout = int(request.config.get("timeoutSeconds") or 180)
         api_key = request.config.get("apiKey") or ""
@@ -30,6 +31,8 @@ class OpenAIImagesProvider(BaseProvider):
             raise ProviderError("模型配置缺少 API Key", status_code=400, error_type="config_error")
         image_options = _image2_options(request.size, request.line_art)
         model = _normalize_model(request.config.get("model"))
+        if api_type == "openai_responses":
+            return render_responses(request, url, timeout, _prompt_with_labels(request), image_options["size"])
         if api_type == "openai_images_generations":
             payload = {
                 "model": model,

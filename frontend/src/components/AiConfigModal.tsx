@@ -1,10 +1,10 @@
 "use client";
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { X } from "lucide-react";
+import { ListFilter, X } from "lucide-react";
 import { updateAiConfig } from "@/lib/quoteApi";
 import type { AiConfig } from "@/lib/quoteTypes";
-import { createRenderModelConfig, updateRenderModelConfig, type RenderModelConfig } from "@/lib/renderApi";
+import { createRenderModelConfig, discoverRenderModels, updateRenderModelConfig, type CatalogModel, type RenderModelConfig } from "@/lib/renderApi";
 
 export type ModelEditor =
   | { kind: "chat" | "vision" | "speech"; config: AiConfig }
@@ -36,6 +36,24 @@ function KeyField({ saved, canCopy }: { saved?: boolean; canCopy?: boolean }) {
   </>;
 }
 
+function ModelField({ main, label, value, set, models }: {
+  main?: boolean; label: string; value: string; set: (name: string) => void; models: CatalogModel[];
+}) {
+  const name = main ? "responseModel" : "model";
+  return <div className="min-w-0">
+    <label htmlFor={name}>{label}</label>
+    <div className="flex flex-wrap gap-x-2">
+      <input id={name} name={name} required pattern=".*\S.*" className={field + " min-w-0 flex-1 basis-48"}
+        value={value} onChange={e => set(e.target.value)} placeholder="输入模型 ID" />
+      {!!models.length && <select aria-label={label + "列表"} value="" className={field + " min-w-0 flex-1 basis-40"}
+        onChange={e => set(e.target.value)}>
+        <option value="" disabled>选择模型（{models.length}）</option>
+        {models.map(item => <option key={item.id} value={item.id}>{item.id}</option>)}
+      </select>}
+    </div>
+  </div>;
+}
+
 export default function AiConfigModal({ editor, onClose, onAiSaved, onImageSaved }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [saving, setSaving] = useState(false);
@@ -43,6 +61,16 @@ export default function AiConfigModal({ editor, onClose, onAiSaved, onImageSaved
   const image = editor.kind === "image" ? editor.config : undefined;
   const [apiType, setApiType] = useState(image?.apiType || "openai_images_edits");
   const [endpoint, setEndpoint] = useState(image?.endpoint || "/images/edits");
+  const [provider, setProvider] = useState(image?.provider || "image2_proxy");
+  const [modelId, setModelId] = useState(image?.model ?? "image2");
+  const [main, setMain] = useState(image?.responseModel || "");
+  const responses = apiType === "openai_responses";
+  const [catalog, setCatalog] = useState<CatalogModel[]>();
+  const [loading, setLoading] = useState(false);
+  const revision = useRef(0);
+  const selected = catalog?.find(m => m.id === (responses ? main : modelId === "image2" ? "gpt-image-2" : modelId));
+  const declared = selected?.endpoints || [];
+  const path = endpoint.replace(/^\/v1\//, "/");
   const ai = editor.kind === "image" ? undefined : editor.config;
   const vision = editor.kind === "vision";
   const [base, setBase] = useState(vision ? ai?.visionBaseUrl || "https://api.deepseek.com" : editor.config?.baseUrl || "");
@@ -56,6 +84,21 @@ export default function AiConfigModal({ editor, onClose, onAiSaved, onImageSaved
     node.showModal();
     return () => node.close();
   }, []);
+
+  async function discover(form: HTMLFormElement) {
+    const id = ++revision.current;
+    setLoading(true);
+    setError("");
+    setCatalog(undefined);
+    try {
+      const result = await discoverRenderModels(base.trim(), String(new FormData(form).get("apiKey") || "").trim(), image?.id);
+      if (id === revision.current) setCatalog(result);
+    } catch (err) {
+      if (id === revision.current) setError((err as { userMessage?: string }).userMessage || "模型列表不可用，可手动填写");
+    } finally {
+      setLoading(false);
+    }
+  }
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -71,7 +114,7 @@ export default function AiConfigModal({ editor, onClose, onAiSaved, onImageSaved
       if (editor.kind === "image") {
         const input = {
           name: value("name"), provider: value("provider"), baseUrl, apiKey, model,
-          endpoint: endpoint.trim(), apiType,
+          endpoint: endpoint.trim(), apiType, responseModel: responses ? main.trim() : "",
         };
         const saved = image ? await updateRenderModelConfig(image.id, input)
           : await createRenderModelConfig({ ...input, defaultSize: "original", timeoutSeconds: 180, enabled: true });
@@ -95,7 +138,13 @@ export default function AiConfigModal({ editor, onClose, onAiSaved, onImageSaved
   return (
     <dialog ref={dialog} aria-labelledby="model-editor-title" className="m-auto w-[min(560px,94%)] rounded-lg backdrop:bg-black/40"
       onCancel={e => { e.preventDefault(); if (!saving) onClose(); }}>
-      <form className="ui-dialog" onSubmit={save}>
+      <form className="ui-dialog" onSubmit={save} onChange={e => {
+        if (["apiKey", "baseUrl", "provider"].includes(e.target.name)) {
+          revision.current++;
+          setCatalog(undefined);
+          setError("");
+        }
+      }}>
         <div className="ui-dialog__header">
           <h2 id="model-editor-title" className="ui-dialog__title">{title}</h2>
           <button type="button" className="ui-dialog__close" aria-label="关闭" disabled={saving} onClick={onClose}><X size={18} /></button>
@@ -115,7 +164,16 @@ export default function AiConfigModal({ editor, onClose, onAiSaved, onImageSaved
             </> : <>
               {editor.kind === "image" && <>
                 <label>配置名称<input required pattern=".*\S.*" name="name" className={field} defaultValue={image?.name} /></label>
-                <label>服务商<select name="provider" className={field} defaultValue={image?.provider || "image2_proxy"}>
+                <label>服务商<select name="provider" className={field} value={provider} onChange={e => {
+                  setProvider(e.target.value);
+                  if (e.target.value === "volcengine_ark") {
+                    setApiType("ark_images_generations");
+                    setEndpoint("/images/generations");
+                  } else if (apiType === "ark_images_generations") {
+                    setApiType("openai_images_edits");
+                    setEndpoint("/images/edits");
+                  }
+                }}>
                   <option value="image2_proxy">Image2 中转站</option>
                   <option value="openai_compatible">OpenAI 兼容</option>
                   <option value="volcengine_ark">火山方舟</option>
@@ -123,11 +181,17 @@ export default function AiConfigModal({ editor, onClose, onAiSaved, onImageSaved
                 <label>接口类型<select className={field} value={apiType} onChange={event => {
                   const type = event.target.value;
                   setApiType(type);
-                  if (["/images/edits", "/images/generations"].includes(endpoint))
-                    setEndpoint(type === "openai_images_edits" ? "/images/edits" : "/images/generations");
+                  if (type === "openai_responses") {
+                    setEndpoint("/responses");
+                    if (modelId === "image2") setModelId("");
+                  } else setEndpoint(type === "openai_images_edits" ? "/images/edits" : "/images/generations");
+                  if (type === "ark_images_generations") setProvider("volcengine_ark");
+                  else if (provider === "volcengine_ark") setProvider("openai_compatible");
+                  setError("");
                 }}>
                   <option value="openai_images_edits">OpenAI Images Edits</option>
                   <option value="openai_images_generations">OpenAI Images Generations</option>
+                  <option value="openai_responses">OpenAI Responses（生图工具）</option>
                   <option value="ark_images_generations">Ark Images Generations</option>
                 </select></label>
               </>}
@@ -135,8 +199,24 @@ export default function AiConfigModal({ editor, onClose, onAiSaved, onImageSaved
               <label>接口路径{editor.kind === "image"
                 ? <input required className={field} value={endpoint} onChange={e => setEndpoint(e.target.value)} />
                 : <input name="endpointPath" className={field} defaultValue={(vision ? ai?.visionEndpointPath : ai?.endpointPath) || "/chat/completions"} />}</label>
-              <label>模型名<input required pattern=".*\S.*" name="model" className={field} defaultValue={vision ? ai?.visionModel || "deepseek-flash" : editor.config?.model ?? "image2"} /></label>
+              {editor.kind !== "image" && <label>模型名<input required pattern=".*\S.*" name="model" className={field} defaultValue={vision ? ai?.visionModel || "deepseek-flash" : editor.config.model} /></label>}
               <KeyField saved={vision ? ai?.hasVisionKey : editor.config?.hasApiKey} canCopy={vision && deepSeek(base) && canCopy} />
+              {editor.kind === "image" && <>
+                {provider !== "volcengine_ark" && <div className="flex flex-wrap items-center gap-2">
+                  <button type="button" className="ui-button ui-button--secondary" disabled={!base.trim() || loading}
+                    onClick={e => discover(e.currentTarget.form!)}><ListFilter size={16} />{loading ? "读取中…" : "获取模型列表"}</button>
+                  <span className="text-xs text-zinc-500">仅查询目录，不生图</span>
+                </div>}
+                {responses && <ModelField main label="Responses 主模型" value={main} set={setMain} models={catalog || []} />}
+                <ModelField label="生图模型" value={modelId} set={setModelId} models={catalog || []} />
+                {catalog && <p role="status" className="break-words text-xs leading-5 text-zinc-600">
+                  {!catalog.length ? "目录为空，可手动填写。" : !selected ? "目录中未匹配到当前模型。" :
+                    !declared.length ? "已找到模型，服务商未声明接口类型。" :
+                    declared.includes(path) ? "服务商已列出当前接口。" : "目录未列出当前接口，已声明：" + declared.join("、") + "。"}
+                  {responses && modelId && !catalog.some(m => m.id === modelId) && "目录未列出生图模型。"}
+                  {responses && "尚未验证 image_generation 工具权限。"}
+                </p>}
+              </>}
               {editor.kind === "vision" && <label>报价识别提示词<textarea name="prompt" rows={6} className={field} defaultValue={editor.config.prompt} /></label>}
             </>}
           </fieldset>

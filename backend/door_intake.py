@@ -145,7 +145,7 @@ def review_result(content, source, image_count=0, *, weixin=False):
     if weixin and raw.get("orderIntent") in ("new", "update", "clarify"):
         result["orderIntent"] = raw["orderIntent"]
     if weixin and not image_count and not raw["fields"] and not raw.get("questions") and not questions:
-        if raw.get("drawing") in ("sheet", "effect", "view"):
+        if raw.get("drawing") in ("sheet", "effect", "view", "edit"):
             result["drawing"] = raw["drawing"]
     return result
 
@@ -208,6 +208,8 @@ reply 用简短中文陈述本轮，不要提问，不要宣称已填表或保�
 正反面分别给出的毫米数不能当成整扇门厚度或门框尺寸，含义不明确时请求核对。
 若本轮仅要求给当前订单看图，附加 drawing 字段：要黑白线稿或订货单图片为 sheet，
 想看成品外观、做出来的样子或请求渲染为 effect，查询已生成的效果图或进度为 view。
+明确只想调整上一张效果图的外观（如“把刚才那张图的铜色调深些”）为 edit，不修改订单。
+修改订单参数不是改图；没有明确指向图片时不要返回 edit。
 此时 fields 为 {}、questions 为 []。不能替用户确认付费。否定、取消、假设、引用、仅表示同意、
 询问用法、含改动或新增参数、意图不清时省略 drawing。不能从历史消息推断本轮要出图。"""
     message = {"context": body.context, "text": body.text}

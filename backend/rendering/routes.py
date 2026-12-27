@@ -9,7 +9,8 @@ from fastapi.responses import FileResponse
 from .database import render_db
 from .cad_line_art import export_dxf_line_art
 from .line_art import extract_uploaded_line_art, recrop_uploaded_line_art
-from .models import LineArtCropUpdate, RenderAssetUpdate, RenderModelConfigCreate, RenderModelConfigUpdate
+from .models import LineArtCropUpdate, ModelDiscovery, RenderAssetUpdate, RenderModelConfigCreate, RenderModelConfigUpdate
+from .catalog import check_config, discover_models
 from .segmentation import confirm_image_segmentation, create_image_segmentation
 from .storage import save_bytes
 from .service import create_asset_from_upload, create_render_task_request, execute_component_regeneration, execute_precise_render_task, execute_render_task, file_response_path, generate_task_psd
@@ -31,14 +32,26 @@ def list_model_configs(includeDisabled: bool = False, current_user: dict = Depen
     return {"configs": render_db.list_model_configs(include_disabled=includeDisabled and is_business_admin(current_user))}
 
 
+@render_router.post("/api/render/model-configs/discover")
+async def discover(data: ModelDiscovery, current_user: dict = Depends(require_business_admin)):
+    saved = render_db.get_model_config(data.configId, include_secret=True) if data.configId else None
+    return await discover_models(data, saved)
+
+
 @render_router.post("/api/render/model-configs")
 def create_model_config(data: RenderModelConfigCreate, current_user: dict = Depends(require_business_admin)):
-    return {"config": render_db.create_model_config(data.model_dump())}
+    config = data.model_dump()
+    check_config(config)
+    return {"config": render_db.create_model_config(config)}
 
 
 @render_router.put("/api/render/model-configs/{config_id}")
 def update_model_config(config_id: str, data: RenderModelConfigUpdate, current_user: dict = Depends(require_business_admin)):
-    updated = render_db.update_model_config(config_id, data.model_dump(exclude_unset=True))
+    patch = data.model_dump(exclude_unset=True, exclude_none=True)
+    old = render_db.get_model_config(config_id)
+    if old and patch.keys() - {"enabled"}:
+        check_config({**old, **patch}, old)
+    updated = render_db.update_model_config(config_id, patch)
     if not updated:
         raise HTTPException(status_code=404, detail="模型配置不存在")
     return {"config": updated}

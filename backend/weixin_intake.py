@@ -457,6 +457,9 @@ async def receive(body: Message, request: Request):
             draft = empty_draft()
         view = body.text == "查看草稿" and not body.images
         drawing = drawing_request(body.text)
+        edit = re.fullmatch(r"(?:请)?(?:修改|调整|修改一下|改)(正反面|正面|反面|背面)?(?:效果图|渲染图|图)[\s:：，,]+(.+)", body.text, re.S)
+        if edit:
+            drawing = "edit"
         if state and body.text.strip("。！! ") == "确认":
             drawing = "confirm" if state["offer"] else "view"
         switch = False
@@ -468,6 +471,9 @@ async def receive(body: Message, request: Request):
             if inline or (current and independent_order(body, result)):
                 switch = True
                 draft = empty_draft()
+            elif result.get("drawing") == "edit" and result.get("orderIntent") not in ("new", "clarify"):
+                if state and re.search("图|上[一张]|刚才那张", body.text) and not re.search("取消|别改|不要改|订单|草稿", body.text):
+                    drawing = "edit"
             elif result.get("orderIntent") not in ("new", "clarify") and not re.search(
                 r"别|不|取消|暂停|修改|改成|改为", body.text
             ):
@@ -477,6 +483,7 @@ async def receive(body: Message, request: Request):
         effect = None
         if menu:
             reply = (MENU + "\n\n接单指令：新单、查看草稿、生成线稿、生成效果图、查看效果图"
+                     "\n改图示例：修改效果图：铜色再深一点"
                      "\n\n效果图订单：\n生成正面效果图订单\n生成反面效果图订单\n生成正面、反面效果图订单")
         elif new:
             reply = "已切换到新单。请发客户、门型和尺寸。"
@@ -493,7 +500,8 @@ async def receive(body: Message, request: Request):
                 report = await run_in_threadpool(review, draft["fields"], draft.get("questions", []))
                 reply = report.required
                 if not reply and drawing != "sheet":
-                    effect = await weixin_effect.prepare(drawing, state, report.form, request.app.state)
+                    effect = await weixin_effect.prepare(drawing, state, report.form, request.app.state,
+                                                         body.text if drawing == "edit" else "")
                     reply, sheet = effect.reply, effect.image
                 elif not reply:
                     try:

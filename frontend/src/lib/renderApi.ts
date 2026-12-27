@@ -30,6 +30,7 @@ export interface RenderModelConfig {
   provider: string;
   baseUrl: string;
   model: string;
+  responseModel?: string;
   endpoint: string;
   apiType: string;
   capabilities: ProviderCapabilities;
@@ -55,6 +56,7 @@ export interface RenderAsset {
 }
 
 export interface RenderResultImage {
+  caption?: string;
   id: string;
   type: "url" | "file" | "b64_json";
   src: string;
@@ -103,6 +105,7 @@ export interface RenderTask {
     provider?: string;
     baseUrl?: string;
     model?: string;
+    responseModel?: string;
     endpoint?: string;
     apiType?: string;
   };
@@ -185,11 +188,19 @@ export interface ModelConfigInput {
   baseUrl: string;
   apiKey?: string;
   model: string;
+  responseModel?: string;
   endpoint: string;
   apiType: string;
   defaultSize: string;
   timeoutSeconds: number;
   enabled: boolean;
+}
+
+export interface CatalogModel { id: string; endpoints: string[] }
+
+export async function discoverRenderModels(baseUrl: string, apiKey: string, configId?: string) {
+  const { data } = await api.post<{ models: CatalogModel[] }>("/render/model-configs/discover", { baseUrl, apiKey, configId });
+  return data.models;
 }
 
 export async function listRenderModelConfigs(includeDisabled = true, signal?: AbortSignal): Promise<RenderModelConfig[]> {

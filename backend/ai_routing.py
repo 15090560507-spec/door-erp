@@ -121,7 +121,14 @@ async def probe_model(kind, config):
             response.raise_for_status()
             result = response.json()
             if kind == "image":
-                matches = any(item.get("id") == model for item in result["data"])
+                from rendering.catalog import parse_catalog
+                names = {item["id"] for item in parse_catalog(result)}
+                if config.get("apiType") == "openai_responses":
+                    missing = [label for label, name in (("主模型", config.get("responseModel")), ("生图模型", model))
+                               if name not in names]
+                    status = "列表未找到" + "、".join(missing) if missing else "已找到主模型和生图模型"
+                    return status + "，未验证生图工具，未生图"
+                matches = model in names or (model == "image2" and "gpt-image-2" in names)
                 return "模型列表中已找到该模型，未生图" if matches else "模型列表可访问，未找到该名称，未生图"
             if kind == "speech" and isinstance(result.get("text"), str):
                 return "转写接口已响应静音样本"

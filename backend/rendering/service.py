@@ -396,6 +396,7 @@ def execute_render_task(task_id: str, provider_request: RenderProviderRequest) -
         return render_db.update_task(task_id, {
             "status": "completed",
             "images": images,
+            "errorMessage": response.get("warning", ""),
             "raw": _success_raw_summary(response.get("raw")),
             "finishedAt": utc_now_iso(),
         })
@@ -765,6 +766,8 @@ def _persist_results(task_id: str, images: list[dict], count: int = OUTPUT_IMAGE
                 file_path = saved["filePath"]
                 image_type = "file"
         results.append({"id": f"{task_id}-{index + 1}", "type": image_type or "url", "src": src, "filePath": file_path})
+        if image.get("caption"):
+            results[-1]["caption"] = image["caption"]
     return results
 
 
@@ -813,6 +816,7 @@ def _config_snapshot(config: dict) -> dict:
         "provider": config.get("provider", ""),
         "baseUrl": config.get("baseUrl", ""),
         "model": config.get("model", ""),
+        "responseModel": config.get("responseModel", ""),
         "endpoint": config.get("endpoint", ""),
         "apiType": config.get("apiType", ""),
     }

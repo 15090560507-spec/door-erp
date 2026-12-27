@@ -1,8 +1,8 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
-import { ArrowUp, AtSign, BookImage, Check, Download, FolderOpen, History, ImagePlus,
-  LoaderCircle, Paperclip, Plus, Search, SlidersHorizontal, Star, X, FileBox, PanelsTopLeft, RotateCcw } from "lucide-react";
+import { ArrowDown, ArrowUp, AtSign, BookImage, Check, Copy, Download, FolderOpen, History, ImagePlus,
+  LoaderCircle, Pencil, Plus, Search, SlidersHorizontal, Star, X, FileBox, FileText, PanelsTopLeft, RotateCcw, SquarePen } from "lucide-react";
 import { downloadFileFromUrl } from "@/lib/api";
 import { createRenderTask, getRenderTask, listRenderAssets, RENDER_CATEGORIES, updateRenderAsset,
   uploadRenderAsset, type RenderAsset, type RenderModelConfig, type RenderReferenceBindings,
@@ -59,12 +59,68 @@ function refsFor(task: RenderTask): RefItem[] {
   return order ? refs.sort((a,b)=>order.indexOf(a.key)-order.indexOf(b.key)) : refs;
 }
 
+function Duration({task}: {task: RenderTask}) {
+  const [now,setNow] = useState(Date.now);
+  const running = live(task);
+  useEffect(()=>{
+    if (!running) return;
+    const timer = window.setInterval(()=>setNow(Date.now()),1000);
+    return ()=>window.clearInterval(timer);
+  },[running]);
+  const seconds = Math.max(0, Math.floor(((running ? now : Date.parse(task.finishedAt)) -
+    Date.parse(task.startedAt || task.createdAt)) / 1000));
+  if (!running && !Number.isFinite(seconds)) return null;
+  return <small className="rc-row rc-duration">
+    {running ? <><LoaderCircle className="animate-spin"/>正在生成效果图</> : "生成用时"}
+    {Number.isFinite(seconds) && " " + (seconds >= 60 ? Math.floor(seconds / 60) + " 分 " : "") + seconds % 60 + " 秒"}
+  </small>;
+}
+
+function Result({task, turn, active, pick, preview, fail, locked}: {
+  task: RenderTask; turn: number; active: number; pick(n: number): void;
+  preview: Props["preview"]; fail(text: string): void; locked: boolean;
+}) {
+  const [last,setLast] = useState(0);
+  const [copied,setCopied] = useState(false);
+  const n = active >= 0 ? active : last;
+  const image = task.images[n];
+  if (!image) return null;
+  const description = image.caption || "已生成 " + task.images.length + " 张效果图。";
+  function select(i: number) {
+    setLast(i);
+    pick(i);
+  }
+  return <div className="rc-results">
+    <div className="rc-gallery">
+      <figure>
+        <Photo url={image.src} name={"第"+turn+"轮版本"+(n+1)} preview={preview}/>
+        <button className="rc-edit" aria-label="继续修改" disabled={locked} onClick={()=>select(n)}><Pencil/>编辑</button>
+        <button className="rc-download" title="下载效果图" aria-label="下载效果图"
+          onClick={()=>void downloadFileFromUrl(image.src,"效果图-"+image.id+".png").catch(e=>fail(errorText(e)))}><Download/></button>
+      </figure>
+      {task.images.length>1 && <div className="rc-variants">{task.images.map((item,i)=>
+        <button key={item.id} title={"版本 "+(i+1)} aria-label={"选择第 "+turn+" 轮版本 "+(i+1)}
+          aria-pressed={n===i} disabled={locked} onClick={()=>select(i)}><img src={item.src} alt=""/></button>)}</div>}
+    </div>
+    <p>{description}</p>
+    {task.errorMessage && <p className="rc-error">{task.errorMessage}</p>}
+    <div className="rc-row rc-actions">
+      <button title={copied?"已复制":"复制渲染要求"} aria-label="复制渲染要求" onClick={async()=>{
+        try { await navigator.clipboard.writeText(title(task)); setCopied(true); window.setTimeout(()=>setCopied(false),1800); }
+        catch { fail("无法访问剪贴板，请手动复制渲染要求"); }
+      }}>{copied?<Check/>:<Copy/>}</button>
+      <small>{[task.modelConfigSnapshot?.name,task.size?.toUpperCase(),"版本 "+(n+1)+"/"+task.images.length].filter(Boolean).join(" · ")}</small>
+    </div>
+  </div>;
+}
+
 export default function RenderChat({ source, drawing, tasks, setTasks, configs, configId, selectConfig, open, dialog, preview, message, dismiss }: Props) {
   const [catalog, setCatalog] = useState<RenderAsset[]>([]);
   const [catalogBusy, setCatalogBusy] = useState(true);
   const [pane, setPane] = useState<"history" | "library" | null>(null);
-  const [hideHistory, setHideHistory] = useState(false);
-  const [hideLibrary, setHideLibrary] = useState(false);
+  const [hideHistory, setHideHistory] = useState(true);
+  const [hideLibrary, setHideLibrary] = useState(true);
+  const [showBottom, setShowBottom] = useState(false);
   const [category, setCategory] = useState("全部");
   const [query, setQuery] = useState("");
   const [text, setText] = useState("");
@@ -89,7 +145,8 @@ export default function RenderChat({ source, drawing, tasks, setTasks, configs, 
   const pending = live(parent);
   const locked = busy || pending || source.busy;
   const assetById = useMemo(() => new Map(catalog.map(a=>[a.id,a])),[catalog]);
-  const config = configs.find(c => c.id === configId && c.enabled);
+  const compatible = configs.filter(c=>c.enabled && c.apiType!=="openai_images_generations" && c.capabilities?.imageToImage!==false);
+  const config = compatible.find(c => c.id === configId);
   const groups = new Map<string, RenderTask[]>();
   for (const t of tasks) {
     const key = thread(t);
@@ -99,6 +156,7 @@ export default function RenderChat({ source, drawing, tasks, setTasks, configs, 
   const turns = parent ? groups.get(thread(parent)) || [] : [];
   const original = parent?.files.find(f => f.role === "line_art");
   const hasLine = !!(original || source.file || source.url);
+  const fresh = !turns.length && !hasLine && !source.busy;
   const params = !parent && drawing?.params;
   const order = params ? [params.product_name, params.door_type, params.ys, source.side === "front" ? params.zmks : params.fmks,
     source.side === "front" ? params.zmls : params.fmls, params.has_outer && params.trim_style_outer, params.has_inner && params.trim_style_inner]
@@ -170,8 +228,33 @@ export default function RenderChat({ source, drawing, tasks, setTasks, configs, 
   },[selectedId, pending, setTasks]);
 
   useEffect(() => {
-    if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+    const node = scroll.current;
+    if (!node) return;
+    node.scrollTop = node.scrollHeight;
+    const observer = new ResizeObserver(()=>{ if (node.lastElementChild) node.scrollTop = node.scrollHeight; });
+    if (node.lastElementChild) observer.observe(node.lastElementChild);
+    // Once the user scrolls up, late image loads must not pull them back.
+    const stop = () => { if (node.scrollHeight - node.scrollTop - node.clientHeight > 80) observer.disconnect(); };
+    node.addEventListener("scroll",stop);
+    return ()=>{observer.disconnect();node.removeEventListener("scroll",stop);};
   },[selectedId, pending]);
+
+  useEffect(()=>{
+    if (!input.current) return;
+    input.current.style.height = "auto";
+    input.current.style.height = input.current.scrollHeight + "px";
+  },[text]);
+
+  function edit(task: RenderTask, n: number) {
+    if (task.id !== selectedId) {
+      setSelectedId(task.id);
+      setRefs([...refsFor(task), ...refs.filter(r=>r.file)]);
+      setIgnored([]);
+    }
+    setIndex(n);
+    setError("");
+    input.current?.focus();
+  }
 
   function choose(task?: RenderTask, version=0) {
     setSelectedId(task?.id || "");
@@ -180,7 +263,7 @@ export default function RenderChat({ source, drawing, tasks, setTasks, configs, 
     setText(task?.status === "failed" ? title(task) : "");
     setIgnored([]);setError("");dismiss();setPane(null);setCursor(0);
     if (task) {
-      if (configs.some(c=>c.id === task.modelConfigId && c.enabled)) selectConfig(task.modelConfigId);
+      if (compatible.some(c=>c.id === task.modelConfigId)) selectConfig(task.modelConfigId);
       setSize(task.size === "4k" || task.size === "1k" ? task.size : "2k");
     } else source.set(null);
   }
@@ -274,13 +357,9 @@ export default function RenderChat({ source, drawing, tasks, setTasks, configs, 
     onPaste={e=>{if(e.clipboardData.files.length){e.preventDefault();attach(Array.from(e.clipboardData.files),!hasLine);}}}>
     <header>
       <button title="历史对话" aria-label="历史对话" onClick={()=>panel("history")}><History/></button>
-      <h1>对话渲染</h1>
-      <button title="新建对话" aria-label="新建对话" disabled={busy || source.busy} onClick={()=>choose()}><Plus/></button>
+      <h1>{turns.length ? title(turns[0]) : "对话渲染"}</h1>
+      <button title="新建对话" aria-label="新建对话" disabled={busy || source.busy} onClick={()=>choose()}><SquarePen/></button>
       <span className="rc-spacer"/>
-      <select aria-label="图片模型" value={configId} onChange={e=>selectConfig(e.target.value)}>
-        <option value="">选择图片模型</option>
-        {configs.filter(c=>c.enabled).map(c=><option key={c.id} value={c.id} disabled={!c.hasApiKey}>{c.name || c.model}{!c.hasApiKey && "（缺少密钥）"}</option>)}
-      </select>
       <button title="专业工具与历史记录" aria-label="专业工具与历史记录" onClick={()=>open("advanced")}><SlidersHorizontal/></button>
       <button title="素材库" aria-label="素材库" onClick={()=>panel("library")}><BookImage/><span>素材库</span></button>
     </header>
@@ -297,22 +376,21 @@ export default function RenderChat({ source, drawing, tasks, setTasks, configs, 
       })}
       {!groups.size && <small>暂无历史对话</small>}
     </aside>
-    <main>
-      <div className="rc-turns" ref={scroll}>
-        {!turns.length && <div className="rc-start">
-          {source.busy ? <p>正在提取线稿…</p> : hasLine ? <>
+    <main data-fresh={fresh}>
+      <div className="rc-turns" ref={scroll} onScroll={e=>{
+        const node=e.currentTarget;
+        setShowBottom(node.scrollHeight-node.clientHeight-node.scrollTop>140);
+      }}>
+        {!turns.length && !fresh && <div className="rc-start">
+          {source.busy ? <p>正在提取线稿…</p> : <>
             <Photo file={source.file} url={source.url} name="结构线稿" preview={preview}/>
             <div className="rc-row"><strong>{drawing?.project || drawing?.customer || source.file?.name || "结构线稿"}</strong>
               <button onClick={()=>open("source")}>更换线稿</button></div>
             {order && <p>{order}</p>}
-          </> : <>
-            <button className="rc-drop" onClick={()=>upload.current?.click()}><ImagePlus/><strong>上传门体线稿</strong></button>
-            <div className="rc-row"><button onClick={()=>open("source","task")}><FolderOpen/>关联图纸</button>
-              <button onClick={()=>open("source","dxf")}><FileBox/>DXF</button>
-              <button onClick={()=>open("source","upload")}>订货单</button></div>
           </>}
         </div>}
         {turns.map((t,i)=><article key={t.id}>
+          <time dateTime={t.createdAt}>{new Date(t.createdAt).toLocaleString("zh-CN",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"})}</time>
           <div className="rc-request">
             {t.chat?.parentId && <small>基于{t.chat.imageIndex<0?"原线稿":"第 "+(turns.findIndex(o=>o.id===t.chat!.parentId)+1)+" 轮 · 版本 "+(t.chat.imageIndex+1)}</small>}
             <div className="rc-thumbs">
@@ -322,19 +400,16 @@ export default function RenderChat({ source, drawing, tasks, setTasks, configs, 
             </div>
             <p>{title(t)}</p>
           </div>
-          {live(t) ? <p className="rc-row"><LoaderCircle className="animate-spin"/>正在生成效果图…</p> :
-            t.status==="failed" ? <p className="rc-error">{t.errorMessage || "生成失败"}</p> :
-            <div className="rc-results">{t.images.map((image,n)=><figure key={image.id}>
-              <Photo url={image.src} name={"第"+(i+1)+"轮版本"+(n+1)} preview={preview}/>
-              <figcaption className="rc-row"><small>第 {i+1} 轮 · 版本 {n+1}</small>
-                <button aria-pressed={t.id===selectedId && index===n} disabled={busy} onClick={()=>choose(t,n)}>
-                  {t.id===selectedId && index===n ? <><Check/>当前底图</> : "继续修改"}</button>
-                <button title="下载效果图" aria-label="下载效果图" onClick={()=>void downloadFileFromUrl(image.src,"效果图-"+image.id+".png").catch(e=>setError(errorText(e)))}><Download/></button>
-              </figcaption>
-            </figure>)}</div>}
+          <Duration task={t}/>
+          {t.status==="failed" ? <p className="rc-error">{t.errorMessage || "生成失败"}</p> :
+            <Result task={t} turn={i+1} active={selectedId===t.id?index:-1} pick={n=>edit(t,n)}
+              preview={preview} fail={setError} locked={locked}/>}
         </article>)}
       </div>
       <div className="rc-compose">
+        {fresh && <h2>想生成什么样的门？</h2>}
+        {showBottom && !!turns.length && <button className="rc-bottom" aria-label="回到最新消息" title="回到最新消息"
+          onClick={()=>scroll.current?.scrollTo({top:scroll.current.scrollHeight,behavior:"smooth"})}><ArrowDown/></button>}
         {(error || message) && <div className="rc-row rc-error" role="status">{error || message}<button aria-label="关闭提示" onClick={()=>{setError("");dismiss();}}><X/></button></div>}
         {parent && <div className="rc-row"><small>{parent.images[index] ? "续改第 "+(turns.indexOf(parent)+1)+" 轮 · 版本 "+(index+1) : "使用原线稿"}</small>
           {parent.images[index] && <button onClick={()=>setIndex(-1)}><RotateCcw/>从线稿重做</button>}</div>}
@@ -363,8 +438,8 @@ export default function RenderChat({ source, drawing, tasks, setTasks, configs, 
             {!options.length && <small>没有匹配的素材</small>}
             <button onClick={()=>setCursor(0)}>关闭</button>
           </div>}
-          <textarea aria-label="渲染要求" ref={input} rows={2} maxLength={3600} disabled={busy}
-            placeholder={parent?"例如：仅换成 3 号色，保留拉手和门框":"例如：2.5号色，XZ-802，铜门直丝拉丝，白色背景"}
+          <textarea aria-label="渲染要求" ref={input} rows={1} maxLength={3600} disabled={busy}
+            placeholder={parent?"描述想修改的地方…":"描述门的款式、颜色和细节…"}
             value={text} onChange={e=>{setText(e.target.value);setCursor(e.target.selectionStart);setError("");}}
             onSelect={e=>setCursor(e.currentTarget.selectionStart)}
             onKeyDown={e=>{
@@ -374,15 +449,26 @@ export default function RenderChat({ source, drawing, tasks, setTasks, configs, 
             }}/>
           <div className="rc-row">
             <input ref={upload} hidden type="file" accept="image/*" multiple aria-label="上传图片" onChange={e=>{attach(Array.from(e.target.files||[]),!hasLine);e.target.value="";}}/>
-            <button title={hasLine?"临时参考图":"上传线稿"} aria-label={hasLine?"临时参考图":"上传线稿"} onClick={()=>upload.current?.click()} disabled={locked}><Paperclip/><span>{hasLine?"临时参考图":"线稿"}</span></button>
+            <button title={hasLine?"临时参考图":"上传线稿及参考图"} aria-label={hasLine?"临时参考图":"上传线稿"} onClick={()=>upload.current?.click()} disabled={locked}><Plus/></button>
             <button title="引用素材" aria-label="引用素材" onClick={()=>insert()}><AtSign/></button>
             <span className="rc-spacer"/>
+            <select aria-label="图片模型" value={config?.id || ""} onChange={e=>selectConfig(e.target.value)}>
+              <option value="">选择图片模型</option>
+              {compatible
+                .map(c=><option key={c.id} value={c.id} disabled={!c.hasApiKey}>{c.name || c.model}{!c.hasApiKey && "（缺少密钥）"}</option>)}
+            </select>
             <select aria-label="清晰度" value={size} onChange={e=>setSize(e.target.value)}>{["1k","2k","4k"].map(s=><option key={s} value={s}>{s.toUpperCase()}</option>)}</select>
             <select aria-label="生成数量" value={count} onChange={e=>setCount(+e.target.value)}><option value="1">1 张</option><option value="2">2 张</option></select>
             <button className="rc-send" aria-label="发送生成" title="发送生成" onClick={()=>void send()} disabled={locked||!!ambiguous.length||catalogBusy||!!mention}>
               {busy||pending?<LoaderCircle className="animate-spin"/>:<ArrowUp/>}</button>
           </div>
         </div>
+        {fresh && <div className="rc-sources">
+          <button onClick={()=>upload.current?.click()}><ImagePlus/>上传线稿</button>
+          <button onClick={()=>open("source","task")}><FolderOpen/>关联图纸</button>
+          <button onClick={()=>open("source","dxf")}><FileBox/>DXF</button>
+          <button onClick={()=>open("source","upload")}><FileText/>订货单</button>
+        </div>}
       </div>
     </main>
     <aside className="rc-library">

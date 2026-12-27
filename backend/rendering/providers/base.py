@@ -160,7 +160,7 @@ def openai_join_url(base_url: str, endpoint: str) -> str:
         clean_path = clean_path[3:]
     if clean_path.startswith("v1/") or lower_base_path.endswith("/v1"):
         return f"{base}/{clean_path}"
-    if clean_path.startswith("images/"):
+    if clean_path.startswith("images/") or clean_path == "responses":
         return f"{base}/v1/{clean_path}"
     return f"{base}/{clean_path}"
 

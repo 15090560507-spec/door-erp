@@ -19,12 +19,19 @@ class ProviderCapabilities(BaseModel):
     asyncTask: bool = False
 
 
+class ModelDiscovery(BaseModel):
+    configId: str = ""
+    baseUrl: str
+    apiKey: str = ""
+
+
 class RenderModelConfigCreate(BaseModel):
     name: str
     provider: str = "image2_proxy"
     baseUrl: str
     apiKey: str = ""
     model: str
+    responseModel: str = ""
     endpoint: str = "/images/edits"
     apiType: str = "openai_images_edits"
     capabilities: ProviderCapabilities = Field(default_factory=ProviderCapabilities)
@@ -39,6 +46,7 @@ class RenderModelConfigUpdate(BaseModel):
     baseUrl: str | None = None
     apiKey: str | None = None
     model: str | None = None
+    responseModel: str | None = None
     endpoint: str | None = None
     apiType: str | None = None
     capabilities: ProviderCapabilities | None = None

@@ -132,7 +132,8 @@ export default function ModelsPage() {
             <p className="mt-1.5 break-all text-[13px] text-zinc-600">效果渲染 · 微信效果图：{weixin?.name || "无可用图生图模型"}</p>
             {!images.length && <p className="border-b border-zinc-200 py-4 text-sm text-zinc-500">暂无生图模型</p>}
             {images.map(image => (
-              <ModelRow kind="image" imageId={image.id} key={image.id + (image.updatedAt || "")} name={image.name} address={[image.model, image.baseUrl].filter(Boolean).join(" · ")}
+              <ModelRow kind="image" imageId={image.id} key={image.id + (image.updatedAt || "")} name={image.name}
+                address={[image.apiType === "openai_responses" && "Responses", image.responseModel, image.model, image.baseUrl].filter(Boolean).join(" · ")}
                 ready={Boolean(image.hasApiKey && image.baseUrl && image.model)} disabled={!image.enabled}
                 edit={() => setEditor({ kind: "image", config: image })}>
                 <button type="button" role="switch" aria-label={image.name} aria-checked={image.enabled}

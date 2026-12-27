@@ -102,6 +102,7 @@ class RenderDatabase:
             "baseUrl": data.get("baseUrl", "").strip(),
             "apiKey": data.get("apiKey", "").strip(),
             "model": data.get("model", "").strip(),
+            "responseModel": data.get("responseModel", "").strip(),
             "endpoint": data.get("endpoint", "/images/edits").strip() or "/images/edits",
             "apiType": data.get("apiType", "openai_images_edits"),
             "capabilities": _capabilities_dict(data.get("capabilities")),
