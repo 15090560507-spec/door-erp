@@ -1144,6 +1144,77 @@ def sample_image(rgb=(82, 78, 92)):
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
+def test_design_collects_parts_before_one_render_and_keeps_order(preview, setup):
+    send, render, line, model = preview
+    model.reset_mock()
+    command = "参考图：门板、门套、盘龙、门框花枝、造型线条，生成正面效果图订单；要求：圆仅定位"
+    assert "门扇" in send("parts", command).json()["reply"]
+    assert "第 2 张" in send("first-pic", "", images=[sample_image()]).json()["reply"]
+    assert "第 2 张" in send("progress", "查看参考图").json()["reply"]
+    assert "已收 1/5" in send("first-pic", "", images=[sample_image()]).json()["reply"]
+    assert "门套" in send("early", "确认").json()["reply"]
+    assert "第 5 张" in send("more", "", images=[sample_image()] * 3).json()["reply"]
+    offer = send("last", "", images=[sample_image()]).json()["reply"]
+    assert "杭州张老板" in offer and "确认" in offer and "圆仅定位" in offer and "正面效果图订单" in offer
+    assert "3.圆盘" in offer and "4.门框花枝" in offer
+    assert "确认" in send("quoted", "确认", quoted=True).json()["reply"]
+    render.assert_not_called()
+    assert send("yes", "确认").content == b"composite"
+    render.assert_called_once()
+    req = render.call_args.args[0]
+    assert req.count == 1 and req.labeled_prompt
+    assert [r["targetRole"] for r in req.all_references] == ["panel", "trim", "panel", "frame", "panel"]
+    assert all(word in req.prompt for word in ["图4：圆盘造型", "圆仅定位", "图5：花件", "图1的门框", "图6：造型线条"])
+    assert line.call_args.args[0]["zmks"] == "平板"
+    send("yes", "确认")
+    assert send("repeat", "生成正面效果图订单").content == b"composite"
+    render.assert_called_once()
+    model.assert_not_awaited()
+    with wx.db() as con:
+        assert not con.execute("SELECT 1 FROM design_refs").fetchone()
+
+
+def test_design_auto_matches_and_accepts_new_notes_without_losing_images(preview):
+    send, render, _, _ = preview
+    assert "自动匹配" in send("start", "参考图：两张").json()["reply"]
+    send("images", "", images=[sample_image()] * 2)
+    assert "圆内做盘龙" in send("note", "要求：圆内做盘龙").json()["reply"]
+    offer = send("adjust", "颜色深一点").json()["reply"]
+    assert "圆内做盘龙" in offer and "自动匹配" in offer and "深一点" in offer
+    render.assert_not_called()
+    assert send("approve", "确认").content.startswith(b"\xff\xd8")
+    render.assert_called_once()
+    req = render.call_args.args[0]
+    assert len(req.all_references) == 2 and "图3：自动匹配" in req.prompt and "圆内做盘龙" in req.prompt
+
+
+def test_design_rejects_wrong_order_stale_or_changed_refs(preview):
+    send, render, _, model = preview
+    add_single_door(send, model)
+    command = "参考图：定位图、花枝"
+    images = [sample_image()] * 2
+    assert "本批未采用" in send("many", command, images=images+[sample_image()]).json()["reply"]
+    assert "已取消" in send("cancel", "取消").json()["reply"]
+    assert "确认" in send("parts", command, images=images).json()["reply"]
+    send("switch", "切换到杭州张老板")
+    send("back", "切换到王老板")
+    assert "未调用" in send("no", "确认生成效果图").json()["reply"]
+    send("parts2", command, images=images)
+    with wx.db() as con:
+        con.execute("UPDATE design_refs SET expires=0")
+    assert "已失效" in send("expire", "确认").json()["reply"]
+    send("parts3", command, images=images)
+    with wx.db() as con:
+        con.execute("UPDATE design_refs SET payload=replace(payload,'花枝','门框')")
+    assert "未调用" in send("invalid", "确认").json()["reply"]
+    render.assert_not_called()
+    send("parts4", "正面门板参考图")
+    assert "确认" in send("pic", "", images=[sample_image()]).json()["reply"]
+    assert send("ok", "确认").content.startswith(b"\xff\xd8")
+    assert "图2：门扇款式" in render.call_args.args[0].prompt
+    render.assert_called_once()
+
+
 def test_weixin_customer_swatch_replaces_old_render_without_editing_draft(preview, setup):
     send, render, _, model = preview
     add_single_door(send, model, "钱国军")

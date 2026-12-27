@@ -8,7 +8,7 @@ from typing import Iterable
 
 import numpy as np
 from fastapi import HTTPException, UploadFile
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 from psd_tools.constants import Compression
 
 from .database import render_db
@@ -181,6 +181,7 @@ async def create_render_task_request(
     reference_uses: list[str] | None = None,
     edit_mask: UploadFile | None = None,
     thread_id: str = "",
+    reference_regions: dict | None = None,
 ) -> tuple[dict, RenderProviderRequest]:
     config = render_db.get_model_config(model_config_id, include_secret=True)
     if not config:
@@ -315,11 +316,12 @@ async def create_render_task_request(
     if source_type in {"task", "dxf"}:
         effective_prompt += (
             "\n以结构线稿的可见轮廓为准。门套压住门框，门框压住门扇，"
-            "被遮住的边不外露，不得增加套框、装饰条或双缝。保留实际门缝和五金位置。"
+            "被遮住的边不外露，不得把框扇搭接线做成额外套框、装饰条或双缝。保留实际门缝和五金位置。"
             "若分区内画有连续等距竖条，须从首条到末条铺满原分区，保留条数、间距和上下留边，"
             "表现为同材质的立体压纹，不能缩成几根边饰或改为平板。"
         )
     chat_info = None
+    guide = None
     if chat:
         # Multipart groups uploads by role, while users refer to the displayed image numbers.
         if reference_order and (len(reference_order) != len(ordered_refs) or set(reference_order) != set(ordered_refs)):
@@ -327,18 +329,23 @@ async def create_render_task_request(
         references = [ordered_refs[k] for k in reference_order] if reference_order else list(ordered_refs.values())
         if reference_uses and (
             not reference_order or len(reference_uses) != len(references)
-            or any(use not in {"component", "texture", "color", "door-texture", "door-color"} for use in reference_uses)
+            or any(use not in {"component", "texture", "color", "door-texture", "door-color", "locator", "auto", *DECOR_USES}
+                   for use in reference_uses)
         ):
             raise HTTPException(400, "参考图用途与图片不匹配，请检查后重新提交")
         uses = {}
+        if reference_regions and not set(reference_regions).issubset(reference_order or []):
+            raise HTTPException(400, "参考图与定位范围不匹配，请重新框选")
+        regions, markers = {}, {}
         prior_uses = ((parent or {}).get("chat") or {}).get("referenceUses") or {}
         chat_info = {"message": prompt.strip(), "parentId": parent_id, "imageIndex": parent_index,
                      "references": [r.get("assetId") or r["id"] for r in references],
-                     "referenceUses": uses,
+                     "referenceUses": uses, "referenceRegions": regions,
                      "threadId": ((parent.get("chat") or {}).get("threadId") or parent_id) if parent else thread_id}
         labels = ["图1：结构线稿，门框覆盖门扇线条，保持门框、分区、比例与开向。"]
         if previous:
             labels.append("图2：用户选中的上一版效果。只修改本轮要求的部分，其他外观和构图保持不变。")
+        has_design = False
         for i, ref in enumerate(references):
             # Keep the use attached to a stable asset/file id, not a picture number:
             # the previous result can occupy picture 2 on the next turn.
@@ -348,9 +355,30 @@ async def create_render_task_request(
                 default = "door-" + default
             use = reference_uses[i] if reference_uses else prior_uses.get(key, default)
             uses[key] = use
+            has_design |= use in DECOR_USES or use in ("locator", "auto") or (
+                use == "component" and ref["targetRole"] in {"panel", "frame", "trim"})
+            if use in DECOR_USES and ref["targetRole"] not in {"panel", "frame", "trim", "glass"}:
+                raise HTTPException(400, "装饰造型请选择门扇、门框、门套或玻璃")
             if ref["role"] == "component_reference" and use != "component":
-                ref["category"] = "纹理" if use.endswith("texture") else "颜色"
-            labels.append(_chat_reference_label(len(labels) + 1, ref, use))
+                ref["category"] = REFERENCE_CATEGORIES[use]
+            number = len(labels) + 1
+            labels.append(_chat_reference_label(number, ref, use))
+            if reference_regions and reference_order[i] in reference_regions:
+                box = reference_regions[reference_order[i]]
+                if (use not in {"auto", "component", *DECOR_USES} or not isinstance(box, list) or len(box) != 4
+                        or not all(type(n) is int and 0 <= n <= 1000 for n in box)
+                        or box[0] >= box[2] or box[1] >= box[3]):
+                    raise HTTPException(400, "定位范围无效，请重新框选")
+                regions[key] = markers[number] = box
+                labels[-1] += (f" 仅限定位图编号{number}的框内，左上为原点，"
+                               f"横向{box[0]/10:g}%至{box[2]/10:g}%，纵向{box[1]/10:g}%至{box[3]/10:g}%。")
+        if markers:
+            guide = _placement_guide(line_info, markers)
+            labels.append(f"图{len(labels)+1}：图1的定位副本。框内数字对应参考图编号，优先于自动匹配。"
+                          "框是最大范围，仍沿框内的定位圆或路径塑形；不得输出色框、编号或标记。")
+        if has_design or any(word in prompt for word in ("定位圆", "盘龙", "花枝", "线条造型", "简图定位")):
+            side = "背面" if source_side == "back" else "正面"
+            effective_prompt += "\n" + side + "造型约束：" + DESIGN_RULES
         if mask_info:
             base_number = 2 if previous else 1
             if not previous:
@@ -374,7 +402,7 @@ async def create_render_task_request(
         "chat": chat_info,
         "count": output_count,
         "selectedAssetIds": selected_asset_ids,
-        "files": [line_info] + ([dxf_info] if dxf_info else []) + ([style_info] if style_info else []) + temp_infos + bound_upload_infos + ([mask_info] if mask_info else []),
+        "files": [line_info] + ([dxf_info] if dxf_info else []) + ([style_info] if style_info else []) + temp_infos + bound_upload_infos + ([guide] if guide else []) + ([mask_info] if mask_info else []),
         "renderMode": normalized_mode,
         "sourceType": source_type if source_type in {"task", "dxf", "image"} else "image",
         "sourceSide": source_side if source_side in {"front", "back"} else "front",
@@ -390,11 +418,26 @@ async def create_render_task_request(
         line_art=line_info,
         style_reference=previous or style_info,
         assets=references if chat else library_assets,
-        temp_assets=[] if chat else bound_upload_infos + temp_infos,
+        temp_assets=([guide] if guide else []) if chat else bound_upload_infos + temp_infos,
         labeled_prompt=chat,
         edit_mask=mask_info,
     )
     return task, provider_request
+
+
+DECOR_USES = {"disc": "圆盘造型", "ornament": "花件", "molding": "造型线条"}
+REFERENCE_CATEGORIES = {**DECOR_USES, "locator": "定位图", "auto": "其他", "texture": "纹理",
+                        "door-texture": "纹理", "color": "颜色", "door-color": "颜色"}
+DESIGN_RULES = (
+    "一次合成一套完整门体。图1和标注参数决定外形、扇数、开向、框套宽度、分格、缝隙与五金位置，"
+    "不得照搬参考照片的门型、视角、尺寸或背景。已有明确细节和重复线条照图1保留。"
+    "仅在用户指定或与参考图案明确对应的简画位置补造型：圆弧、外包框和引导线限定位置、范围与走向，"
+    "不是额外的金属圈、线槽或边框。其余真实构件、圆形拉手和玻璃边界不作占位符。"
+    "独立装饰图优先于对应部件款式图；只有整扇参考图时直接提取其中对应的图案。"
+    "圆盘按图1圆心和直径等比内接，不超出圆周；对开门若两半圆隔中缝相对，合为一个连续图案，"
+    "保留中缝，不复制两套。花枝随定位区舒展，造型线条沿原路径收口，不能横跨其他分区。"
+    "不得在无依据处添加图案。后续只改本轮指定内容，局部编辑以选区为限。"
+)
 
 
 def _chat_reference_label(number: int, ref: dict, use: str) -> str:
@@ -402,17 +445,61 @@ def _chat_reference_label(number: int, ref: dict, use: str) -> str:
     name = ref.get("name") or ref["originalName"]
     part = {"panel": "门扇", "frame": "门框", "trim": "门套", "glass": "玻璃", "hardware": "五金"}[role]
     target = "整门金属面（门扇、门框和门套，不含五金和玻璃）" if use.startswith("door-") else part
+    if use == "auto":
+        return (f"图{number}：自动匹配「{name}」。按图中主体与图1的轮廓、位置和本轮要求，识别是门扇、门框、门套、"
+                "圆盘、花枝、线条、五金还是表面样板，只取对应部分。整门照片优先提取门扇装饰；"
+                "纯色或纹理样板只作用于整门金属面，不改变五金与玻璃。明确指定用途的图优先，不确定不添加。")
+    if use == "locator":
+        return (f"图{number}：装饰定位图。只取图中简画的圆、路径及手绘框所标的位置与大小，映射到图1。"
+                "手绘框内数字对应素材发送序号（不含图1，包含定位图本身），不复制标记、文字、底色或门型。")
     if use in {"texture", "door-texture"}:
         return (f"图{number}：纹理「{name}」，仅将表面纹路、走向和质感应用于{target}。"
                 "不取样板颜色、形状或款式，不改变原有分格、压纹和结构。")
     if use in {"color", "door-color"}:
         return f"图{number}：颜色「{name}」，仅将色调和明暗应用于{target}，不采用其纹理、款式或结构。"
+    if use in DECOR_USES:
+        detail = {
+            "disc": "提取圆盘内的主体纹样、朝向、浮雕层次和镂空细节，填入对应定位圆，不能只做一个空圈",
+            "ornament": "提取花件或花枝的主枝走向、分支、疏密、层次和连接方式，贴合对应轮廓",
+            "molding": "提取装饰线的断面、线脚、转角和起伏，沿简画线的路径和端点成形",
+        }[use]
+        return (f"图{number}：{DECOR_USES[use]}「{name}」，仅用于图1的{part}。{detail}。"
+                "只取造型，不替换底板、五金或其他部件，表面服从指定色板和纹理。")
     if role == "panel":
         return (f"图{number}：门扇款式「{name}」，只将门扇的造型和装饰细节用于图1的门扇。"
                 "分格、尺寸和比例服从图1，不复制门框、五金或背景。颜色和纹理以专用样板为准。")
     category = ref.get("category")
     label = category if role == "hardware" and category in {"花件", "拉手", "合页", "锁具"} else part
     return f"图{number}：{label}「{name}」，只参考{label}的款式，保持图1的位置、比例和其他部件不变。"
+
+
+def _placement_guide(line_info, markers):
+    # Keep the original CAD clean. Supply a separate annotated copy to the
+    # same model call, with the current turn's image numbers (including edits).
+    try:
+        with Image.open(line_info["filePath"]) as raw:
+            if raw.width * raw.height > 25_000_000:
+                raise HTTPException(413, "定位底图过大，请使用 2500 万像素以内的线稿")
+            raw.draft("RGB", (1600, 1600))
+            image = ImageOps.exif_transpose(raw).convert("RGBA")
+        image.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+        canvas = Image.new("RGB", image.size, "white")
+        canvas.paste(image, mask=image.getchannel("A"))
+        draw = ImageDraw.Draw(canvas)
+        width = max(2, max(image.size) // 480)
+        try:
+            font = ImageFont.load_default(size=width * 7)
+        except TypeError:  # Pillow 10.0
+            font = ImageFont.load_default()
+        for number, box in markers.items():
+            x, y, right, bottom = [round(v * (image.size[i % 2] - 1) / 1000) for i, v in enumerate(box)]
+            draw.rectangle((x, y, right, bottom), outline="#e32755", width=width)
+            draw.text((x+width, y+width), str(number), fill="white", stroke_width=width,
+                      stroke_fill="#e32755", font=font)
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise HTTPException(400, "线稿无法生成定位图，请重新上传") from exc
+    saved = save_bytes(_png(canvas), "placement.png", "temp")
+    return {**saved, "id": saved["fileId"], "role": "placement", "mimeType": "image/png"}
 
 
 def _normalize_reference_bindings(raw: dict | None, legacy_asset_ids: list[str]) -> dict:

@@ -22,6 +22,7 @@ from auth import ENTRY_ROLES, require_roles, user_db
 from config import DATA_DIR
 from door_intake import CLARIFICATIONS, FIELDS, Intake, extract_fields, validated_jpeg
 import weixin_agent
+import weixin_design
 import weixin_effect
 import weixin_orders
 import weixin_quote
@@ -69,6 +70,8 @@ def db():
                 CREATE TABLE IF NOT EXISTS focus (draft_id TEXT PRIMARY KEY, action TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS swatches (draft_id TEXT PRIMARY KEY, mode TEXT NOT NULL,
                     image BLOB, expires INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS design_refs (draft_id TEXT PRIMARY KEY, payload TEXT NOT NULL,
+                    expires INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS effects (draft_id TEXT PRIMARY KEY, offer TEXT, expires INTEGER,
                     task_id TEXT, started INTEGER);
                 CREATE TABLE IF NOT EXISTS quote_offers (draft_id TEXT PRIMARY KEY, request_key TEXT,
@@ -89,6 +92,8 @@ def db():
             con.execute("DELETE FROM drafts WHERE updated < ?", (cutoff,))
             con.execute("DELETE FROM focus WHERE draft_id NOT IN (SELECT id FROM drafts)")
             con.execute("DELETE FROM swatches WHERE expires<=? OR draft_id NOT IN (SELECT id FROM drafts WHERE active=1)",
+                        (int(time.time()),))
+            con.execute("DELETE FROM design_refs WHERE expires<=? OR draft_id NOT IN (SELECT id FROM drafts WHERE active=1)",
                         (int(time.time()),))
             weixin_quote.init_log(con)
             # Keep completed work when switching customers, never an approval or a pending delivery.
@@ -614,14 +619,25 @@ async def receive(body: Message, request: Request):
             original = body.text
             active = con.execute("SELECT * FROM drafts WHERE generation=? AND active=1", (generation,)).fetchone()
             pending = active and con.execute("SELECT * FROM swatches WHERE draft_id=?", (active["id"],)).fetchone()
+            design_row = active and con.execute("SELECT payload FROM design_refs WHERE draft_id=?", (active["id"],)).fetchone()
+            if design_row and not body.images and compact_request(body.text) in {"查看参考图", "参考图进度"}:
+                staged = weixin_design.Design(**json.loads(design_row["payload"]))
+                progress = staged.summary() + "\n已收齐，请核对上一条出图确认。" if staged.ready else staged.waiting()
+                return {"reply": weixin_orders.label(active) + "\n" + progress}
             if not body.images and re.fullmatch(
                     r"(?:你|您)?(?:能|可以)?(?:理解|明白|听懂|懂|知道)(?:了)?(?:我的?意思|我说的|我想要什么)?(?:了)?(?:吗|没|了吗|没有)",
                     compact_request(body.text)):
                 _, state, quote = order_state(con, active)
                 return {"reply": recap(active, state, pending, quote)}
-            sample_mode, selection = weixin_orders.color_request(
-                con, uid, generation, body.text, bool(body.images), pending)
-            if (not sample_mode and not selection and not body.images and not menu
+            # Select the active order before accepting reference photos. Never infer a different
+            # customer from the filenames or the design note.
+            design_message = bool(re.match(r"^(?:请|帮我)?(?:按|用)?(?:这单|本单)?参考图\s*[:：]", body.text))
+            if design_message or (design_row and not body.text):
+                sample_mode, selection = "", None
+            else:
+                sample_mode, selection = weixin_orders.color_request(
+                    con, uid, generation, body.text, bool(body.images), pending)
+            if (not design_message and not sample_mode and not selection and not body.images and not menu
                     and drawing_request(body.text) in (None, "check_order")):
                 selection = weixin_orders.select(con, uid, generation, body.text)
             unresolved = selection.reply if selection and selection.unresolved else ""
@@ -643,10 +659,23 @@ async def receive(body: Message, request: Request):
         view = body.text == "查看草稿" and not body.images
         offer, last_mode = render_context(state)
         same_order = current and current["active"] and not selection and not inline
+        design = None
+        design_action = ""
+        if not selection and not inline and not menu and (design_row or "参考图" in body.text):
+            design, design_action, notice = await run_in_threadpool(
+                weixin_design.collect, body.text, body.images, design_row and design_row["payload"],
+                weixin_effect.tone_request(body.text) or drawing_request(body.text, draft), offer)
+            if design and not same_order:
+                design, design_action, notice = None, "", "请先发“最近订单”选定客户，再发送参考图。"
+            if design and design_action == "confirm" and body.quoted:
+                design_action = design.mode
+            if design or notice:
+                sample_mode = ""
+                navigation_reply = (weixin_orders.label(current) + "\n" if current and notice else "") + notice
         # An uncaptioned photo after a render may be a color card or new order data.
         # Stage it without OCR or a paid offer until the user specifies its purpose.
         has_render = any(weixin_effect.task_ids(state).values())
-        stage_photo = same_order and not pending and not body.text and len(body.images) == 1 and (offer or has_render)
+        stage_photo = same_order and not design and not pending and not body.text and len(body.images) == 1 and (offer or has_render)
         if stage_photo:
             sample_mode = last_mode
         if same_order and pending and pending["image"] and not body.images and compact_request(body.text) == "按图录入":
@@ -660,7 +689,9 @@ async def receive(body: Message, request: Request):
             drawing = "confirm" if state["offer"] else "view"
         tone = ""
         edit_text = body.text
-        if same_order and not body.images:
+        if design:
+            drawing = design_action
+        elif same_order and not body.images:
             retry = drawing == "effect" and re.search("重新|再生成|再出", body.text)
             if pending and drawing in {"front", "back", "both", "effect"}:
                 drawing = sample_mode = pending["mode"] if retry else drawing
@@ -680,7 +711,7 @@ async def receive(body: Message, request: Request):
         if inline:
             view, drawing = False, None
         quote_action = None
-        if not inline and not body.images and not navigation_reply and not unresolved and not sample_mode:
+        if not design and not inline and not body.images and not navigation_reply and not unresolved and not sample_mode:
             quote_action = weixin_quote.intent(body.text, previous_quote and not previous_quote["quote_id"])
         # A price question need not be a request to start a new quotation.
         ask = ((quote_action == "ask" and not re.search(r"\d", body.text) and not re.fullmatch(
@@ -775,7 +806,7 @@ async def receive(body: Message, request: Request):
                 navigation_reply = (f"{customer} · {target}\n请在 5 分钟内发一张颜色样板，收到后会先请你确认。"
                                     "只用于本次渲染，不修改订单色号。")
                 wait_for_sample = True
-        elif drawing == "confirm" and pending and not activate:
+        elif drawing == "confirm" and pending and not activate and not design:
             sample = pending["image"]
         data = None
         sheet = None
@@ -800,9 +831,9 @@ async def receive(body: Message, request: Request):
         elif new:
             reply = "已切换到新单。请发客户、门型和尺寸。"
         elif drawing == "cancel" and not body.images:
-            reply = "已取消本次确认，未开始渲染。" if pending or (state and state["offer"]) else "没有待确认的效果图请求，已提交的任务不会取消。"
+            reply = "已取消本次确认，未开始渲染。" if pending or design_row or (state and state["offer"]) else "没有待确认的效果图请求，已提交的任务不会取消。"
         elif drawing:
-            if body.images and not sample:
+            if body.images and not sample and not design:
                 reply = "本次未出图。请先补充订单资料，再单独发送出图要求。"
             elif not current:
                 reply = "暂无当前草稿，请发客户、门型和尺寸。"
@@ -816,7 +847,8 @@ async def receive(body: Message, request: Request):
                 reply = report.required
                 if not reply and drawing != "sheet":
                     effect = await weixin_effect.prepare(drawing, state, report.form, request.app.state,
-                                                         edit_text if drawing == "edit" else "", swatch=sample, tone=tone)
+                                                         edit_text if drawing == "edit" else "", swatch=sample, tone=tone,
+                                                         design=design)
                     reply, sheet = effect.reply, effect.image
                 elif not reply:
                     try:
@@ -852,6 +884,10 @@ async def receive(body: Message, request: Request):
             # A sample belongs to one short-lived approval on this customer's draft.
             if active and pending:
                 con.execute("DELETE FROM swatches WHERE draft_id=?", (active["id"],))
+            if design_row:
+                con.execute("DELETE FROM design_refs WHERE draft_id=?", (active["id"],))
+            if design and (navigation_reply or (effect and effect.offer)):
+                con.execute("INSERT INTO design_refs VALUES (?,?,?)", (active["id"], design.serialize(), now + 300))
             if wait_for_sample or (sample and effect and effect.offer):
                 con.execute("INSERT OR REPLACE INTO swatches VALUES (?,?,?,?)",
                             (current["id"], sample_mode, sample, now + 300))

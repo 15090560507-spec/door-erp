@@ -2,15 +2,17 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import RenderRecents from "./RenderRecents";
+import RenderPlacement, { type Placement } from "./RenderPlacement";
 import RenderStudio, {type StudioItem,type StudioEdit} from "./RenderStudio";
 import { ArrowDown, ArrowUp, AtSign, BookImage, Check, Copy, Download, FolderOpen, History, ImagePlus, MessageSquare, ScanEye,
-  LoaderCircle, Pencil, Plus, Search, SlidersHorizontal, Star, X, FileBox, FileText, Trash2, RotateCcw, SquarePen } from "lucide-react";
+  LoaderCircle, Pencil, Plus, Search, SlidersHorizontal, Star, X, FileBox, FileText, Trash2, RotateCcw, SquarePen, Scan } from "lucide-react";
 import { downloadFileFromUrl } from "@/lib/api";
 import { askRenderQuestion, listRenderConversations, getRenderConversation, type RenderConversation, deleteRenderAsset,
   type RenderAnswer, createRenderTask, getRenderTask, listRenderAssets, updateRenderAsset,
   uploadRenderAsset, type RenderAsset, type RenderModelConfig, type RenderReferenceBindings, type RenderReferenceUse,
-  type RenderReferenceRole as Role, type RenderTask, type RenderTaskFile } from "@/lib/renderApi";
-import { CHAT_CATEGORIES, chatReferenceUse, renderCategoryLabel, renderCategoryRole } from "@/lib/renderAssetCategories";
+  type RenderReferenceRole as Role, type RenderTask, type RenderTaskFile, type ReferenceRegion } from "@/lib/renderApi";
+import { CHAT_CATEGORIES, chatReference as initialReference, chatReferenceUse, decorationKinds, drawingDesign,
+  isDecoration, renderCategoryLabel } from "@/lib/renderAssetCategories";
 import { matchAssets, searchAssets } from "@/lib/renderMentions";
 import { restoreRenderHistory } from "@/lib/renderHistory";
 import { renderIntent, renderOptions, type RenderAction } from "@/lib/renderIntent";
@@ -31,7 +33,7 @@ type Props = {
   dismiss(): void;
 };
 const roles = { panel: "门扇", frame: "门框", trim: "门套", hardware: "五金", glass: "玻璃" };
-const purposes = { panel: "门扇款式", frame: "门框", trim: "门套款式", hardware: "五金", glass: "玻璃", texture: "纹理", color: "颜色" };
+const purposes = { panel: "门扇款式", frame: "门框", trim: "门套款式", ...decorationKinds, hardware: "五金", glass: "玻璃", texture: "纹理", color: "颜色" };
 const roleKeys = Object.keys(roles) as Role[];
 const thread = (t: RenderTask) => t.chat?.threadId || t.id;
 const title = (t: RenderTask) => t.chat?.message || restoreRenderHistory(t).prompt || "历史效果图";
@@ -41,22 +43,22 @@ const turnTitle = (t: Turn) => "answer" in t ? t.question : title(t);
 const actionLabels = {text:"问答",vision:"看图",render:"生图"};
 const actions = ["text", "vision", "render"] as const;
 const errorText = (e: unknown) => (e as {userMessage?: string})?.userMessage || (e as Error)?.message || "操作失败，请重试";
-type RefItem = { key: string; role: Role; use?: RenderReferenceUse; file?: File; stored?: RenderTaskFile; assetId?: string };
+type RefItem = { key: string; role: Role; use?: RenderReferenceUse; file?: File; stored?: RenderTaskFile; assetId?: string;
+  region?: ReferenceRegion; placedOn?: File | string };
 
-function initialReference(category: string, name: string) {
-  const use = chatReferenceUse(category, name);
-  // Multipart uploads keep their existing five part buckets. A whole-door
-  // finish travels in the panel bucket with its own explicit scope.
-  const role: Role = use === "component" && category ? renderCategoryRole(category) : "panel";
-  return {use, role};
+function materialKind(use: RenderReferenceUse) {
+  if (isDecoration(use)) return use;
+  if (use==="color" || use==="door-color") return "color";
+  if (use==="texture" || use==="door-texture") return "texture";
+  return null;
 }
 
-function finishKind(use: RenderReferenceUse) {
-  return use==="component" ? null : use.endsWith("color") ? "color" : "texture";
+function canPlace(use: RenderReferenceUse) {
+  return use==="auto" || use==="component" || isDecoration(use);
 }
 
 function chatAsset(asset: RenderAsset) {
-  const finish = finishKind(chatReferenceUse(asset.category, asset.name));
+  const finish = materialKind(chatReferenceUse(asset.category, asset.name));
   return {...asset, category:finish ? purposes[finish] : renderCategoryLabel(asset.category)};
 }
 
@@ -86,7 +88,7 @@ function refsFor(task: RenderTask): RefItem[] {
   ]);
   const order = task.chat?.references;
   if (order) refs.sort((a,b)=>order.indexOf(a.key)-order.indexOf(b.key));
-  return refs.map(r=>({...r,use:task.chat?.referenceUses?.[r.key]}));
+  return refs.map(r=>({...r,use:task.chat?.referenceUses?.[r.key],region:task.chat?.referenceRegions?.[r.key]}));
 }
 
 function Duration({task}: {task: RenderTask}) {
@@ -192,6 +194,7 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
   const [asking, setAsking] = useState<"text" | "vision" | null>(null);
   const [cursor, setCursor] = useState(0);
   const [refs, setRefs] = useState<RefItem[]>([]);
+  const [placement,setPlacement] = useState<Placement>();
   const [ignored, setIgnored] = useState<string[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [index, setIndex] = useState(0);
@@ -251,14 +254,16 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
   const original = parent?.files.find(f => f.role === "line_art");
   const hasLine = !!(original || source.file || source.url);
   const params = !parent && drawing?.params;
-  const order = params ? [params.product_name, params.door_type, params.ys, source.side === "front" ? params.zmks : params.fmks,
+  const orderNames = params ? [params.product_name, params.door_type, params.ys, source.side === "front" ? params.zmks : params.fmks,
     source.side === "front" ? params.zmls : params.fmls, params.has_outer && params.trim_style_outer, params.has_inner && params.trim_style_inner]
     .filter(Boolean).join("，") : "";
   const mention = text.slice(0,cursor).match(/@([^@\s，。；,]*)$/);
   const matches = useMemo(() => matchAssets(catalog, text || ""), [catalog,text]);
-  const orderMatches = useMemo(() => matchAssets(catalog,order),[catalog,order]);
+  const order = params ? [drawingDesign(params,source.side),orderNames].filter(Boolean).join("，") : "";
+  const orderMatches = useMemo(() => matchAssets(catalog,orderNames),[catalog,orderNames]);
   const ambiguous: [string, RenderAsset[]][] = [];
-  const chosen = refs.slice();
+  const lineKey = original?.id || source.file || source.url;
+  const chosen = refs.map(r=>r.placedOn && r.placedOn!==lineKey ? {...r,region:undefined} : r);
   const priorRefs = parent ? refsFor(parent) : [];
   const replaced: string[] = [];
   const toRef = (a: RenderAsset): RefItem => ({ key:a.id,assetId:a.id,...initialReference(a.category,a.name) });
@@ -266,11 +271,12 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
     if (r.use) return r.use;
     const a = assetById.get(r.key);
     const inferred = chatReferenceUse(a?.category || r.stored?.category || "", a?.name || r.stored?.originalName || "");
-    return r.role==="panel" ? inferred : finishKind(inferred) || "component";
+    if (r.role==="hardware" && isDecoration(inferred)) return "component";
+    return r.role==="panel" ? inferred : materialKind(inferred) || "component";
   }
   function samePurpose(r: RefItem, asset: RenderAsset) {
     if (!r.assetId || !["颜色","纹理","拉手","门扇款式","门套款式"].includes(asset.category)) return false;
-    const finish = finishKind(usage(r));
+    const finish = materialKind(usage(r));
     if (finish) return purposes[finish]===asset.category;
     return (r.role==="hardware" ? assetById.get(r.assetId)?.category : purposes[r.role])===asset.category;
   }
@@ -298,7 +304,8 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
 
   const changedRefs = chosen.some((ref,i)=>{
     const old = priorRefs[i];
-    return !old || old.key!==ref.key || old.role!==ref.role || usage(old)!==usage(ref);
+    return !old || old.key!==ref.key || old.role!==ref.role || usage(old)!==usage(ref) ||
+      old.region?.join()!==ref.region?.join();
   });
   const auto = !text.trim() && hasLine && (order || changedRefs) ? "render" : renderIntent(text,hasLine || chosen.length>0);
   const action = mode === "auto" ? auto : mode;
@@ -435,7 +442,7 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
     const images = files.filter(f=>f.type.startsWith("image/"));
     if (!images.length) return setError("请选择图片，DXF 请从结构线稿导入");
     if (asLine && !parent) source.set(images.shift()!);
-    const selected = category==="全部"||category==="收藏" ? "" : category;
+    const selected = images.length>1 || category==="全部" || category==="收藏" ? "" : category;
     const additions = images.map(file=>({key:"local-"+(++nextFileId.current),file,...initialReference(selected,file.name)}));
     setRefs(old=>[...old,...additions]);
     setError("");
@@ -460,8 +467,9 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
         if (assetEdit) return r.assetId===assetEdit.id && saveCategory!==assetEdit.category ? toRef(a) : r;
         if (!saveFile || r.file!==saveFile) return r;
         const ref = toRef(a);
-        const finish = finishKind(usage(r));
-        return finish && purposes[finish]===saveCategory ? {...ref,role:r.role,use:r.use} : ref;
+        const finish = materialKind(usage(r));
+        if (finish && purposes[finish]===saveCategory) return {...r,...ref,role:r.role,use:r.use,file:undefined};
+        return canPlace(usage(ref)) ? {...ref,region:r.region,placedOn:r.placedOn} : ref;
       }));
       setCategory(chatAsset(a).category);setQuery("");closeAsset();
     } catch(e) {setError(errorText(e));}
@@ -538,8 +546,11 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
       }
       const referenceOrder = materials.map(r => r.assetId ? "asset:"+r.assetId : r.stored ? "stored:"+r.stored.id :
         "new:"+r.role+":"+files[r.role]!.indexOf(r.file!));
+      const referenceRegions: Record<string,ReferenceRegion> = {};
+      materials.forEach((r,i)=>{if (r.region) referenceRegions[referenceOrder[i]]=r.region;});
       const task = await createRenderTask({
-        chat:{parentId:base?.id || "",imageIndex:base?.images[version] ? version : -1,referenceOrder,referenceUses:materials.map(usage),threadId:base || change ? "" : questionThread},
+        chat:{parentId:base?.id || "",imageIndex:base?.images[version] ? version : -1,referenceOrder,referenceRegions,
+          referenceUses:materials.map(usage),threadId:base || change ? "" : questionThread},
         prompt:change?.text || [order ? "订单参考："+order : "",text.trim()].filter(Boolean).join("\n") || "按所选素材生成门类效果图",
         ...(change?renderOptions(change.text):{count,size}),modelConfigId:config.id,editMask:change?.mask,
         lineArt:line,
@@ -578,33 +589,45 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
       const a = r.assetId && assetById.get(r.assetId);
       const label = (a && a.name) || r.file?.name || r.stored?.originalName || "失效素材";
       const use = usage(r);
-      const surface = finishKind(use);
-      const update = (role: Role, next: RenderReferenceUse) => setRefs(chosen.map(x=>x.key===r.key ? {...x,role,use:next} : x));
+      const surface = materialKind(use);
+      const update = (role: Role, next: RenderReferenceUse) => setRefs(chosen.map(x=>x.key===r.key ?
+        {...x,role,use:next,region:(role===r.role || use==="auto") && canPlace(next) ? x.region : undefined} : x));
       return <figure key={r.key}>
         <Photo url={(a && a.url)||r.stored?.url} file={r.file} name={label} preview={preview}/>
         <span>图{position+Number(hasLine)+Number(!!previous)+1}</span>
         <figcaption className="rc-reference">
           <div className="rc-row">
             <b title={label}>{label}</b>
+            {hasLine && canPlace(use) && <button title={r.region?"修改参考位置":"在线稿上框选参考位置"}
+              aria-label={label+"框选位置"} disabled={locked} aria-pressed={!!r.region} onClick={e=>{
+                const src=e.currentTarget.closest(".rc-pictures")?.querySelector<HTMLImageElement>(".rc-photo img")?.src;
+                const thumb=e.currentTarget.closest("figure")?.querySelector("img")?.src;
+                if (src && thumb) setPlacement({key:r.key,src,thumb,number:position+Number(!!previous)+2,label,region:r.region});
+              }}><Scan/></button>}
             {r.file && <button disabled={busy} title="保存到素材库" aria-label="保存到素材库" onClick={()=>{
               setSaveFile(r.file!);setName(label.replace(/\.[^.]+$/,""));
-              setSaveCategory(!surface && r.role==="hardware" && ["拉手","合页","花件"].includes(category) ? category : purposes[surface || r.role]);
+              setSaveCategory(use==="auto" ? "其他" : use==="locator" ? "定位图" :
+                !surface && r.role==="hardware" && ["拉手","合页"].includes(category) ? category : purposes[surface || r.role]);
             }}><Star/></button>}
             <button disabled={busy} aria-label={"移除"+label} title="移除" onClick={()=>remove(r.key)}><X/></button>
           </div>
           <div className="rc-row rc-purpose">
-            <select aria-label={label+"参考用途"} value={surface || r.role} disabled={busy}
+            <select aria-label={label+"参考用途"} value={use==="auto" || use==="locator" ? use : surface || r.role} disabled={busy}
               onChange={e=>{
                 const kind = e.target.value;
                 if (kind==="texture" || kind==="color") update("panel","door-"+kind as RenderReferenceUse);
+                else if (kind==="auto" || kind==="locator") update("panel",kind);
+                else if (isDecoration(kind)) update(r.role==="hardware" ? "panel" : r.role,kind);
                 else update(kind as Role,"component");
               }}>
+              <option value="auto">自动匹配</option>
               {Object.entries(purposes).map(([key,name])=><option key={key} value={key}>{name}</option>)}
+              <option value="locator">定位图</option>
             </select>
             {surface && <select aria-label={label+"作用部件"} value={use.startsWith("door-")?"door":r.role} disabled={busy}
               onChange={e=>e.target.value==="door" ? update("panel","door-"+surface as RenderReferenceUse) : update(e.target.value as Role,surface)}>
-              <option value="door">整门金属面</option>
-              {roleKeys.map(k=><option key={k} value={k}>{roles[k]}</option>)}
+              {!isDecoration(use) && <option value="door">整门金属面</option>}
+              {roleKeys.filter(k=>k!=="hardware" || !isDecoration(use)).map(k=><option key={k} value={k}>{roles[k]}</option>)}
             </select>}
           </div>
         </figcaption>
@@ -619,6 +642,10 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
   return <div className="rc" data-pane={pane} data-left={!hideHistory} data-right={!hideLibrary}
     onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();attach(Array.from(e.dataTransfer.files),!hasLine);}}
     onPaste={e=>{if(!studio && !saveFile && !assetEdit && e.clipboardData.files.length){e.preventDefault();attach(Array.from(e.clipboardData.files),!hasLine);}}}>
+    {placement && <RenderPlacement item={placement} close={()=>setPlacement(undefined)} save={region=>{
+      setRefs(chosen.map(r=>r.key===placement.key ? {...r,region,placedOn:lineKey} : r));
+      setPlacement(undefined);
+    }}/>}
     {studio && <RenderStudio {...studio} locked={locked || catalogBusy} close={()=>setStudio(undefined)} submit={async change=>{
       await generate(change);
       closeAsset();
@@ -751,8 +778,9 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
         const file=e.target.files?.[0];e.target.value="";
         if (!file) return;
         if (!file.type.startsWith("image/")) return setError("请选择图片文件");
-        const kind=finishKind(chatReferenceUse("",file.name));
-        setSaveCategory(category==="全部" || category==="收藏" ? kind ? purposes[kind] : "门扇款式" : category);
+        const inferred=initialReference("",file.name);
+        const suggested = inferred.use==="auto" ? "其他" : inferred.use==="locator" ? "定位图" : purposes[materialKind(inferred.use) || inferred.role];
+        setSaveCategory(category==="全部" || category==="收藏" ? suggested : category);
         setFavorite(category==="收藏");setName(file.name.replace(/\.[^.]+$/,""));setSaveFile(file);setError("");
       }}/>
       <div className="rc-grid" key={category}>
@@ -776,7 +804,7 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
       <Photo file={saveFile} name={name} url={assetEdit?.url} preview={preview}/>
       {deleting ? <p>删除「{assetEdit?.name}」会影响其他人选用该素材。</p> : <>
       <input aria-label="素材名称" value={name} onChange={e=>setName(e.target.value)}/>
-      <select aria-label="素材分类" value={saveCategory} onChange={e=>setSaveCategory(e.target.value)}>{Array.from(new Set([...CHAT_CATEGORIES,...catalog.map(a=>a.category)])).map(c=><option key={c}>{c}</option>)}</select>
+      <select aria-label="素材分类" value={saveCategory} onChange={e=>setSaveCategory(e.target.value)}>{Array.from(new Set([...CHAT_CATEGORIES,"其他","定位图",...catalog.map(a=>a.category)])).map(c=><option key={c}>{c}</option>)}</select>
       <label><input type="checkbox" checked={favorite} onChange={e=>setFavorite(e.target.checked)}/> 同时收藏</label>
       </>}
       {error && <p className="rc-error">{error}</p>}

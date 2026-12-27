@@ -21,6 +21,9 @@ test("look at images only with a picture available; no image generation for visu
 });
 
 test("explicit renders and short revisions still generate", ()=>{
+  assert.equal(renderIntent("圆内用图二的盘龙，花枝按图三",true),"render");
+  assert.equal(renderIntent("门板参考图能补上盘龙吗？",true),"vision");
+  assert.notEqual(renderIntent("圆内用图二的盘龙，先不要生成",true),"render");
   for (const text of ["按图一的门体结构，参考图二颜色，生成铜门效果图","颜色加深","拉手换成3号色",
     "2.5号色，铜拉手，@XZ-802", "再来一版", "请把背景换成白色", "铜色深一点"]) {
     assert.equal(renderIntent(text,true),"render",text);

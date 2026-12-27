@@ -93,6 +93,17 @@
 .rc-pictures .rc-reference .rc-row {max-width:100%;justify-content:center;}
 .rc-pictures .rc-reference b {min-width:0;}
 .rc-pictures .rc-purpose {flex-wrap:wrap;gap:4px;}
+.rc-placement {background:white;color:inherit;margin:auto;border:1px solid var(--edge);border-radius:8px;padding:12px;max-width:96vw;max-height:96dvh;}
+.rc-placement::backdrop {background:#13171e80;}
+.rc-placement .rc-row {min-width:0;max-width:min(84vw,960px);}
+.rc-placement .rc-row img {height:38px;width:38px;object-fit:contain;}
+.rc-placement button {flex:none;}
+.rc-place-stage {display:grid;place-items:center;background:#f5f6f8;margin:12px 0;width:min(84vw,960px);overflow:hidden;}
+.rc-place-image {position:relative;cursor:crosshair;touch-action:none;user-select:none;}
+.rc-place-image img {display:block;max-width:min(84vw,960px);max-height:calc(92dvh - 140px);pointer-events:none;}
+.rc-place-image span {position:absolute;pointer-events:none;outline:2px solid var(--accent);background:#176aea20;box-shadow:0 0 0 120vmax #10182344;}
+.rc .rc-place-apply,.rc .rc-place-apply:hover {background:var(--accent);color:white;border-radius:6px;padding-inline:14px;}
+.rc-pictures button[aria-pressed=true]:not(.rc-photo) {color:var(--accent);}
 .rc-pictures[data-compact=true] .rc-purpose {flex-wrap:nowrap;}
 .rc-start .rc-pictures figcaption {flex-direction:column;gap:3px;}
 .rc-start .rc-pictures b {max-width:100%;line-height:28px;}

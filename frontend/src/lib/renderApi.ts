@@ -3,7 +3,8 @@ import { api } from "./api";
 export { RENDER_CATEGORIES } from "./renderAssetCategories";
 export type RenderMode = "quick" | "precise";
 export type RenderReferenceRole = "panel" | "trim" | "frame" | "glass" | "hardware";
-export type RenderReferenceUse = "component" | "texture" | "color" | "door-texture" | "door-color";
+export type ReferenceRegion = [number, number, number, number];
+export type RenderReferenceUse = "auto" | "locator" | "component" | "texture" | "color" | "door-texture" | "door-color" | "disc" | "ornament" | "molding";
 
 export interface RenderReferenceBinding {
   reuseIds?: string[];
@@ -98,7 +99,7 @@ export interface RenderGeometryManifest {
 
 export interface RenderTask {
   chat?: { threadId: string; parentId: string; imageIndex: number; message: string; references?: string[];
-    referenceUses?: Record<string, RenderReferenceUse> } | null;
+    referenceUses?: Record<string, RenderReferenceUse>; referenceRegions?: Record<string, ReferenceRegion> } | null;
   id: string;
   status: "pending" | "running" | "completed" | "failed" | string;
   modelConfigId: string;
@@ -312,7 +313,8 @@ export async function changeRenderConversation(id: string, patch: {name?:string;
 
 export async function createRenderTask(input: {
   editMask?: Blob;
-  chat?: { parentId: string; imageIndex: number; referenceOrder: string[]; referenceUses: RenderReferenceUse[]; threadId?: string };
+  chat?: { parentId: string; imageIndex: number; referenceOrder: string[]; referenceUses: RenderReferenceUse[];
+    referenceRegions?: Record<string, ReferenceRegion>; threadId?: string };
   modelConfigId: string;
   prompt: string;
   size: string;
@@ -342,6 +344,7 @@ export async function createRenderTask(input: {
     formData.append("parentImageIndex", String(input.chat.imageIndex));
     formData.append("referenceOrder", JSON.stringify(input.chat.referenceOrder));
     formData.append("referenceUses", JSON.stringify(input.chat.referenceUses));
+    formData.append("referenceRegions", JSON.stringify(input.chat.referenceRegions || {}));
     if (input.editMask) formData.append("editMask",input.editMask,"selection.png");
   }
   formData.append("selectedAssetIds", JSON.stringify(input.selectedAssetIds || []));

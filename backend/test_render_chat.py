@@ -108,6 +108,58 @@ def test_chat_reuses_selected_version_and_only_selected_materials(monkeypatch, t
     assert len(calls) == 4
 
 
+def test_decor_positions_preserve_clean_line_and_follow_reordered_references(monkeypatch, tmp_path):
+    client = TestClient(app, headers={"Authorization": f"Bearer {create_token('B')}"})
+    for name in ("RESULTS_DIR", "TEMP_DIR", "THUMB_DIR"):
+        monkeypatch.setattr(storage, name, str(tmp_path))
+    monkeypatch.setattr(render_db.tasks, "file_path", str(tmp_path / "tasks.json"))
+    monkeypatch.setattr(render_db, "get_model_config", lambda *a, **k: {
+        "enabled": True, "apiKey": "test", "apiType": "openai_images_edits", "id": "test"})
+    calls = []
+
+    class MockImages:
+        def render(self, request):
+            calls.append(request)
+            return {"images": [{"type": "b64_json", "src": base64.b64encode(PNG).decode()}]}
+
+    monkeypatch.setattr(service, "get_provider", lambda *_: MockImages())
+    buf = BytesIO()
+    Image.new("RGB", (400, 600), "white").save(buf, "PNG")
+    files = [("lineArt", ("door.png",buf.getvalue(),"image/png")),
+             ("panelReferences", ("dragon.png", PNG, "image/png")),
+             ("trimReferences", ("leaf.png", PNG, "image/png"))]
+    region = [100,200,500,600]
+    data = {"chat":"true", "modelConfigId":"test", "prompt":"圆内按参考图补盘龙",
+            "referenceOrder":json.dumps(["new:trim:0", "new:panel:0"]),
+            "referenceUses":json.dumps(["ornament","disc"])}
+    for invalid in ({"new:panel:0":[100,200,90,600]}, {"unknown":region}, {"new:panel:0":[0,0,1001,800]}):
+        res = client.post("/api/render/tasks", data=dict(data, referenceRegions=json.dumps(invalid)), files=files)
+        assert res.status_code == 400
+    assert not calls
+    data["referenceRegions"] = json.dumps({"new:panel:0":region})
+    res = client.post("/api/render/tasks", data=data, files=files)
+    assert res.status_code == 200, res.text
+    assert len(calls) == 1
+    req = calls[0]
+    leaf, disc, guide = req.all_references
+    assert leaf["category"] == "花件" and disc["category"] == "圆盘造型"
+    assert guide["role"] == "placement" and "图4：图1的定位副本" in req.prompt
+    assert "图3：圆盘造型" in req.prompt and "定位图编号3" in req.prompt and "两半圆" in req.prompt
+    with Image.open(req.line_art["filePath"]) as clean, Image.open(guide["filePath"]) as marked:
+        assert marked.size == clean.size == (400,600)
+        assert clean.getpixel((40,120)) == (255,255,255)
+        assert marked.getpixel((40,120)) == (227,39,85)
+    root = res.json()["task"]
+    assert root["chat"]["referenceRegions"] == {disc["id"]:region}
+    data.update(parentTaskId=root["id"], parentImageIndex="0", prompt="加深颜色",
+                referenceOrder=json.dumps(["stored:"+disc["id"]]),
+                referenceRegions=json.dumps({"stored:"+disc["id"]:region}),
+                referenceUses=json.dumps(["disc"]), referenceBindings=json.dumps({"panel":{"reuseIds":[disc["id"]]}}))
+    assert client.post("/api/render/tasks", data=data).status_code == 200
+    assert "图3：圆盘造型" in calls[1].prompt and "定位图编号3" in calls[1].prompt
+    assert calls[1].all_references[0]["role"] == "previous"
+
+
 def test_conversations_are_scoped_and_keep_shared_drawings(monkeypatch, tmp_path):
     for name in ("tasks", "answers", "conversations"):
         monkeypatch.setattr(getattr(render_db, name), "file_path", str(tmp_path / (name + ".json")))

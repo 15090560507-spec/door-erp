@@ -182,6 +182,7 @@ async def create_render_task(
     parentImageIndex: int = Form(-1),
     referenceOrder: str = Form("[]"),
     referenceUses: str = Form("[]"),
+    referenceRegions: str = Form("{}"),
     editMask: UploadFile | None = File(None),
     styleReference: UploadFile | None = File(None),
     tempAssets: list[UploadFile] | None = File(None),
@@ -207,6 +208,12 @@ async def create_render_task(
     try:
         if threadId and (not chat or parentTaskId or not render_db.list_answers(current_user["uid"], threadId)):
             raise HTTPException(400, "请选择自己的问答记录开始渲染")
+        try:
+            regions = json.loads(referenceRegions)
+        except json.JSONDecodeError:
+            raise HTTPException(400, "定位范围无效，请重新框选") from None
+        if not isinstance(regions, dict):
+            raise HTTPException(400, "定位范围无效，请重新框选")
         task, provider_request = await create_render_task_request(
             model_config_id=modelConfigId,
             prompt=prompt,
@@ -236,6 +243,7 @@ async def create_render_task(
             parent_index=parentImageIndex,
             reference_order=_parse_string_list(referenceOrder),
             reference_uses=_parse_string_list(referenceUses),
+            reference_regions=regions,
             edit_mask=editMask,
         )
         executor = execute_precise_render_task if task.get("renderMode") == "precise" else execute_render_task

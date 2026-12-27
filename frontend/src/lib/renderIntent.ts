@@ -6,7 +6,7 @@ const question = /[?吗么呢]|如何|怎样|为何|多少|几[个张次种]|能
 const noRender = /(?:不(?:要|用|需(?:要)?)?|别|停止|取消|暂缓|禁止)(?:再|帮我|给我|继续)?(?:画|出图|生图|生成|渲染|改图|绘制|修改)|(?:不是|不只|除了|能不能|你能|你会|你可以).*(?:画|图|渲染)|失败|报错|超时|原因|问题|原理|功能|介绍/;
 const create = /生图|出图|(?:^|请|帮我|重新|再次|继续|直接)渲染|(?:生成|绘制|画|制作|重做|渲染|来一张|再来|做一)[^。]{0,30}(?:图|铜门|大门|门扇|入户门)|重画|重绘|改图|再来一版|再来一张|^generate(an?)?image/;
 const edit = /换成|替换为|换[个一下]|改成|改为|调[成深浅亮暗]|加深|减淡|加[宽高粗亮]|缩[小短]|放大|拉长|[深浅亮暗长短粗细高低]一?[点些]|去掉|移除|加上|增加/;
-const design = /颜色|配色|铜门|门[扇框锁套型体]|拉手|把手|花纹|纹理|材质|款式|五金|背景|合页|锁具|线稿|玻璃|花件|色$/;
+const design = /颜色|配色|铜门|门[扇板框锁套型体]|拉手|把手|花纹|纹理|材质|款式|五金|背景|合页|锁具|线稿|玻璃|花件|花枝|盘龙|圆盘|线条|色$/;
 const visual = /这[款张扇幅]|[图门]上|图[中里一二三四五1-9]|图片|这图|效果图|底图|上[一张幅版]|搭配|看[看下图]|识别|好看|你觉得怎么样|你看怎么样|image|photo/;
 
 const quantity = /(\d+|[零一二两三四五六七八九十]+)(张|幅|版|款|种)/g;
@@ -53,7 +53,8 @@ export function renderIntent(message: string, hasPicture: boolean): RenderAction
     if (hasPicture && shortRequest.test(text.replace(resolution, ""))) return "render";
     const revision = edit.test(text) && (design.test(text) || /铜色|^(?:再)?(?:加深|放大|缩小|[深浅亮暗长短粗细高低]一?[点些])/.test(text));
     const material = /(?:按|照).*(?:线稿|参考图|图[一二12])|号色|拉丝[铜纹]|[白黑灰]色背景/.test(text);
-    if (hasPicture && (revision || material)) return "render";
+    const decoration = /(?:圆内|圆里|圆盘|定位圆|花枝|花件|造型线|线条|门板).{0,18}(?:做成|照着|按图|参考图|用图|补齐|补上|做盘龙|做浮雕)/.test(text);
+    if (hasPicture && (revision || material || decoration)) return "render";
   }
   if (hasPicture && (visual.test(text) || design.test(text))) return "vision";
   return "text";

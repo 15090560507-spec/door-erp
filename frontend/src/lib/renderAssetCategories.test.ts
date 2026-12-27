@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { CHAT_CATEGORIES, RENDER_CATEGORIES, chatReferenceUse, renderCategoryLabel, renderCategoryRole } from "./renderAssetCategories.ts";
+import { CHAT_CATEGORIES, RENDER_CATEGORIES, chatReference, chatReferenceUse, drawingDesign, renderCategoryLabel, renderCategoryRole } from "./renderAssetCategories.ts";
 import { clipboardImageFiles, isClipboardTextTarget } from "./clipboardImages.ts";
 
 test("reference categories have the exact approved labels and order", () => {
@@ -47,4 +47,26 @@ test("text and unrelated clipboard files do not become uploads", () => {
   assert.equal(isClipboardTextTarget(null), false);
   assert.equal(isClipboardTextTarget({ closest: () => ({}) } as unknown as EventTarget), true);
   assert.equal(isClipboardTextTarget({ closest: () => null } as unknown as EventTarget), false);
+});
+
+test("ornament uploads distinguish finished panels and real hardware from detail samples",()=>{
+  assert.deepEqual(chatReference("","IMG_2345.jpg"),{role:"panel",use:"auto"});
+  assert.deepEqual(chatReference("","定位线稿.png"),{role:"panel",use:"locator"});
+  assert.deepEqual(chatReference("门扇款式","盘龙门板"),{role:"panel",use:"component"});
+  assert.deepEqual(chatReference("","圆形拉手.png"),{role:"hardware",use:"component"});
+  assert.deepEqual(chatReference("","盘龙.png"),{role:"panel",use:"disc"});
+  assert.deepEqual(chatReference("花件","门套花枝"),{role:"trim",use:"ornament"});
+  assert.deepEqual(chatReference("","门框造型线.jpg"),{role:"frame",use:"molding"});
+  assert.deepEqual(chatReference("玻璃","雕花"),{role:"glass",use:"component"});
+  assert.deepEqual(chatReference("","玻璃花枝.png"),{role:"glass",use:"ornament"});
+});
+
+test("disc sizes inherit the correct CAD face and leaf",()=>{
+  const params = {door_type:"子母门",dw:1450,dh:2150,door_panel_style:"圆盘造型",panel_disc_radius:215,
+    panel_disc_center_height:1150,back_panel_same_as_front:false,back_door_panel_style:"大板布局",
+    child_door_panel_style:"圆盘造型",child_panel_disc_radius:120,child_back_same_as_front:true};
+  assert.match(drawingDesign(params,"front"),/门框宽高1450×2150mm.*直径430mm，圆心高度1150mm.*小扇.*直径240mm，圆心依线稿/);
+  const back = drawingDesign(params,"back");
+  assert.match(back,/背面.*主扇大板布局.*小扇.*直径240mm/);
+  assert.doesNotMatch(back,/430|1150/);
 });
