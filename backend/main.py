@@ -1019,6 +1019,9 @@ def quote_trim_metrics(
     }
 
 
+app.state.weixin_trim_metrics = lambda form: quote_trim_metrics(CADRequest(**form))
+
+
 # ===================== API: CAD 图纸生成 =====================
 @app.post("/api/generate_cad")
 def generate_cad(req: CADRequest, current_user: Dict = Depends(get_current_user)):
@@ -1486,6 +1489,17 @@ def _sync_weixin_task(form, source, task_id, account):
 
 
 app.state.sync_weixin_task = _sync_weixin_task
+
+
+def _save_weixin_quote(payload, source, key):
+    def save():
+        return quote_db.create(payload, weixin_request=key)
+
+    task_id = payload["doorGroups"][0]["taskId"]
+    return task_db.quote_weixin_task(task_id, source, save) if task_id else save()
+
+
+app.state.save_weixin_quote = _save_weixin_quote
 
 
 @app.put("/api/tasks/{task_id}", response_model=TaskResponse)

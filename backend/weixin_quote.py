@@ -1,0 +1,159 @@
+"""One reviewed Weixin draft -> ERP quote preview -> explicit confirmation -> JPEG."""
+import json
+import logging
+import re
+import secrets
+import subprocess
+import tempfile
+import time
+import unicodedata
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from fastapi import HTTPException
+from starlette.concurrency import run_in_threadpool
+
+from quote_models import QuoteCreate
+from quote_routes import accessory_db, quote_db
+from quote_template_renderer import render_quote_template_artifacts
+
+RULES = Path(__file__).with_name("weixin_quote.cjs")
+UNIT = r"(?:平方米|平方|平米|m2|[平方](?!板|开|移|管|格|钢|柱|形|面|门))"
+NUMBER = r"\d+(?:\.\d+)?"
+EXPIRED = "没有有效的待确认报价，请重新发送“报价，单价1000元/平方”等要求。"
+
+
+@dataclass
+class Result:
+    reply: str
+    offer: dict | None = None
+    image: bytes | None = None
+    quote_id: int | None = None
+
+
+def intent(text, pending=False):
+    """Price inputs must come from this message, never a dimension, prior chat or model guess."""
+    value = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text).lower()).strip("。!,.")
+    if value in {"确认报价", "确认保存报价", "确认生成报价单"} or (pending and value == "确认"):
+        return "confirm"
+    if value in {"取消报价", "取消报价单"} or (pending and value in {"取消", "不用了", "先不生成"}):
+        return "cancel"
+    if value in {"查看报价单", "查看报价", "重发报价单", "再发一次报价单"}:
+        return "view"
+    # A unit price alone can be a follow-up to a request for a quote.
+    price = re.search(rf"(?:每{UNIT}(?:单价)?(?:按|算|是)?[¥￥]?{NUMBER}|{NUMBER}元?(?:/|一|每)?{UNIT})", value)
+    if not price and not re.search(r"报价|报个价|报一下价|单价|算价|多少钱|算下价格|总价", value):
+        return None
+    if re.search(r"别报|不报|不要|不用|取消|先别|暂不", value):
+        return "cancel"
+    if re.search(r"门框面积|门套单价|包套单价|分开算|另算|(?<!不)含税|(?<!不)含木箱|不含配件|只算|全包价|/樘|每樘|每扇|/扇", value):
+        return "custom"
+    if re.search(r"(?:改成|改为|换成|换为|改用|新增|加上)(?!单价|按|[¥￥]?\d)", value):
+        return "ask"
+    numbers = re.findall(NUMBER, value.replace("m2", ""))
+    if len(numbers) != 1 or re.search(r"[-+~−负]|\d(?:万|千|折|%|mm|毫米|樘|扇)|[宽高]\d", value):
+        return "ask"
+    if not price and not re.search(rf"单价(?:改成|换成|改为|按|是|为|:)?[¥￥]?{NUMBER}", value):
+        return "ask"
+    if not re.fullmatch(r"\d{1,7}(?:\.\d{1,2})?", numbers[0]) or float(numbers[0]) <= 0:
+        return "ask"
+    return float(numbers[0])
+
+
+def preview(app, form, task_id, price):
+    metrics = None
+    if form.get("has_inner") and any(form.get(k) for k in (
+        "has_outer", "has_outer_portal", "has_outer_portal2", "has_outer_landscape"
+    )):
+        metrics = app.weixin_trim_metrics(form)
+    request = {"form": form, "accessories": accessory_db.get_all(), "metrics": metrics, "price": price}
+    raw = subprocess.run(["node", str(RULES)], input=json.dumps(request), capture_output=True,
+                         encoding="utf8", check=True, timeout=10)
+    calculated = json.loads(raw.stdout)
+    group = calculated["group"]
+    group["taskId"] = task_id
+    quote = QuoteCreate(customerName=form["dhdw"], projectName=form.get("gdmc", ""),
+                        quoteDate=datetime.now(timezone(timedelta(hours=8))).date().isoformat(),
+                        noticeText=calculated["notice"], doorGroups=[group]).model_dump()
+    lines = [f"{form['dhdw']} · {form['door_type']} · {group['doorQuantity']} 樘",
+             f"按外围面积报价，门框 {form['dw']} × {form['dh']} mm。"]
+    for row, detail in zip(group["items"], calculated["lines"], strict=True):
+        unit = "㎡" if row["unit"] in {"m2", "m²", "㎡"} else row["unit"]
+        name = row["productName"]
+        if row.get("pricingRole") == "mainDoor":
+            minimum = "（不足 2 ㎡，按 2 ㎡起算）" if row.get("quantity") == 2 else ""
+            lines.append(f"{name}\n计价尺寸 {row['width']} × {row['height']} mm{minimum}")
+            name = "门体"
+        lines.append(f"{name}：{detail['qty']} {unit} × {row['unitPrice']} 元 = {detail['amount']} 元")
+    lines.extend([f"单樘 {calculated['subtotal']} 元 × {group['doorQuantity']} 樘，合计 {calculated['total']} 元。",
+                  quote["noticeText"], "仅计以上明细，尚未保存。5 分钟内回复“确认报价”保存并发送报价单图片，或回复“取消”。"])
+    return Result("\n".join(lines), {"payload": quote, "key": secrets.token_hex(16)})
+
+
+def jpeg(quote):
+    with tempfile.TemporaryDirectory(prefix="wx-quote-") as temp:
+        artifacts = render_quote_template_artifacts(quote, temp)
+        data = Path(artifacts["jpg_path"]).read_bytes()
+        if not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9") or len(data) > 10 * 1024 * 1024:
+            raise ValueError("Invalid quotation JPEG")
+        return data
+
+
+async def prepare(action, previous, draft, review, app):
+    if action == "cancel":
+        return Result("已取消待确认的报价，未新增报价单。")
+    if not draft:
+        return Result("请先发当前单的客户、门型和尺寸，核对后再报价。")
+    if action == "custom":
+        return Result("微信目前按外围面积单价和 ERP 配件明细报价。其他计价方式请在 ERP 报价系统核对，未保存报价。")
+    if action == "ask":
+        return Result("请单独发一个明确的每平方单价，例如“单价1000元/平方”。修改尺寸和报价请分开发送。")
+    try:
+        if action in {"confirm", "view"}:
+            if not previous:
+                return Result(EXPIRED if action == "confirm" else "当前草稿还没有微信报价单。请先发每平方单价。")
+            if previous["quote_id"]:
+                saved = await run_in_threadpool(quote_db.get_by_id, previous["quote_id"])
+                if not saved or saved.get("weixinRequest") != previous["request_key"] or saved["updatedAt"] != previous["saved_at"]:
+                    return Result("原报价已删除或修改，请在 ERP 报价历史中核对。")
+                return Result(f"报价单 {saved['id']} 已保存。", image=await run_in_threadpool(jpeg, saved), quote_id=saved["id"])
+            if previous["expires"] <= time.time():
+                return Result(EXPIRED)
+            if action == "view":
+                return Result(previous["summary"])
+            # Render exactly the reviewed snapshot. A failed export must not create a quote.
+            return Result("", image=await run_in_threadpool(jpeg, json.loads(previous["payload"])))
+        if draft.get("taskId") and draft.get("syncNote"):
+            return Result("微信草稿与 ERP 图纸可能不一致，请在 ERP 核对原任务后报价。")
+        report = await run_in_threadpool(review, draft["fields"], draft.get("questions", []))
+        if report.required:
+            return Result("报价前还需要核对：\n" + report.required)
+        return await run_in_threadpool(preview, app, report.form, draft.get("taskId", ""), action)
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError, HTTPException):
+        logging.getLogger(__name__).exception("Weixin quote preparation failed")
+        return Result("报价核算或图片生成失败，未新增报价单。请检查尺寸、门套和配件，或到 ERP 报价系统核对。")
+
+
+def commit(con, draft_id, previous, action, result, now, app, source):
+    """Called only inside the binding revision check, after slow template rendering."""
+    if result.offer:
+        offer = result.offer
+        con.execute("INSERT OR REPLACE INTO quote_offers (draft_id, request_key, expires, payload, summary) "
+                    "VALUES (?,?,?,?,?)", (draft_id, offer["key"], now + 300, json.dumps(offer["payload"]), result.reply))
+    elif action == "confirm" and result.image and not previous["quote_id"]:
+        if previous["expires"] <= now:
+            return Result(EXPIRED)
+        payload = json.loads(previous["payload"])
+        try:
+            saved = app.save_weixin_quote(payload, source, previous["request_key"])
+        except (ValueError, OSError):
+            logging.getLogger(__name__).exception("Weixin quote save failed")
+            return Result("保存未完成，请核对 ERP 中的任务和报价历史。若图纸已在网页修改，请用网页报价。")
+        con.execute("UPDATE quote_offers SET quote_id=?, saved_at=? WHERE draft_id=?",
+                    (saved["id"], saved["updatedAt"], draft_id))
+        result.reply = f"报价单 {saved['id']} 已保存。可发“查看报价单”取回图片。"
+        result.quote_id = saved["id"]
+    elif action not in {"view", "confirm"}:
+        con.execute("DELETE FROM quote_offers WHERE draft_id=? AND quote_id IS NULL", (draft_id,))
+    return result

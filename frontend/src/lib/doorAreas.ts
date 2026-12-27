@@ -1,4 +1,4 @@
-import type { DoorFormData } from "@/lib/types";
+import type { DoorFormData } from "./types";
 
 export type DoorAreaMetrics = {
   frameWidth: number;

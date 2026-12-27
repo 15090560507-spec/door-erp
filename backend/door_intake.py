@@ -144,8 +144,12 @@ def review_result(content, source, image_count=0, *, weixin=False):
     if weixin and raw.get("orderIntent") in ("new", "update", "clarify"):
         result["orderIntent"] = raw["orderIntent"]
     if weixin and not image_count and not raw["fields"] and not raw.get("questions") and not questions:
-        if raw.get("drawing") in ("sheet", "effect", "view", "edit"):
+        if raw.get("drawing") in ("sheet", "effect", "view", "edit", "front", "back", "both"):
             result["drawing"] = raw["drawing"]
+        elif isinstance(raw.get("lookup"), list):
+            result["lookup"] = list(dict.fromkeys(
+                key for key in raw["lookup"] if isinstance(key, str) and key in FIELDS
+            ))[:12]
     return result
 
 
@@ -192,6 +196,11 @@ reply 用简短中文陈述本轮，不要提问，不要宣称已填表或保�
 正反面分别给出的毫米数不能当成整扇门厚度或门框尺寸，含义不明确时请求核对。
 若本轮仅要求给当前订单看图，附加 drawing 字段：要黑白线稿或订货单图片为 sheet，
 想看成品外观、做出来的样子或请求渲染为 effect，查询已生成的效果图或进度为 view。
+要求在订单、订货单或线稿上显示效果图，正面为 front、反面为 back、双面为 both。
+例如“出个带效果图的单子”是 front，“正面留线稿，背面换成实景图”是 back。
+仅说生成效果图是 effect，不是 front。不要把合成订货单误判为修改门的参数。
+如果仅询问当前单已有信息，返回 lookup 字段，值为相关字段名数组，fields 为空、questions 为空。
+例如“这单尺寸多大，什么颜色”返回 lookup:["dw","dh","ys"]，不可凭空补值或把问题写入订单。
 明确只想调整上一张效果图的外观（如“把刚才那张图的铜色调深些”）为 edit，不修改订单。
 修改订单参数不是改图；没有明确指向图片时不要返回 edit。
 此时 fields 为 {}、questions 为 []。不能替用户确认付费。否定、取消、假设、引用、仅表示同意、

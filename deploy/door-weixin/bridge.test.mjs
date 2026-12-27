@@ -119,6 +119,16 @@ test("a printed draft is sent from the host outbound media store", async () => {
   assert.deepEqual(result, { handled: true, reply: { mediaUrl: "/media/outbound/printed.jpg" } });
 });
 
+test("a confirmed quote delivers a JPG and its ERP history number", async () => {
+  const runtime = { channel: { media: { async saveMediaBuffer() { return { path: "/outbound/quote.jpg" }; } } } };
+  const { hooks, context } = fixture({ sheet: Buffer.from("jpeg"), quoteId: "42" }, runtime);
+  const ctx = context("a", "owner");
+  hooks.message_received({ from: "owner", content: "确认报价", messageId: "16" }, ctx);
+  const { reply } = await hooks.before_agent_reply({ cleanedBody: "确认报价" }, ctx);
+  assert.equal(reply.mediaUrl, "/outbound/quote.jpg");
+  assert.match(reply.text, /报价单 #42.*报价历史/);
+});
+
 test("only synced line sheets carry a pending drawing ID", async () => {
   for (const sync of ["ok", "check"]) {
     const runtime = { channel: { media: { async saveMediaBuffer() { return { path: "/outbound/line.jpg" }; } } } };

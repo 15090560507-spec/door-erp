@@ -15,6 +15,7 @@ import auth
 import door_intake
 import weixin_intake as wx
 import weixin_effect as effect
+import weixin_quote as pricing
 from rendering import database, service, storage
 
 PATH = "/api/door-intake/weixin"
@@ -406,6 +407,163 @@ def test_edit_uses_previous_result_once_and_preserves_order(preview):
     assert send("again", "查看效果图").content.startswith(b"\xff\xd8")
     assert "2号色" in send("summary", "查看草稿").json()["reply"]
     assert render.call_count == 2 and line.call_count == 1
+
+
+@pytest.fixture
+def quotes(setup, monkeypatch, tmp_path):
+    import main
+    from quote_database import QuoteDatabaseManager
+    manager = QuoteDatabaseManager(str(tmp_path / "quotes.json"), str(tmp_path / "q-backups"))
+    monkeypatch.setattr(main, "quote_db", manager)
+    monkeypatch.setattr(pricing, "quote_db", manager)
+    monkeypatch.setattr(pricing.accessory_db, "get_all", lambda: [])
+    setup[0].app.state.save_weixin_quote = main._save_weixin_quote
+    setup[0].app.state.weixin_trim_metrics = main.app.state.weixin_trim_metrics
+    monkeypatch.setattr(pricing, "jpeg", Mock(return_value=b"quote-jpeg"))
+    return manager
+
+
+def test_quote_confirmation_matches_preview_and_never_saves_twice(preview, quotes, monkeypatch):
+    import main
+    send, render, _, model = preview
+    task_id = send("line", "生成线稿").headers["x-door-task"]
+    monkeypatch.setattr(pricing.accessory_db, "get_all", lambda: [
+        {"id": 1, "name": "三维可调合页 对开", "unit": "套", "unitPrice": 80, "category": "合页"}])
+    preview_text = send("offer", "这个报价生成一个 单价1000/平方").json()["reply"]
+    assert "4.3200 ㎡ × 1000 元" in preview_text and "合页" in preview_text and "4400 元" in preview_text
+    assert "确认报价" in preview_text and not quotes.get_all()
+    assert send("view", "查看报价").json()["reply"] == preview_text
+    assert main.task_db.get_task(task_id)["quote_status"] == "未报价"
+    pricing.jpeg.assert_not_called()
+    monkeypatch.setattr(pricing.accessory_db, "get_all", lambda: [])
+    response = send("ok", "确认报价")
+    assert response.content == b"quote-jpeg" and response.headers["x-door-quote"] == "1"
+    assert main.task_db.get_task(task_id)["quote_status"] == "已报价"
+    assert "已保存" in send("ok", "确认报价").json()["reply"]
+    assert send("repeat", "确认报价").content == b"quote-jpeg"
+    assert send("view2", "查看报价单").content == b"quote-jpeg"
+    assert len(quotes.get_all()) == 1
+    saved = quotes.get_by_id(1)
+    group, = saved["doorGroups"]
+    assert saved["customerName"] == "杭州张老板" and group["taskId"] == task_id
+    assert [r["unitPrice"] for r in group["items"]] == [1000, 80]
+    assert model.await_count == 2
+    render.assert_not_called()
+
+
+def test_quote_uses_actual_outer_size_minimum_and_count(preview, quotes):
+    send, _, _, model = preview
+    text = "改为单门，宽870高2120，内包套60斜包套，2樘"
+    answer(model, text, door_type="单门", dw=870, dh=2120, has_inner=True,
+           trim_back_in=60, trim_style_inner="斜包套", sl="2")
+    send("edit", text)
+    info = send("price", "每平1000，帮我算一下").json()["reply"]
+    assert "950 × 2160" in info and "2.0520 ㎡" in info and "4104 元" in info
+    answer(model, "改为内开，可拆卸合页", sel_nk="内开", sel_hys="可拆卸合页")
+    send("hinge", "改为内开，可拆卸合页")
+    info = send("detachable", "单价1000/平方").json()["reply"]
+    assert "970 × 2170" in info and "2.1049 ㎡" in info and "4210 元" in info
+    answer(model, "不要内包套", has_inner=False)
+    send("edit2", "不要内包套")
+    assert "没有有效" in send("stale", "确认报价").json()["reply"]
+    info = send("price2", "改成1100元/㎡").json()["reply"]
+    assert "2 ㎡起算" in info and "4400 元" in info
+    assert send("ok", "确认").content == b"quote-jpeg"
+    assert quotes.get_by_id(1)["doorGroups"][0]["doorQuantity"] == 2
+
+
+def test_quote_dual_trim_uses_cad_contours_and_linked_price(preview, quotes):
+    send, _, _, model = preview
+    text = "外包套160工字形，内包套60斜包套"
+    answer(model, text, has_outer=True, trim_front_in=160, trim_style_outer="工字形",
+           has_inner=True, trim_back_in=60, trim_style_inner="斜包套")
+    send("trim", text)
+    info = send("offer", "单价1000/平方").json()["reply"]
+    assert "内门套（另计）" in info and "× 700 元" in info
+    assert send("ok", "确认报价").content == b"quote-jpeg"
+    main, extra = quotes.get_by_id(1)["doorGroups"][0]["items"]
+    assert main["unitPrice"] == 1000 and main["width"] > 1800
+    assert extra["quantity"] > 0 and extra["unitPrice"] == 700
+
+
+def test_quote_rejects_changed_web_task_before_saving(preview, quotes):
+    import main
+    send, *_ = preview
+    task_id = send("line", "生成线稿").headers["x-door-task"]
+    send("q", "单价1000元/平方")
+    main.task_db.update_task(task_id, {"customer": "已在网页修改"})
+    assert "保存未完成" in send("ok", "确认报价").json()["reply"]
+    assert not quotes.get_all()
+    assert main.task_db.get_task(task_id)["quote_status"] == "未报价"
+
+
+def test_quotation_is_scoped_and_separate_from_paid_offers(preview, quotes):
+    send, render, *_ = preview
+    send("render", "生成效果图")
+    send("quote", "给这单报价，单价1000元/平方")
+    assert "先在 ERP" in send("stranger", "确认报价", peer="b").json()["reply"]
+    assert "取消" in send("no", "取消").json()["reply"]
+    send("late", "确认")
+    send("quote2", "单价1200")
+    with wx.db() as con:
+        con.execute("UPDATE quote_offers SET expires=0")
+    assert "没有有效" in send("expired", "确认").json()["reply"]
+    send("quote3", "单价1200")
+    send("new", "新单")
+    assert "请先发" in send("stale", "确认报价").json()["reply"]
+    assert not quotes.get_all()
+    pricing.jpeg.assert_not_called()
+    render.assert_not_called()
+
+
+def test_quote_export_failure_or_revocation_does_not_save(preview, quotes):
+    send, *_ = preview
+    send("q", "报价每平1000元")
+    pricing.jpeg.side_effect = OSError("template unavailable")
+    assert "未新增" in send("ok", "确认报价").json()["reply"]
+    pricing.jpeg.side_effect = lambda _: (wx.unbind({"uid": "A"}), b"jpg")[1]
+    assert send("retry", "确认报价").status_code == 409
+    assert not quotes.get_all()
+
+
+def test_weixin_quote_ambiguous_or_unsupported_prices():
+    for text in ["门宽改成1800，单价1000/平方", "报价单价-1000", "单价0元", "报个价", "单价1000或1100"]:
+        assert pricing.intent(text) == "ask"
+    assert pricing.intent("只算门框面积，单价900") == "custom"
+    assert pricing.intent("给这单按1000.50元/㎡报价") == 1000.5
+    assert pricing.intent("不要报价") == "cancel"
+    assert pricing.intent("宽1000，高2200") is None
+    assert pricing.intent("门宽1000平板") is None
+    assert pricing.intent("门改成对开，单价1000/平方") == "ask"
+    assert pricing.intent("单价-1000/平") == "ask"
+    assert pricing.intent("单价1000元/樘") == "custom"
+    assert pricing.intent("给这个门报个价，1000一平方") == 1000
+
+
+def test_natural_composite_and_grounded_lookup(preview, setup):
+    send, render, _, model = preview
+    for phrase in ("直接生成带正面效果图的订单线稿图", "帮我出一张带效果图的订货单", "来个正面效果图订单"):
+        assert wx.drawing_request(phrase) == "front"
+    assert wx.drawing_request("生成带反面效果图的线稿") == "back"
+    assert wx.drawing_request("生成带正反面效果图的订单") == "both"
+    assert wx.drawing_request("生成效果图") == "effect"
+    assert not wx.drawing_request("不要生成带正面效果图的订单线稿图")
+    assert "正面效果图订单" in send("order", "直接生成带正面效果图的订单线稿图").json()["reply"]
+    assert send("ok", "确认").content == b"composite"
+    for key, raw, question in [
+        ("draw", {"drawing": "front"}, "把这张做成彩色正面的订货单"),
+        ("lookup", {"lookup": ["dw", "ys", "gdmc", "apiKey"]}, "这单宽多少，什么颜色，什么项目？"),
+    ]:
+        content = json.dumps({"fields": {}, "questions": [], **raw})
+        model.return_value = {"choices": [{"message": {"content": content}}]}
+        response = send(key, question)
+        if key == "draw":
+            assert response.content == b"composite"
+        else:
+            text = response.json()["reply"]
+            assert "1800" in text and "2号色" in text and "未填写" in text and "apiKey" not in text
+    assert render.call_count == 1
+    assert setup[0].app.state.render_weixin_order.call_count == 2
 
 
 def test_edit_sides_and_model_change(preview):

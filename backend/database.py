@@ -622,6 +622,20 @@ class TaskDatabaseManager:
                 self._atomic_save(tasks)
             return task_id, ""
 
+    def quote_weixin_task(self, task_id, source, save):
+        """Keep a linked drawing stable while saving the confirmed price."""
+        with self._lock:
+            with open(self.file_path, encoding="utf-8") as f:
+                tasks = json.load(f)
+            task = next((t for t in tasks if t["id"] == task_id and t.get("weixin_source") == source), None)
+            if not task or task.get("weixin_locked"):
+                raise ValueError("原图纸已修改或删除")
+            saved = save()
+            if task.get("quote_status") != "已报价":
+                task["quote_status"] = "已报价"
+                self._atomic_save(tasks)
+            return saved
+
     def update_task(self, task_id: str, updated_data: Dict):
         """原子操作：持锁完成读-改-写，并处理图片字段"""
         with self._lock:

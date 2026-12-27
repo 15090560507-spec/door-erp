@@ -96,12 +96,14 @@ async function send(message, signal) {
   }
   if (response.headers.get("content-type")?.split(";")[0] === "image/jpeg") {
     const size = Number(response.headers.get("content-length"));
-    if (size > maxSheetBytes) return "线稿过大，请在 ERP 中查看。";
+    if (size > maxSheetBytes) return "图片过大，请在 ERP 中查看。";
     const jpeg = Buffer.from(await response.arrayBuffer());
     if (jpeg.length > maxSheetBytes || (size && jpeg.length !== size) ||
         jpeg.length < 4 || jpeg.readUInt16BE(0) !== 0xffd8 || jpeg.readUInt16BE(jpeg.length - 2) !== 0xffd9) {
       throw Error("invalid sheet");
     }
+    const quoteId = response.headers.get("x-door-quote");
+    if (!message.delivery && quoteId && /^\d+$/.test(quoteId)) return { sheet: jpeg, quoteId };
     const sync = response.headers.get("x-door-sync");
     if (!message.delivery && sync) {
       return { sheet: jpeg, sync, taskId: response.headers.get("x-door-task") || "" };
@@ -252,6 +254,10 @@ export function registerBridge(api, submit = send, wait = sleep) {
         return reply(result.reply);
       }
       if (Buffer.isBuffer(result?.sheet)) {
+        if (result.quoteId) {
+          return { handled: true, reply: { text: "报价单 #" + result.quoteId + " 已保存到报价历史。",
+            mediaUrl: await saveSheet(api, result.sheet) } };
+        }
         const text = result.sync === "ok" && /^[a-f0-9]{8}$/.test(result.taskId)
           ? "已同步到图纸绘制 · 待绘制，未送审。任务编号：" + result.taskId
           : "线稿已生成，本次未同步到绘制任务。请发“查看草稿”核对原因。";

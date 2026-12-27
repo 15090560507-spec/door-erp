@@ -317,15 +317,21 @@ class QuoteDatabaseManager:
                     })
             return matches
 
-    def create(self, quote_data: Dict) -> Dict:
+    def create(self, quote_data: Dict, *, weixin_request: str = "") -> Dict:
         """创建报价单，自动验证、分配 id、设置 createdAt"""
         door_groups = self._validate_quote_data(quote_data)
 
         with self._lock:
             quotes = self._load_unlocked()
+            if weixin_request:
+                existing = next((q for q in quotes if q.get("weixinRequest") == weixin_request), None)
+                if existing:
+                    return dict(existing)
             max_id = max((q.get("id", 0) for q in quotes), default=0)
             now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
             quote = self._build_quote(quote_data, door_groups, max_id + 1, now, now)
+            if weixin_request:
+                quote["weixinRequest"] = weixin_request
             quotes.append(quote)
             self._atomic_save(quotes)
             return dict(quote)
@@ -347,6 +353,8 @@ class QuoteDatabaseManager:
             now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
             created_at = current.get("createdAt") or now
             quote = self._build_quote(quote_data, door_groups, quote_id, created_at, now)
+            if current.get("weixinRequest"):
+                quote["weixinRequest"] = current["weixinRequest"]
             quotes[quote_index] = quote
             self._atomic_save(quotes)
             return dict(quote)

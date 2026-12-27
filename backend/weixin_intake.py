@@ -21,6 +21,7 @@ from auth import ENTRY_ROLES, require_roles, user_db
 from config import DATA_DIR
 from door_intake import CLARIFICATIONS, FIELDS, Intake, extract_fields
 import weixin_effect
+import weixin_quote
 
 router = APIRouter(prefix="/api/door-intake/weixin")
 entry = require_roles(*ENTRY_ROLES)
@@ -64,6 +65,8 @@ def db():
                 CREATE INDEX IF NOT EXISTS inbox ON drafts(uid,updated);
                 CREATE TABLE IF NOT EXISTS effects (draft_id TEXT PRIMARY KEY, offer TEXT, expires INTEGER,
                     task_id TEXT, started INTEGER);
+                CREATE TABLE IF NOT EXISTS quote_offers (draft_id TEXT PRIMARY KEY, request_key TEXT,
+                    expires INTEGER, payload TEXT, summary TEXT, quote_id INTEGER, saved_at TEXT);
                 CREATE TABLE IF NOT EXISTS deliveries (ticket TEXT PRIMARY KEY, draft_id TEXT, display TEXT,
                     task_id TEXT, back_id TEXT, expires INTEGER, UNIQUE(draft_id, display));
                 CREATE TABLE IF NOT EXISTS receipts (generation TEXT, mid TEXT, created INTEGER, reply TEXT,
@@ -79,6 +82,7 @@ def db():
             cutoff = int(time.time()) - RETENTION
             con.execute("DELETE FROM drafts WHERE updated < ?", (cutoff,))
             con.execute("DELETE FROM effects WHERE draft_id NOT IN (SELECT id FROM drafts WHERE active=1)")
+            con.execute("DELETE FROM quote_offers WHERE draft_id NOT IN (SELECT id FROM drafts WHERE active=1)")
             con.execute("DELETE FROM deliveries WHERE expires <= ? OR draft_id NOT IN (SELECT draft_id FROM effects)",
                         (int(time.time()),))
             con.execute("DELETE FROM receipts WHERE created < ?", (cutoff,))
@@ -124,6 +128,7 @@ def save_from_web(uid, source, task, tasks):
         if warning:
             raise HTTPException(409, f"{warning}（{task_id}）")
         draft.update(taskId=task_id, syncNote="已在网页保存，后续修改请在 ERP 核对。")
+        con.execute("DELETE FROM quote_offers WHERE draft_id=? AND quote_id IS NULL", (source.id,))
         con.execute("UPDATE drafts SET content=?, updated=? WHERE id=?",
                     (json.dumps(draft, ensure_ascii=False), int(time.time()), source.id))
         con.execute("UPDATE bindings SET revision=revision+1 WHERE generation=?", (row["generation"],))
@@ -288,8 +293,8 @@ def describe(fields):
 
 def print_hint(draft):
     if draft.get("taskId"):
-        return "可发“生成线稿”或“生成效果图”。"
-    return "尚未正式提交。发“生成线稿”同步到待绘制，或发“生成效果图”预览正面。"
+        return "可发“生成线稿”、“生成正面效果图订单”，或发单价报价。"
+    return "尚未正式提交。发“生成线稿”同步到待绘制，发“生成效果图”看单图，或发“生成正面效果图订单”看整单。"
 
 
 def summary(draft):
@@ -337,6 +342,14 @@ def drawing_request(text):
         order = re.fullmatch(r"(?:把)?(?:效果图)?(?:放到|贴到|覆盖到)线稿图?的?(正面|背面|反面|正反面)上去?", compact)
     if order:
         return {"正面": "front", "反面": "back", "背面": "back"}.get(order[1], "both")
+    # A single preview and a composite order are different outputs, even for the same render.
+    composite = re.fullmatch(
+        r"(?:麻烦|请)?(?:你)?(?:帮我|给我)?(?:这单|这个单子|本单)?(?:直接|重新|再)?"
+        r"(?:生成|出|做|发|打印|来|合成|弄)(?:一下)?(?:一?[份张个])?(?:带上?|带有|附带|包含|有)?"
+        r"(?P<side>正反面|正面和?反面|双面|正面|反面|背面)?(?:效果图|渲染图)(?:的)?"
+        r"(?:订货单|订单|单子|线稿图?|订货单线稿图?|订单线稿图?|线稿订货单|线稿订单)(?:给我|吧|谢谢)?", compact)
+    if composite:
+        return {None: "front", "正面": "front", "背面": "back", "反面": "back"}.get(composite["side"], "both")
     match = re.fullmatch(
         r"(?:好的?|是的?|对的?|嗯嗯?|行|可以|没问题|确认)?"
         r"(?:麻烦你?|请你?|能不能|可以)?(?:帮我|给我|我要|我想|想要)?"
@@ -386,6 +399,9 @@ def received(fields):
 
 async def advance(body, draft, result):
     fields = {f["key"]: f for f in draft["fields"]}
+    if result.get("lookup") and not result["fields"] and not result["questions"]:
+        answers = [describe([fields[k]]) if k in fields else f"{FIELDS[k]}：未填写" for k in result["lookup"]]
+        return None, "当前草稿：" + "，".join(answers) + "。", None
     updates = {f["key"]: f for f in result["fields"]}
     old = fields.get("dhdw", {}).get("value")
     name = updates.get("dhdw", {}).get("value")
@@ -515,6 +531,7 @@ async def receive(body: Message, request: Request):
             current = con.execute("SELECT * FROM drafts WHERE generation=? AND active=1", (generation,)).fetchone()
             draft = json.loads(current["content"]) if current else empty_draft()
             state = current and con.execute("SELECT * FROM effects WHERE draft_id=?", (current["id"],)).fetchone()
+            previous_quote = current and con.execute("SELECT * FROM quote_offers WHERE draft_id=?", (current["id"],)).fetchone()
         new = body.text == "新单" and not body.images
         # An explicit new order must never send the previous customer's context to the model.
         inline = re.fullmatch(r"(?:新单|开新单|另开一单|新订单)[\s:：,，、]+(.+)", body.text, re.S)
@@ -531,7 +548,10 @@ async def receive(body: Message, request: Request):
         switch = False
         if inline:
             view, drawing = False, None
-        if not (menu or new or view or drawing):
+        quote_action = None
+        if not inline and not body.images:
+            quote_action = weixin_quote.intent(body.text, previous_quote and not previous_quote["quote_id"])
+        if not (menu or new or view or drawing or quote_action):
             result = await understand(body, draft)
             # Let the model decide intent, but require fresh customer evidence and order details.
             if inline or (current and independent_order(body, result)):
@@ -550,9 +570,17 @@ async def receive(body: Message, request: Request):
         sync_form = None
         sheet_headers = {"Cache-Control": "no-store"}
         effect = None
-        if menu:
+        quote = None
+        if quote_action:
+            if quote_action in {"confirm", "view"} and "image/jpeg" not in request.headers.get("accept", ""):
+                return {"reply": "请先更新微信接单插件，再获取报价单图片。"}
+            quote = await weixin_quote.prepare(quote_action, previous_quote, draft if current else None,
+                                               review, request.app.state)
+            reply = quote.reply
+        elif menu:
             reply = (MENU + f"\n\n已绑定 ERP 账号：{account}\n接单指令：查询绑定、新单、查看草稿、生成线稿、生成效果图、查看效果图"
                      "\n改图示例：修改效果图：铜色再深一点"
+                     "\n报价示例：给这单报价，单价1000元/平方。核对后发“确认报价”，取图发“查看报价单”。"
                      "\n\n效果图订单：\n生成正面效果图订单\n生成反面效果图订单\n生成正面、反面效果图订单")
         elif new:
             reply = "已切换到新单。请发客户、门型和尺寸。"
@@ -602,6 +630,16 @@ async def receive(body: Message, request: Request):
             if new or (switch and data):
                 con.execute("UPDATE drafts SET active=0 WHERE generation=?", (generation,))
             draft_id = current["id"] if current else None
+            if draft_id and quote:
+                quote = weixin_quote.commit(con, draft_id, previous_quote, quote_action, quote,
+                                            now, request.app.state, task_source(uid, draft_id))
+                reply, sheet = quote.reply, quote.image
+                if quote.quote_id:
+                    sheet_headers["X-Door-Quote"] = str(quote.quote_id)
+            elif draft_id and previous_quote:
+                # Confirmation belongs to one draft revision and one action, never a prior render offer.
+                if new or data or not previous_quote["quote_id"]:
+                    con.execute("DELETE FROM quote_offers WHERE draft_id=?", (draft_id,))
             # Consume an offer and claim its message ID in the same transaction.
             # Any intervening message invalidates it; edits detach older results.
             if draft_id and (data or new):
