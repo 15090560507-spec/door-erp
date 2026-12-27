@@ -67,7 +67,7 @@ def _ark_size(size: str, line_art: dict) -> str:
     if value == "3k":
         return "2k"
     width, height = image_size(line_art["filePath"])
-    target = 2048
+    target = 1024 if value == "1k" else 2048
     if width >= height:
         out_w = target
         out_h = round(height * target / width)

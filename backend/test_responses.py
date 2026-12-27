@@ -95,6 +95,11 @@ def test_ordered_images_and_tool_output_only(tmp_path, monkeypatch, base, path):
     post.side_effect = [httpx.Response(200, request=httpx.Request("POST", url), json={"output": output}),
                         httpx.ReadTimeout("timeout")]
     request.count = 2
+    request.prompt = "生成2张不同风格的2k效果图"
     partial = provider.render(request)
     assert post.call_count == 5 and len(partial["images"]) == 1 and partial["warning"]
+    for index, call in enumerate(post.call_args_list[-2:], 1):
+        parts = call.kwargs["json"]["input"][0]["content"]
+        assert f"仅生成第 {index} 版" in parts[0]["text"]
+        assert parts[1:] == content[1:]
     assert partial["images"][0]["caption"] == "已调整拉手"

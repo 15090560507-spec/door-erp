@@ -808,6 +808,15 @@ export default function RenderPage() {
           <button type="button" disabled={lineArtBusy} aria-label="关闭设置" onClick={() => setDialog(null)}><X size={19}/></button>
         </div>
         {message && <p role="status" className="text-sm break-all text-blue-700">{message}</p>}
+        {dialog === "advanced" && <label className="flex items-center gap-3 text-sm">
+          图片模型
+          <select className="min-w-0 flex-1 rounded-lg border border-[#E5E5EA] bg-white px-3 py-2"
+            value={selectedConfigId} onChange={event=>setSelectedConfigId(event.target.value)}>
+            <option value="" disabled>选择图片模型</option>
+            {configs.filter(c=>c.enabled && c.apiType!=="openai_images_generations" && c.capabilities?.imageToImage!==false)
+              .map(c=><option key={c.id} value={c.id} disabled={!c.hasApiKey}>{c.name || c.model}{!c.hasApiKey && "（缺少密钥）"}</option>)}
+          </select>
+        </label>}
       <section aria-label="图纸上传" tabIndex={0} onPaste={pasteSourceImage} className="rounded-lg border border-[#E5E5EA]/60 bg-white p-4 outline-none focus-within:border-[#007AFF]/40">
         <div className="mb-3 flex flex-wrap items-center gap-2">
           <div className="mr-2">

@@ -36,7 +36,15 @@ def render_responses(request, url, timeout, prompt, size):
     images = []
     # The tool has no n parameter. Issue one call per explicitly requested image;
     # never retry or fall back to a different paid endpoint.
-    for _ in range(request.count):
+    for index in range(request.count):
+        if request.count > 1:
+            direction = "简洁柔和、哑光细腻" if index == 0 else "明暗层次鲜明、金属质感突出"
+            version = (
+                f"\n本次仅生成第 {index + 1} 版，单独一张，不拼图。优先执行用户指定的对应方案。"
+                f"仅当用户要求不同风格且未指定具体风格时，此版采用{direction}的表现手法。"
+            )
+            parts = [{"type": "input_text", "text": prompt + version}, *content[1:]]
+            body = {**body, "input": [{"role": "user", "content": parts}]}
         try:
             images.append(_generate(url, body, request.config["apiKey"], timeout))
         except ProviderError as exc:

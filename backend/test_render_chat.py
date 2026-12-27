@@ -33,7 +33,7 @@ def test_chat_reuses_selected_version_and_only_selected_materials(monkeypatch, t
     path = tmp_path / "copper.png"
     path.write_bytes(PNG)
     asset = render_db.create_asset({"filePath":str(path), "category":"颜色", "name":"2.5号色"})
-    data = {"chat":"true", "modelConfigId":"test", "count":"2", "prompt":"用2.5号色",
+    data = {"chat":"true", "modelConfigId":"test", "count":"2", "size":"2k", "prompt":"用2.5号色生成2张不同风格的2k效果图！",
             "referenceBindings":json.dumps({"panel":{"assetIds":[asset["id"]]}})}
     data["referenceOrder"] = json.dumps(["new:hardware:0", "asset:" + asset["id"]])
     res = client.post("/api/render/tasks", data=data, files={
@@ -41,16 +41,21 @@ def test_chat_reuses_selected_version_and_only_selected_materials(monkeypatch, t
     assert res.status_code == 200, res.text
     first = render_db.get_task(res.json()["task"]["id"])
     assert len(first["images"]) == 2, first.get("errorMessage")
+    assert calls[0].count == 2 and calls[0].size == first["size"] == "2k"
+    assert "两个独立版本" in calls[0].prompt and "不做拼图" in calls[0].prompt
     handle = first["referenceBindings"]["hardware"]["files"][0]
     assert "图3：颜色" in _prompt_with_labels(calls[0])
     assert calls[0].all_references[0]["id"] == handle["id"]
     data["referenceOrder"] = json.dumps(["stored:" + handle["id"]])
+    data.pop("size")
     data.update(parentTaskId=first["id"], parentImageIndex="1", prompt="颜色加深", count="1",
                 referenceBindings=json.dumps({"hardware":{"reuseIds":[handle["id"]]}}))
     res = client.post("/api/render/tasks", data=data)
     assert res.status_code == 200, res.text
     second = render_db.get_task(res.json()["task"]["id"])
     assert len(second["images"]) == 1
+    assert calls[1].count == 1 and calls[1].size == second["size"] == "1k"
+    assert "两个独立版本" not in calls[1].prompt
     assert second["chat"]["threadId"] == first["id"]
     assert second["chat"]["message"] == "颜色加深"
     assert calls[1].line_art == calls[0].line_art

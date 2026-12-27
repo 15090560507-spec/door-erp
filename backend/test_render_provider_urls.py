@@ -3,6 +3,16 @@ import urllib.error
 
 from rendering.providers.base import extract_http_error, openai_join_url
 from rendering.providers.openai_images import _image_field_name
+from rendering.providers.volcengine_ark import _ark_size
+
+
+def test_ark_respects_explicit_1k_size(monkeypatch):
+    monkeypatch.setattr("rendering.providers.volcengine_ark.image_size", lambda _: (900, 1800))
+    line = {"filePath": "line.png"}
+    assert _ark_size("1k", line) == "512x1024"
+    assert _ark_size("original", line) == "1024x2048"
+    assert _ark_size("2k", line) == "2k"
+    assert _ark_size("4k", line) == "4k"
 
 
 def test_openai_join_url_deduplicates_v1_when_base_and_endpoint_both_include_it():

@@ -300,6 +300,8 @@ async def create_render_task_request(
         raise HTTPException(status_code=409, detail="普通图片精准模式需要先识别并确认部件区域")
 
     normalized_mode = render_mode if render_mode in {"quick", "precise"} else "quick"
+    if chat and (size or "").lower() in {"", "original", "auto"}:
+        size = "1k"
     resolved_size = _resolve_render_size(normalized_mode, size)
     effective_prompt = _effective_prompt(prompt, normalized_mode)
     if source_type in {"task", "dxf"}:
@@ -326,6 +328,11 @@ async def create_render_task_request(
             name = ref.get("name") or ref["originalName"]
             labels.append(f"图{len(labels)+1}：{ref['category']}「{name}」，只参考{label}区域。")
         effective_prompt = "\n".join(labels) + "\n本轮要求：" + effective_prompt
+        if count == 2:
+            effective_prompt += (
+                "\n输出两个独立版本，每张只呈现一套完整门体，不做拼图或左右对比。"
+                "要求不同风格时，在保留指定结构、颜色和配件的前提下，用材质处理与光影区分两版。"
+            )
     output_count = count if chat else OUTPUT_IMAGE_COUNT
     task = render_db.create_task({
         "modelConfigId": model_config_id,
@@ -404,7 +411,9 @@ def execute_render_task(task_id: str, provider_request: RenderProviderRequest) -
         return render_db.update_task(task_id, {
             "status": "completed",
             "images": images,
-            "errorMessage": response.get("warning", ""),
+            "errorMessage": response.get("warning") or (
+                f"模型仅返回 {len(images)} 张，已保留结果，未自动补发。" if len(images) < provider_request.count else ""
+            ),
             "raw": _success_raw_summary(response.get("raw")),
             "finishedAt": utc_now_iso(),
         })

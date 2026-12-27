@@ -10,7 +10,7 @@ import { askRenderQuestion, listRenderAnswers, type RenderAnswer, createRenderTa
 import { renderCategoryRole } from "@/lib/renderAssetCategories";
 import { matchAssets, searchAssets } from "@/lib/renderMentions";
 import { restoreRenderHistory } from "@/lib/renderHistory";
-import { renderIntent, type RenderAction } from "@/lib/renderIntent";
+import { renderIntent, renderOptions, type RenderAction } from "@/lib/renderIntent";
 import type { TaskItem } from "@/lib/types";
 
 type Dialog = "source" | "advanced";
@@ -163,8 +163,6 @@ export default function RenderChat({ source, drawing, tasks, setTasks, configs, 
   const [ignored, setIgnored] = useState<string[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [index, setIndex] = useState(0);
-  const [size, setSize] = useState("2k");
-  const [count, setCount] = useState(1);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [saveFile, setSaveFile] = useState<File | null>(null);
@@ -195,7 +193,6 @@ export default function RenderChat({ source, drawing, tasks, setTasks, configs, 
   const turns = timeline.filter((t): t is RenderTask=>!("answer" in t));
   const original = parent?.files.find(f => f.role === "line_art");
   const hasLine = !!(original || source.file || source.url);
-  const fresh = !timeline.length && !hasLine && !source.busy && !asking;
   const params = !parent && drawing?.params;
   const order = params ? [params.product_name, params.door_type, params.ys, source.side === "front" ? params.zmks : params.fmks,
     source.side === "front" ? params.zmls : params.fmls, params.has_outer && params.trim_style_outer, params.has_inner && params.trim_style_inner]
@@ -234,6 +231,9 @@ export default function RenderChat({ source, drawing, tasks, setTasks, configs, 
   const generating = action === "render";
   const showImages = action!=="text" || (mode==="auto" && !text.trim());
   const pictureCount = Number(hasLine) + Number(!!parent?.images[index]) + chosen.length;
+  const fresh = !timeline.length && !pictureCount && !source.busy && !asking;
+  const compact = !!timeline.length || !!asking;
+  const {size, count, error: optionError} = renderOptions(text);
   const sendLabel = generating ? "发送生成" : action==="vision" ? "发送看图问题" : "发送问题";
   const blocked = locked || (action!=="text" && (catalogBusy || !!ambiguous.length || !!mention));
 
@@ -320,8 +320,7 @@ export default function RenderChat({ source, drawing, tasks, setTasks, configs, 
     setText(task?.status === "failed" ? title(task) : "");
     setIgnored([]);setError("");dismiss();setPane(null);setCursor(0);
     if (task) {
-      if (compatible.some(c=>c.id === task.modelConfigId)) selectConfig(task.modelConfigId);
-      setSize(task.size === "4k" || task.size === "1k" ? task.size : "2k");
+      if (compatible.some(c=>c.id === task.modelConfigId && c.hasApiKey)) selectConfig(task.modelConfigId);
     } else source.set(null);
   }
   function toggle(asset: RenderAsset) {
@@ -397,6 +396,7 @@ export default function RenderChat({ source, drawing, tasks, setTasks, configs, 
   async function send() {
     if (blocked) return;
     if (action !== "render") return askQuestion(action);
+    if (optionError) return setError(optionError);
     if (!hasLine) return open("source");
     if (!config?.hasApiKey) return setError("请选择可用的生图模型，或联系管理员在「模型配置」中启用。");
     if (!text.trim() && !order && !chosen.length) {
@@ -435,6 +435,43 @@ export default function RenderChat({ source, drawing, tasks, setTasks, configs, 
 
   const showing = searchAssets(catalog,query).filter(a=>category==="全部" || (category==="收藏"?a.favorite:a.category===category));
   const options = mention ? searchAssets(catalog,mention[1]).slice(0,8) : [];
+  const sourceName = (parent ? original?.originalName : drawing?.project || drawing?.customer || source.file?.name) || "结构线稿";
+  const previous = parent?.images[index];
+  // Keep the preview in the same order as the vision and generation payloads.
+  const pictures = pictureCount > 0 && <div className="rc-pictures" aria-label="本轮图片" role="group" data-compact={compact}>
+    {hasLine && <figure>
+      <Photo file={original ? null : source.file} url={original?.url || source.url} name={sourceName} preview={preview}/>
+      <span>图1</span>
+      <figcaption>
+        <b title={sourceName}>{sourceName}</b>
+        {parent ? <small>原线稿</small> : <button disabled={locked} onClick={()=>open("source")}>更换线稿</button>}
+      </figcaption>
+    </figure>}
+    {previous && <figure>
+      <Photo url={previous.src} name="修改底图" preview={preview}/>
+      <span>图{Number(hasLine)+1}</span>
+      <figcaption><b>修改底图</b><small>版本 {index+1}</small></figcaption>
+    </figure>}
+    {chosen.map((r,position)=>{
+      const a = r.assetId && assetById.get(r.assetId);
+      const label = (a && a.name) || r.file?.name || r.stored?.originalName || "失效素材";
+      return <figure key={r.key}>
+        <Photo url={(a && a.url)||r.stored?.url} file={r.file} name={label} preview={preview}/>
+        <span>图{position+Number(hasLine)+Number(!!previous)+1}</span>
+        <figcaption>
+          <b title={label}>{label}</b>
+          <div className="rc-row">
+            <select aria-label={label+"作用部件"} value={r.role} disabled={busy}
+              onChange={e=>setRefs(chosen.map(x=>x.key===r.key?{...r,role:e.target.value as Role}:x))}>
+              {roleKeys.map(k=><option key={k} value={k}>{roles[k]}</option>)}
+            </select>
+            {r.file && <button disabled={busy} title="保存到素材库" aria-label="保存到素材库" onClick={()=>{setSaveFile(r.file!);setName(label.replace(/\.[^.]+$/,""));setSaveCategory(RENDER_CATEGORIES.includes(category)?category:"门扇款式");}}><Star/></button>}
+            <button disabled={busy} aria-label={"移除"+label} title="移除" onClick={()=>remove(r.key)}><X/></button>
+          </div>
+        </figcaption>
+      </figure>;
+    })}
+  </div>;
   function panel(side:"history"|"library") {
     if (window.matchMedia("(max-width: 1240px)").matches) setPane(pane===side?null:side);
     else if (side==="history") setHideHistory(!hideHistory);
@@ -474,11 +511,10 @@ export default function RenderChat({ source, drawing, tasks, setTasks, configs, 
         const node=e.currentTarget;
         setShowBottom(node.scrollHeight-node.clientHeight-node.scrollTop>140);
       }}>
-        {!turns.length && (hasLine || source.busy) && <div className="rc-start">
+        {!compact && (!!pictureCount || source.busy) && <div className="rc-start">
           {source.busy ? <p>正在提取线稿…</p> : <>
-            <Photo file={source.file} url={source.url} name="结构线稿" preview={preview}/>
-            <div className="rc-row"><strong>{drawing?.project || drawing?.customer || source.file?.name || "结构线稿"}</strong>
-              <button onClick={()=>open("source")}>更换线稿</button></div>
+            {pictures}
+            {!hasLine && <button onClick={()=>open("source")}><ImagePlus/>添加线稿</button>}
             {order && <p>{order}</p>}
           </>}
         </div>}
@@ -523,21 +559,7 @@ export default function RenderChat({ source, drawing, tasks, setTasks, configs, 
           {ambiguous[0][1].map(a=><button key={a.id} onClick={()=>toggle(a)}><img alt="" src={a.thumbnailUrl || a.url}/>{a.name}</button>)}
           <button onClick={()=>setIgnored(old=>[...old,...ambiguous[0][1].map(a=>a.id)])}>本次不用</button></div>}
         {showImages && !!replaced.length && <small>将替换：{replaced.join("、")}</small>}
-        {showImages && chosen.length>0 && <div className="rc-chips">{chosen.map((r,position)=>{
-          const a = r.assetId && assetById.get(r.assetId);
-          const label = (a && a.name) || r.file?.name || r.stored?.originalName || "失效素材";
-          return <div key={r.key} className="rc-chip">
-            <div className="rc-number"><Photo url={(a && a.url)||r.stored?.url} file={r.file} name={label} preview={preview}/>
-              <span>图{position+(parent?.images[index]?3:hasLine?2:1)}</span></div>
-            <div><b title={label}>{label}</b>
-              <select aria-label={label+"作用部件"} value={r.role} onChange={e=>setRefs(chosen.map(x=>x.key===r.key?{...r,role:e.target.value as Role}:x))}>
-                {roleKeys.map(k=><option key={k} value={k}>{roles[k]}</option>)}
-              </select>
-            </div>
-            {r.file && <button title="保存到素材库" aria-label="保存到素材库" onClick={()=>{setSaveFile(r.file!);setName(label.replace(/\.[^.]+$/,""));setSaveCategory(RENDER_CATEGORIES.includes(category)?category:"门扇款式");}}><Star/></button>}
-            <button aria-label={"移除"+label} title="移除" onClick={()=>remove(r.key)}><X/></button>
-          </div>;
-        })}</div>}
+        {compact && showImages && !pending && pictures}
         <div className="rc-input">
           {mention && <div className="rc-mentions">
             {options.map(a=><button key={a.id} onClick={()=>insert(a)}><img alt="" src={a.thumbnailUrl||a.url}/>{a.name}<small>{a.category}</small></button>)}
@@ -567,16 +589,9 @@ export default function RenderChat({ source, drawing, tasks, setTasks, configs, 
               </button>)}
             </div>
             <span className="rc-spacer"/>
-            {(generating || (showImages && action!=="vision" && hasLine)) && <div className="rc-row rc-render-options">
-            <select aria-label="图片模型" value={config?.id || ""} onChange={e=>selectConfig(e.target.value)}>
-              <option value="">选择图片模型</option>
-              {compatible
-                .map(c=><option key={c.id} value={c.id} disabled={!c.hasApiKey}>{c.name || c.model}{!c.hasApiKey && "（缺少密钥）"}</option>)}
-            </select>
-            <select aria-label="清晰度" value={size} onChange={e=>setSize(e.target.value)}>{["1k","2k","4k"].map(s=><option key={s} value={s}>{s.toUpperCase()}</option>)}</select>
-            <select aria-label="生成数量" value={count} onChange={e=>setCount(+e.target.value)}><option value="1">1 张</option><option value="2">2 张</option></select>
-            </div>}
-            <button className="rc-send" aria-label={sendLabel} title={sendLabel} onClick={()=>void send()} disabled={blocked || (!generating && !text.trim())}>
+            <button className="rc-send" aria-label={sendLabel}
+              title={generating ? optionError || [sendLabel,config?.name,size.toUpperCase(),count+" 张"].filter(Boolean).join(" · ") : sendLabel}
+              onClick={()=>void send()} disabled={blocked || (!generating && !text.trim())}>
               {busy||pending?<LoaderCircle className="animate-spin"/>:<ArrowUp/>}</button>
           </div>
         </div>
