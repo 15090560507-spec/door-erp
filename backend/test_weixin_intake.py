@@ -418,9 +418,92 @@ def quotes(setup, monkeypatch, tmp_path):
     monkeypatch.setattr(pricing, "quote_db", manager)
     monkeypatch.setattr(pricing.accessory_db, "get_all", lambda: [])
     setup[0].app.state.save_weixin_quote = main._save_weixin_quote
+    setup[0].app.state.weixin_task_matches = main._weixin_task_matches
     setup[0].app.state.weixin_trim_metrics = main.app.state.weixin_trim_metrics
     monkeypatch.setattr(pricing, "jpeg", Mock(return_value=b"quote-jpeg"))
     return manager
+
+
+def add_single_door(send, model, customer="王老板", width=870):
+    text = f"{customer}，单门 {width}×2120，右内开，3号色"
+    answer(model, text, dhdw=customer, door_type="单门", dw=width, dh=2120, sl="1", product_name="不锈钢镀铜门",
+           sel_kx="右开", sel_nk="内开", has_outer=False, has_inner=False, mshd=80, ys="3号色",
+           zmks="平板", fmks="平板", zmls="标配", fmls="标配", st_val="标准锁体",
+           sel_hys="可拆卸合页", fingerprint_lock="无")
+    assert "必填项已齐" in send("new-" + text, "新单：" + text).json()["reply"]
+
+
+def test_named_switch_print_reprice_and_retrieve(preview, quotes, setup):
+    send, render, _, model = preview
+    add_single_door(send, model)
+    model.reset_mock()
+    task_id = send("line", "王老板的订单线稿图").headers["x-door-task"]
+    assert setup[0].app.state.render_weixin_sheet.call_args.args[0]["dw"] == 870
+    assert "2400 元" in send("offer", "王老板该报价 1200/平").json()["reply"]
+    assert send("save", "确认报价").headers["x-door-quote"] == "1"
+    repeated = send("reprint", "生成线稿")
+    assert repeated.headers["x-door-sync"] == "ok" and repeated.headers["x-door-task"] == task_id
+    other = send("zhang", "生成杭州张老板的报价单 单价1500").json()["reply"]
+    assert "杭州张老板" in other and "1800 × 2400" in other and "6480 元" in other and "王老板" not in other
+    assert send("ok", "确认报价").headers["x-door-quote"] == "2"
+    assert send("wang", "王老板的单门生成订单线稿图，带正面效果图的！").json()["reply"].count("需渲染正面") == 1
+    assert send("get", "生成之前输入的杭州张老板的报价单的图").headers["x-door-quote"] == "2"
+    assert "王老板" in send("back", "切换到王老板").json()["reply"]
+    assert "未调用" in send("no", "确认生成效果图").json()["reply"]
+    assert send("again", "查看报价单").headers["x-door-quote"] == "1"
+    assert len(quotes.get_all()) == 2
+    assert quotes.get_by_id(1)["doorGroups"][0]["taskId"] == task_id
+    assert quotes.get_by_id(2)["customerName"] == "杭州张老板"
+    model.assert_not_awaited()
+    render.assert_not_called()
+
+
+def test_recover_old_processed_note_and_linked_quote(preview, quotes):
+    send, *_ = preview
+    send("line", "生成线稿")
+    send("offer", "单价1000")
+    send("ok", "确认报价")
+    with wx.db() as con:
+        old = json.loads(con.execute("SELECT content FROM drafts").fetchone()[0])
+        old["syncNote"] = "ERP 已处理，微信修改未覆盖原任务，请在网页核对。"
+        con.execute("UPDATE drafts SET content=?", (json.dumps(old),))
+        con.execute("DELETE FROM quote_offers")
+    assert send("copy", "杭州张老板的报价单图片").headers["x-door-quote"] == "1"
+    assert "5184 元" in send("change", "杭州张老板改报价 1200/平").json()["reply"]
+    assert send("save", "确认报价").headers["x-door-quote"] == "2"
+    assert quotes.get_by_id(1)["doorGroups"][0]["items"][0]["unitPrice"] == 1000
+
+
+def test_multiple_or_unknown_customers_do_not_use_active_order(preview, quotes, setup):
+    send, _, _, model = preview
+    add_single_door(send, model, "杭州张老板")
+    listing = send("list", "最近订单").json()["reply"]
+    assert "870×2120" in listing and "1800×2400" in listing
+    ids = [item["id"][:8] for item in setup[0].get(PATH + "/drafts").json()["items"]]
+    assert "多份订单" in send("many", "生成杭州张老板的报价单 单价1500").json()["reply"]
+    assert "870" in send("still", "查看草稿").json()["reply"]
+    assert "6480 元" in send("choose", f"#{ids[1]} 报价 单价1500").json()["reply"]
+    assert "未找到" in send("other", "没录过的客户报价单 单价1300").json()["reply"]
+    assert "没有有效" in send("no", "确认报价").json()["reply"]
+    assert "未找到" in send("wrong", "切换到不存在的订单").json()["reply"]
+    assert "870" in send("kind", "切换到杭州张老板的单门").json()["reply"]
+    assert not quotes.get_all()
+
+
+def test_history_scoped_to_binding_and_stale_forms_cannot_be_quoted(preview, quotes, setup):
+    send, _, _, model = preview
+    send("line", "生成线稿")
+    send("price", "单价1000")
+    send("save", "确认报价")
+    answer(model, "改宽1850", dw=1850)
+    send("diff", "改宽1850")
+    assert "不一致" in send("bad", "杭州张老板报价单价1000").json()["reply"]
+    client, user, *_ = setup
+    wx.unbind(user)
+    send("rebind", client.post(PATH + "/code").json()["command"])
+    assert "杭州张老板" not in send("recent", "最近订单").json()["reply"]
+    assert "未找到" in send("other", "查看杭州张老板的报价单").json()["reply"]
+    assert len(quotes.get_all()) == 1
 
 
 def test_quote_confirmation_matches_preview_and_never_saves_twice(preview, quotes, monkeypatch):
@@ -558,11 +641,49 @@ def test_weixin_quote_ambiguous_or_unsupported_prices():
     assert pricing.intent("给这个门报个价，1000一平方") == 1000
 
 
+def test_named_order_with_trailing_render_request_never_prints_plain_sheet(preview, setup):
+    send, render, _, model = preview
+    app = setup[0].app.state
+    model.reset_mock()
+    model.side_effect = AssertionError("明确的效果图订单不应交给接单模型重判")
+    phrase = "杭州张老板的对开门 生成订单线稿图，带正面效果图的！"
+    prompt = send("ask", phrase).json()["reply"]
+    assert "正面效果图订单" in prompt and "需渲染正面" in prompt and "确认" in prompt
+    render.assert_not_called()
+    assert send("ok", "确认").content == b"composite"
+    assert send("repeat", "带正面效果图的订单图").content == b"composite"
+    assert send("again", phrase).content == b"composite"
+    render.assert_called_once()
+    assert app.render_weixin_order.call_count == 3
+    assert set(app.render_weixin_order.call_args.args[1]) == {"front"}
+    app.render_weixin_sheet.assert_not_called()
+    model.assert_not_awaited()
+
+
+def test_order_reference_must_match_the_current_draft(preview, setup):
+    send, render, _, model = preview
+    for who in ("另一客户的对开门", "杭州张老板的单门"):
+        reply = send(who, who + "生成订单线稿图，带正面效果图的！").json()["reply"]
+        assert "核对当前客户和门型" in reply
+    # An unfamiliar phrasing must not fall back to a plain sheet when the model misses half the request.
+    model.return_value = {"choices": [{"message": {"content": json.dumps(
+        {"fields": {}, "questions": [], "drawing": "sheet"})}}]}
+    assert "本次未出图" in send("miss", "正面效果图能放在订单里一起发来吗").json()["reply"]
+    assert "未调用" in send("confirm", "确认生成效果图").json()["reply"]
+    setup[0].app.state.render_weixin_sheet.assert_not_called()
+    render.assert_not_called()
+
+
 def test_natural_composite_and_grounded_lookup(preview, setup):
     send, render, _, model = preview
     for phrase in ("直接生成带正面效果图的订单线稿图", "帮我出一张带效果图的订货单", "来个正面效果图订单"):
         assert wx.drawing_request(phrase) == "front"
     assert wx.drawing_request("生成带反面效果图的线稿") == "back"
+    assert wx.drawing_request("生成订单图，带背面效果图的！") == "back"
+    assert wx.drawing_request("出一张订货单，附上正反面效果图") == "both"
+    assert wx.drawing_request("生成订单线稿图，要带正面效果图") == "front"
+    assert wx.drawing_request("不要生成订单图，带正面效果图的") is None
+    assert wx.drawing_request("门宽改为1800，再生成订单图，带正面效果图") is None
     assert wx.drawing_request("生成带正反面效果图的订单") == "both"
     assert wx.drawing_request("生成效果图") == "effect"
     assert not wx.drawing_request("不要生成带正面效果图的订单线稿图")

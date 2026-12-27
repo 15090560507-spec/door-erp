@@ -1482,13 +1482,21 @@ def _build_history(old_params: Dict, new_params: Dict, user_name: str) -> Dict:
     }
 
 
-def _sync_weixin_task(form, source, task_id, account):
+def _sync_weixin_task(form, source, task_id, account, *, explicit_date=True):
     task = _new_drawing_task(TaskCreateRequest(params=form))
     return task_db.save_weixin_task(task, source, task_id,
-                                    lambda old, new: _build_history(old, new, "微信接单 · " + account))
+                                    lambda old, new: _build_history(old, new, "微信接单 · " + account),
+                                    explicit_date=explicit_date)
 
 
 app.state.sync_weixin_task = _sync_weixin_task
+
+
+def _weixin_task_matches(task_id, source, form, explicit_date):
+    return task_db.matches_weixin_task(task_id, source, TaskCreateRequest(params=form).params, explicit_date)
+
+
+app.state.weixin_task_matches = _weixin_task_matches
 
 
 def _save_weixin_quote(payload, source, key):

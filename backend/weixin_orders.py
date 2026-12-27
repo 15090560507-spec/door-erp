@@ -1,0 +1,111 @@
+"""Resolve a Weixin command to one draft in the current binding, before pricing or drawing."""
+import json
+import re
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from typing import NamedTuple
+
+
+class Selection(NamedTuple):
+    row: sqlite3.Row | None = None
+    command: str = ""
+    reply: str = ""
+
+
+PAGE_SIZE = 8
+ACTION = re.compile(r"报价|报个价|单价|线稿|订单图|订货单|效果图|渲染图|草稿")
+VERB = r"(?:直接|重新|再)?(?:生成|出|打印|查看|重发|发我|发|做|来|改|该|看)(?:一?[个张份])?"
+
+
+def label(row):
+    data = json.loads(row["content"])
+    fields = {f["key"]: f["value"] for f in data["fields"]}
+    date = datetime.fromtimestamp(row["updated"], timezone(timedelta(hours=8))).strftime("%m-%d")
+    size = "×".join(str(fields[k]) for k in ("dw", "dh") if fields.get(k))
+    details = [fields.get("dhdw") or "未填客户", fields.get("door_type"), size,
+               fields.get("gdmc"), fields.get("ddh"), data.get("taskId"), date]
+    return f"#{row['id'][:8]} " + " · ".join(str(s) for s in details if s) + ("（当前）" if row["active"] else "")
+
+
+def select(con, uid, generation, text):
+    # Keep prices intact: never turn separate numbers or a comma into a new unit price.
+    compact = re.sub(r"\s+", "", text).strip("。！!？?.")
+    recent = re.fullmatch(r"(?:查看)?(?:最近订单|历史订单|订单列表|草稿列表|最近草稿)(\d{1,4})?", compact)
+    switch = re.fullmatch(r"(?:切换到|切换至|切换|切到|选单|选择)(.+)", compact)
+    code = re.fullmatch(r"#([0-9a-fA-F]{8})(.*)", compact)
+    action = ACTION.search(compact)
+    if not (recent or switch or code or action) or compact.startswith(("新单", "另开一单", "新订单", "开新单")):
+        return None
+
+    command = "查看草稿"
+    if code:
+        target = "#" + code[1].lower()
+        command = code[2].lstrip("，,:：") or command
+        if command.startswith(("确认", "新单", "另开一单", "开新单", "新订单")):
+            return Selection(reply="请先切换到目标订单，核对后再单独确认。")
+    elif switch:
+        target = switch[1]
+    elif not recent:
+        # “生成张三的报价单” and “张三的单门生成订单线稿图” have the same reference.
+        prefix = re.sub(r"[，,。！!？?：:]+", "", compact[:action.start()])
+        if re.search(r"这张|这幅|上张|上一张|刚才|做成|放在|换成|修改|改成|调整|取消|先别|不要", prefix):
+            return None
+        target = re.sub(r"^(?:麻烦|请)?(?:帮我|给我|给|把|为)?(?:" + VERB + r")?(?:之前输入的|之前的)?", "", prefix)
+        target = re.sub(r"(?:订货单|订单)$", "", target)
+        target = re.sub(VERB + r"$", "", target)
+        command = compact[action.start():]
+        if action[0] in ("效果图", "渲染图"):
+            side = re.search(r"(?:带上?|附带|带有)?(?:正反面|正面|反面|背面|双面)?$", target)[0]
+            if side:
+                target = target[:-len(side)]
+                command = side + command
+        if not target or target in {"这单", "该单", "本单", "这个", "这", "当前", "当前单", "这个单子",
+                                    "这条单子", "当前订单", "给这单", "直接", "一下", "个", "一张", "一份"}:
+            return None
+        if re.search(r"不|别|确认|每平|平方|/|[宽高]\d", target):
+            return None
+
+    rows = con.execute("SELECT * FROM drafts WHERE uid=? AND generation=? ORDER BY updated DESC, rowid DESC",
+                       (uid, generation)).fetchall()
+    if recent:
+        page = max(1, int(recent[1] or 1))
+        start = (page - 1) * PAGE_SIZE
+        items = rows[start:start + PAGE_SIZE]
+        if not items:
+            return Selection(reply="本页暂无订单。" if rows else "近 30 天本次绑定暂无微信订单。")
+        lines = ["近 30 天微信订单"] + [label(row) for row in items]
+        lines.append("发“切换到 #编号”继续，或发“#编号 查看报价单”。")
+        if len(rows) > start + PAGE_SIZE:
+            lines.append(f"下一页：最近订单{page + 1}")
+        return Selection(reply="\n".join(lines))
+
+    matches = []
+    for row in rows:
+        data = json.loads(row["content"])
+        fields = {f["key"]: f["value"] for f in data["fields"]}
+        name = re.sub(r"\s+", "", fields.get("dhdw") or "")
+        kind = fields.get("door_type") or ""
+        keys = {"#" + row["id"][:8], data.get("taskId"), fields.get("ddh")}
+        if name:
+            keys.update({name, name + "的"})
+            if kind:
+                keys.update({name + kind, name + "的" + kind})
+        if target in keys:
+            matches.append(row)
+    if not matches:
+        # Leave ordinary requests such as “重新生成线稿图” and field edits to intake.
+        if not (switch or code or "的" in target or re.search(VERB, prefix)
+                or action[0] in {"报价", "单价", "报个价", "订单图"}):
+            return None
+        return Selection(reply="近 30 天本次绑定未找到匹配的订单，未出图、未报价。请发“最近订单”核对当前客户和门型。")
+    if len(matches) > 1:
+        lines = ["找到多份订单，请核对客户和门型，未切换："] + [label(row) for row in matches[:PAGE_SIZE]]
+        lines.append(f"请指定编号，例如：#{matches[0]['id'][:8]} {command}")
+        return Selection(reply="\n".join(lines))
+    if re.fullmatch(r"报价单?(?:的?图(?:片)?)?", command):
+        command = "查看报价单"
+    elif re.fullmatch(r"(?:订单|订货单)图?", command):
+        command = "生成线稿"
+    elif command == "草稿":
+        command = "查看草稿"
+    return Selection(matches[0], command)

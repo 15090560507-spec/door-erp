@@ -138,7 +138,17 @@ def jpeg(quote):
         return data
 
 
-async def prepare(action, previous, draft, review, app):
+def linked_quote(task_id, customer):
+    """Older versions discarded the chat receipt on switching. Only recover an unchanged, linked Weixin quote."""
+    for match in quote_db.find_groups_by_task(task_id):
+        saved = quote_db.get_by_id(match["quote_id"])
+        if (saved and saved.get("weixinRequest") and saved["customerName"] == customer
+                and len(saved["doorGroups"]) == 1 and saved["doorGroups"][0]["taskId"] == task_id):
+            return saved if saved["createdAt"] == saved["updatedAt"] else None
+    return None
+
+
+async def prepare(action, previous, draft, review, app, source):
     if action == "cancel":
         return Result("已取消待确认的报价，未新增报价单。")
     if not draft:
@@ -148,9 +158,9 @@ async def prepare(action, previous, draft, review, app):
     if action == "ask":
         return Result("请单独发一个明确的每平方单价，例如“单价1000元/平方”。修改尺寸和报价请分开发送。")
     try:
-        if action in {"confirm", "view"}:
-            if not previous:
-                return Result(EXPIRED if action == "confirm" else "当前草稿还没有微信报价单。请先发每平方单价。")
+        if action == "confirm" and not previous:
+            return Result(EXPIRED)
+        if previous and action in {"confirm", "view"}:
             if previous["quote_id"]:
                 saved = await run_in_threadpool(quote_db.get_by_id, previous["quote_id"])
                 if not saved or saved.get("weixinRequest") != previous["request_key"] or saved["updatedAt"] != previous["saved_at"]:
@@ -162,12 +172,20 @@ async def prepare(action, previous, draft, review, app):
                 return Result(previous["summary"])
             # Render exactly the reviewed snapshot. A failed export must not create a quote.
             return Result("", image=await run_in_threadpool(jpeg, json.loads(previous["payload"])))
-        if draft.get("taskId") and draft.get("syncNote"):
-            return Result("微信草稿与 ERP 图纸可能不一致，请在 ERP 核对原任务后报价。")
         report = await run_in_threadpool(review, draft["fields"], draft.get("questions", []))
         if report.required:
             return Result("报价前还需要核对：\n" + report.required)
-        return await run_in_threadpool(preview, app, report.form, draft.get("taskId", ""), action)
+        task_id = draft.get("taskId", "")
+        if task_id:
+            explicit_date = any(f["key"] == "dhrq" for f in draft["fields"])
+            if not await run_in_threadpool(app.weixin_task_matches, task_id, source, report.form, explicit_date):
+                return Result(f"任务 {task_id} 已在网页处理、删除或与微信参数不一致，未报价。请在 ERP 核对原图纸。")
+        if action == "view":
+            saved = await run_in_threadpool(linked_quote, task_id, report.form["dhdw"]) if task_id else None
+            if not saved:
+                return Result("这单没有可直接取回的微信报价单。请发每平方单价，例如“单价1000元/平方”。")
+            return Result(f"报价单 {saved['id']} 已保存。", image=await run_in_threadpool(jpeg, saved), quote_id=saved["id"])
+        return await run_in_threadpool(preview, app, report.form, task_id, action)
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError, HTTPException):
         logging.getLogger(__name__).exception("Weixin quote preparation failed")
         return Result("报价核算或图片生成失败，未新增报价单。请检查尺寸、门套和配件，或到 ERP 报价系统核对。")

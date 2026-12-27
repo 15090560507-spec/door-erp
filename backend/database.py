@@ -591,7 +591,23 @@ class TaskDatabaseManager:
             tasks.insert(0, new_task)
             self._atomic_save(tasks)
 
-    def save_weixin_task(self, new_task: Dict, source: str, expected_id: str, history=None):
+    @staticmethod
+    def _same_weixin_form(task, form, explicit_date):
+        # The web form defaults an omitted delivery date to today on every review.
+        old = task["params"]
+        if not explicit_date:
+            form = {**form, "dhrq": old.get("dhrq")}
+        return old == form
+
+    def matches_weixin_task(self, task_id, source, form, explicit_date):
+        with self._lock:
+            with open(self.file_path, encoding="utf-8") as f:
+                task = next((t for t in json.load(f) if t["id"] == task_id), None)
+            return bool(task and task.get("weixin_source") == source and not task.get("weixin_locked")
+                        and task["status"] == "待绘制" and task.get("confirm_status") == "未确认"
+                        and self._same_weixin_form(task, form, explicit_date))
+
+    def save_weixin_task(self, new_task: Dict, source: str, expected_id: str, history=None, *, explicit_date=True):
         """Link one private draft to one task, including retries after a SQLite rollback."""
         self._validate_task(new_task)
         with self._lock:
@@ -611,6 +627,10 @@ class TaskDatabaseManager:
             task_id = existing["id"]
             if history is None:
                 return task_id, "这份草稿已有任务，请打开原任务核对。"
+            if (not existing.get("weixin_locked") and existing["status"] == "待绘制"
+                    and existing.get("confirm_status") == "未确认"
+                    and self._same_weixin_form(existing, new_task["params"], explicit_date)):
+                return task_id, ""
             if (existing.get("weixin_locked") or existing["status"] != "待绘制"
                     or existing.get("quote_status") != "未报价" or existing.get("confirm_status") != "未确认"):
                 return task_id, "ERP 已处理，微信修改未覆盖原任务，请在网页核对。"
