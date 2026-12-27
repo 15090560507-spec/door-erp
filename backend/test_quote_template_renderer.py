@@ -159,9 +159,39 @@ process.stdout.write(html);
         sample_quote()["noticeText"] in html,
         html[html.find("\u672c\u62a5\u4ef7"):html.find("\u672c\u62a5\u4ef7") + 80],
     )
-    check("HTML uses five detail rows by default", html.count('<tr class="item-row">') == 5, str(html.count('<tr class="item-row">')))
+    check("A4 print keeps five detail rows", html.count('<tr class="item-row">') == 5)
+    check("screen preview fills eight detail rows", html.count('<tr class="item-row preview-only">') == 3)
     check("HTML uses shared invoice layout", "开票资料\n公司名称：杭州浙家门业有限公司" in html, html[html.find("开票资料"):html.find("开票资料") + 100])
     shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_quote_jpg_follows_preview_height(tmp_path):
+    import quote_template_renderer as renderer
+    from pathlib import Path
+    from unittest import SkipTest
+
+    root = Path(renderer._resolve_project_root())
+    if not renderer._resolve_playwright_executable() or not any(
+        (root / folder / "node_modules" / "playwright").exists() for folder in ("quote-template-pdf", "frontend")
+    ):
+        raise SkipTest("requires local Chromium and Playwright")
+
+    quote = sample_quote()
+    heights = []
+    for count in (1, 15):
+        quote["items"] = [dict(quote["items"][0], productName=f"Door {i}") for i in range(count)]
+        files = renderer.render_quote_template_artifacts(quote, str(tmp_path / str(count)))
+        with Image.open(files["jpg_path"]) as sheet:
+            width, height = sheet.size
+            assert sheet.format == "JPEG" and width >= 2300
+            # The bottom of both short and long images must contain the yellow bank row,
+            # the bottom border and only a narrow white margin, not the rest of an A4 page.
+            red, green, blue = sheet.getpixel((width * 3 // 4, height - 40))
+            assert red > 220 and green > 220 and blue < 50
+            assert min(sheet.getpixel((width // 2, height - 4))) > 240
+            assert any(max(sheet.getpixel((width // 2, y))) < 80 for y in range(height - 32, height - 4))
+            heights.append(height)
+    assert heights[1] - heights[0] > 600
 
 
 def test_export_routes_use_template_renderer():

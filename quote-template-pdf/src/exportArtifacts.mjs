@@ -74,11 +74,8 @@ export async function renderQuoteArtifacts({ quotePath, outputDir }) {
 
   try {
     const page = await browser.newPage({
-      viewport: {
-        width: 794,
-        height: 1123,
-        deviceScaleFactor: 3,
-      },
+      viewport: { width: 794, height: 1123 },
+      deviceScaleFactor: 3,
     });
 
     await page.goto(pathToFileURL(htmlPath).href, { waitUntil: "load" });
@@ -90,22 +87,28 @@ export async function renderQuoteArtifacts({ quotePath, outputDir }) {
       preferCSSPageSize: true,
     });
 
-    await page.evaluate(() => {
-      document.documentElement.style.background = "#ffffff";
-      document.body.style.background = "#ffffff";
-      document.body.style.zoom = "3";
+    await page.emulateMedia({ media: "screen" });
+    const sheet = page.locator("main.page");
+    await sheet.evaluate(async (root) => {
+      await document.fonts.ready;
+      // Fit numeric values to their columns without breaking decimals across lines.
+      for (const cell of root.querySelectorAll(".head, .item:not(.product)")) {
+        cell.style.whiteSpace = "nowrap";
+        const size = parseFloat(getComputedStyle(cell).fontSize);
+        if (cell.scrollWidth > cell.clientWidth) {
+          cell.style.fontSize = `${size * (cell.clientWidth - 4) / cell.scrollWidth}px`;
+        }
+      }
     });
 
-    await page.screenshot({
+    await sheet.screenshot({
       path: jpgPath,
       type: "jpeg",
       quality: 96,
-      fullPage: true,
     });
 
-    await page.screenshot({
+    await sheet.screenshot({
       path: previewPath,
-      fullPage: true,
     });
   } finally {
     await browser.close();

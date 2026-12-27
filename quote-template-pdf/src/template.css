@@ -197,3 +197,28 @@ body {
 .bank {
   padding: 1.6mm 2.0mm;
 }
+
+@media print {
+  .preview-only { display: none; }
+}
+
+/* Match QuotePreview's screen typography and let the last row set the image height. */
+@media screen {
+  html, body { background: #fff; }
+  .page { min-height: 0; }
+  .quote-sheet, .quote-sheet td { border-width: 1px; }
+  .quote-sheet td { overflow-wrap: anywhere; }
+
+  .label, .value, .intro, .notice { font-size: 15px; line-height: 1.5; }
+  .intro { text-indent: 32px; line-height: 1.625; white-space: normal; }
+  .head { line-height: 1.5; }
+  .item { line-height: 1.25; }
+  .group-subtotal td, .total-row td, .amount-label { font-size: 16px; line-height: 1.5; }
+  .amount-text, .yellow { font-size: 14px; }
+  .amount-text { line-height: 1.5; }
+  .quote-sheet .group-subtotal td:last-child { text-align: center; }
+
+  .quote-sheet .head,
+  .quote-sheet .item:not(.product) { padding-inline: 0.35mm; }
+  .quote-sheet .item.quantity { font-size: 14px; }
+}

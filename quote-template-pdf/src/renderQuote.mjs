@@ -142,7 +142,7 @@ function renderItemRows(groups, minimumItemRows) {
         <td class="item cell-center">${escapeHtml(numberText(item.height))}</td>
         <td class="item cell-center">${escapeHtml(item.openDirection || "")}</td>
         <td class="item cell-center">${escapeHtml(item.unit || "")}</td>
-        <td class="item cell-center">${escapeHtml(quoteQuantity(item))}</td>
+        <td class="item cell-center quantity">${escapeHtml(quoteQuantity(item))}</td>
         <td class="item cell-center">${escapeHtml(numberText(item.unitPrice))}</td>
         <td class="item cell-center">${escapeHtml(quoteAmount(item))}</td>
       </tr>`);
@@ -154,8 +154,10 @@ function renderItemRows(groups, minimumItemRows) {
       </tr>`);
     }
   });
-  for (let index = itemCount; index < minimumItemRows; index += 1) {
-    rows.push(`<tr class="item-row">
+  // QuotePreview reserves eight rows on screen. Print keeps its own A4 row budget.
+  for (let index = itemCount; index < Math.max(8, minimumItemRows); index += 1) {
+    const previewOnly = index >= minimumItemRows ? " preview-only" : "";
+    rows.push(`<tr class="item-row${previewOnly}">
       <td></td><td colspan="2"></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td>
     </tr>`);
   }
