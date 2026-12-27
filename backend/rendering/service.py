@@ -302,6 +302,13 @@ async def create_render_task_request(
     normalized_mode = render_mode if render_mode in {"quick", "precise"} else "quick"
     resolved_size = _resolve_render_size(normalized_mode, size)
     effective_prompt = _effective_prompt(prompt, normalized_mode)
+    if source_type in {"task", "dxf"}:
+        effective_prompt += (
+            "\n以结构线稿的可见轮廓为准。门套压住门框，门框压住门扇，"
+            "被遮住的边不外露，不得增加套框、装饰条或双缝。保留实际门缝和五金位置。"
+            "若分区内画有连续等距竖条，须从首条到末条铺满原分区，保留条数、间距和上下留边，"
+            "表现为同材质的立体压纹，不能缩成几根边饰或改为平板。"
+        )
     chat_info = None
     if chat:
         # Multipart groups uploads by role, while users refer to the displayed image numbers.
@@ -437,8 +444,7 @@ def execute_precise_render_task(task_id: str, provider_request: RenderProviderRe
                 drawing_task = main_module.task_db.get_task(task["sourceTaskId"])
                 if not drawing_task:
                     raise ValueError("关联的图纸任务不存在")
-                request = main_module.CADRequest(**(drawing_task.get("params") or {}))
-                _cache_key, dxf_bytes, _cache_hit = main_module._cached_cad(request)
+                dxf_bytes = main_module._render_cad_bytes(drawing_task.get("params") or {})
             else:
                 dxf_info = next((item for item in task.get("files", []) if item.get("role") == "source_dxf"), None)
                 if not dxf_info or not dxf_info.get("filePath"):
@@ -557,8 +563,7 @@ def execute_component_regeneration(task_id: str, role: str) -> dict | None:
                 drawing_task = main_module.task_db.get_task(task["sourceTaskId"])
                 if not drawing_task:
                     raise ValueError("关联的图纸任务不存在")
-                request = main_module.CADRequest(**(drawing_task.get("params") or {}))
-                _cache_key, dxf_bytes, _cache_hit = main_module._cached_cad(request)
+                dxf_bytes = main_module._render_cad_bytes(drawing_task.get("params") or {})
             else:
                 dxf_info = next((item for item in task.get("files", []) if item.get("role") == "source_dxf"), None)
                 if not dxf_info or not dxf_info.get("filePath"):

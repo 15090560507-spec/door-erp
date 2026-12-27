@@ -1345,6 +1345,7 @@ def test_effect_confirmation_and_cached_image(preview):
     request = render.call_args.args[0]
     assert request.count == 1 and request.size == "2k"
     assert "杭州张老板" not in request.prompt and "2号色" in request.prompt
+    assert "门框压住门扇" in request.prompt and "等距竖条" in request.prompt
     assert Path(request.line_art["filePath"]).read_bytes() == front.return_value
     assert "已处理" in send("approved", "确认").json()["reply"]
     assert "未调用" in send("retry", "确认生成效果图").json()["reply"]

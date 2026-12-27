@@ -1094,10 +1094,16 @@ def _weixin_sheet(form: dict) -> bytes:
     return result["content"]
 
 
+def _render_cad_bytes(params: dict) -> bytes:
+    # Only the AI input is a visible projection. Keep the drawing, print
+    # preference and original dimensions intact, including on existing tasks.
+    request = CADRequest(**{**params, "enable_occlusion": True})
+    return _cached_cad(request)[1]
+
+
 def _weixin_side(form: dict, side: str) -> bytes:
     from rendering.cad_line_art import side_line_art_png
-    _, source, _ = _cached_cad(CADRequest(**form))
-    return side_line_art_png(source.decode("utf-8"), side)
+    return side_line_art_png(_render_cad_bytes(form).decode("utf-8"), side)
 
 
 def _weixin_order(form: dict, images: dict) -> bytes:
@@ -1149,8 +1155,7 @@ def get_task_line_art(task_id: str, current_user: Dict = Depends(get_current_use
     if not task:
         raise HTTPException(status_code=404, detail="图纸项目不存在")
     try:
-        req = CADRequest(**(task.get("params") or {}))
-        _cache_key, dxf_bytes, _cache_hit = _cached_cad(req)
+        dxf_bytes = _render_cad_bytes(task.get("params") or {})
         views = export_dxf_line_art(dxf_bytes.decode("utf-8"))
     except Exception as exc:
         logger.exception("Task CAD line-art export failed")

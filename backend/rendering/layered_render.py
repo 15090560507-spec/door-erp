@@ -31,7 +31,8 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from psd_tools.constants import Compression
 
-from cad_preview import Primitive, _arc_sample_points, _bbox, _point
+from cad_occlusion import DRAW_ORDER
+from cad_preview import Primitive, _arc_sample_points, _bbox, _collect_entity, _point
 
 from .dxf_geometry import build_geometry_manifest, make_geometry_transform, validate_geometry_manifest
 from .image_geometry import (
@@ -186,13 +187,21 @@ def _to_primitive(entity, layer: str) -> Optional[Primitive]:
             return Primitive("wipeout", layer, pts, {})
         return None
     if kind == "HATCH":
-        # 只取边界路径作为填充区域。
+        # Keep the closed region for geometry validation and the actual CAD
+        # stripe segments for the model's material guide, not the final ink.
         try:
             for path in entity.paths:
                 if hasattr(path, "vertices"):
                     pts = [(float(v[0]), float(v[1])) for v in path.vertices]
                     if len(pts) >= 3:
-                        return Primitive("polyline", layer, pts, {"closed": True})
+                        data = {"closed": True}
+                        if layer == "A-DOOR-HATCH" and entity.pattern and len(entity.pattern.lines) == 1:
+                            pattern = entity.pattern.lines[0]
+                            if not pattern.dash_length_items and abs(pattern.angle % 180 - 90) < 0.01:
+                                stripes = []
+                                _collect_entity(entity, stripes)
+                                data["stripes"] = [s.points for s in stripes if s.kind == "line"]
+                        return Primitive("polyline", layer, pts, data)
         except Exception:
             return None
         return None
@@ -437,6 +446,27 @@ def _render_primitives(canvas: _Canvas, prims: list[Primitive], fill_rgb: Option
     return arr
 
 
+def _structural_covers(doc, canvas: _Canvas) -> dict[str, np.ndarray]:
+    # A plain DXF frame may be an enclosing outline, not an opaque rectangle.
+    # Use the same explicit frame and trim wipes as the CAD line-art projection.
+    space = doc.modelspace()
+    order = dict(space.get_redraw_order())
+    tiers = {DRAW_ORDER["frame_mask"]: "frame", DRAW_ORDER["trim_mask"]: "trim"}
+    covers = {}
+    for entity in space.query('WIPEOUT[layer=="A-DOOR-OCCLUSION"]'):
+        tier = tiers.get(order.get(entity.dxf.handle))
+        if not tier:
+            continue
+        boundary = _to_primitive(entity, entity.dxf.layer)
+        if boundary is None:
+            continue
+        if tier not in covers:
+            covers[tier] = np.zeros((canvas.height, canvas.width), np.uint8)
+        points = np.array([canvas.px(*xy) for xy in boundary.points], dtype=np.int32)
+        cv2.fillPoly(covers[tier], [points], 255, lineType=cv2.LINE_AA)
+    return covers
+
+
 def _render_exact_role_mask(canvas: _Canvas, category: str, prims: list[Primitive]) -> np.ndarray:
     """Rasterize one role without expanding it to a control-point hull."""
     closed_mask = _render_primitives(
@@ -639,9 +669,26 @@ def render_layered_dxf(
     )
     geometry_manifest = build_geometry_manifest(by_cat, front_cat, back_cat, canvas.transform)
 
+    covers = _structural_covers(doc, canvas)
+
+    def visible_layer(cat: str, layer: np.ndarray) -> np.ndarray:
+        # Clip only the presentation layers. Construction masks and the
+        # geometry manifest must still describe the full physical parts.
+        for tier, cover in covers.items():
+            if cat in {"panel", "glass"} or (cat == "frame" and tier == "trim"):
+                alpha = layer[..., 3]
+                np.minimum(alpha, 255 - cover, out=alpha)
+        return layer
+
     def render_filled(cat: str, prim_list: list[Primitive]) -> np.ndarray:
         rgb = PALETTE[cat]
-        return _render_primitives(canvas, prim_list, fill_rgb=rgb, stroke_rgb=None, stroke_width=2)
+        layer = _render_primitives(canvas, prim_list, fill_rgb=rgb, stroke_rgb=None, stroke_width=2)
+        if cat == "panel":
+            for primitive in prim_list:
+                for start, end in primitive.data.get("stripes", ()):
+                    cv2.line(layer, canvas.px(*start), canvas.px(*end), (*PALETTE["outline"], 255),
+                             max(1, round(canvas.scale)), cv2.LINE_AA)
+        return visible_layer(cat, layer)
 
     geometry_masks = {
         "panel": _render_exact_role_mask(canvas, "panel", prims("panel")),
@@ -691,6 +738,9 @@ def render_layered_dxf(
     material_note = ""
     ai_rgb_by_category: dict[str, np.ndarray] = {}
     if ai_config:
+        stripe_rule = ""
+        if any(p.data.get("stripes") for p in prims("panel")):
+            stripe_rule = "底图等距竖线是门扇压纹，按原条数和间距铺满所示分区，保留上下留边，不能缩成边饰或平板。"
         flat_complete = _composite([
             white_bg,
             seam_layer,
@@ -709,7 +759,7 @@ def render_layered_dxf(
             "accessory": "hardware",
         }
         prompts = {
-            "panel": "只为门扇区域生成参考图中的门扇款式、颜色与材质。严格保持原始比例、门扇分格和边界，不得改变门框、门套或五金。不显示线稿、尺寸、文字或辅助轮廓。",
+            "panel": "只为门扇区域生成参考图中的门扇款式、颜色与材质。严格保持原始比例、门扇分格和边界，不得改变门框、门套或五金。不显示线稿、尺寸、文字或辅助轮廓。" + stripe_rule,
             "frame": "只为门框区域生成表面颜色与材质。门框没有独立造型，严格保持宽度、边界和比例，不得改变门扇或门套。不显示线稿、尺寸、文字或辅助轮廓。",
             "trim": "只为门套、门头和门柱区域生成参考款式与材质。严格保持原始外轮廓、尺寸和遮挡关系，不得改变门扇或门框。不显示线稿、尺寸、文字或辅助轮廓。",
             "glass": "只为玻璃区域生成颜色、透明度、纹理和真实反光。严格保持玻璃边界，不得改变门扇或五金。不显示线稿、尺寸、文字或辅助轮廓。",
@@ -719,7 +769,7 @@ def render_layered_dxf(
         inheritance_notes: list[str] = []
         if reference_bindings is None:
             try:
-                shared_rgb = _apply_ai_material(flat_complete[..., :3], ai_config, references or [])
+                shared_rgb = _apply_ai_material(flat_complete[..., :3], ai_config, references or [], AI_MATERIAL_PROMPT + stripe_rule)
                 ai_rgb_by_category = {
                     category_name: shared_rgb
                     for category_name in role_by_category
@@ -753,7 +803,7 @@ def render_layered_dxf(
         material_note = "；".join(notes)
 
     def part_layer(cat: str, prim_list: list[Primitive]) -> np.ndarray:
-        role_mask = _render_exact_role_mask(canvas, cat, prim_list)
+        role_mask = visible_layer(cat, _render_exact_role_mask(canvas, cat, prim_list))
         alpha = role_mask[..., 3:4]
         ai_rgb = ai_rgb_by_category.get(cat)
         if ai_rgb is not None:
