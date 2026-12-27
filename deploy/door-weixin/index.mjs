@@ -9,33 +9,61 @@ const maxSheetBytes = 10 * 1024 * 1024;
 const url = "http://127.0.0.1:18089/api/door-intake/weixin/message";
 const reply = text => ({ handled: true, reply: { text } });
 
-async function menuReply(api, message, result, signal) {
-  const command = message.text.replace(/^[。！! ]+|[。！! ]+$/g, "");
-  if (message.paths.length || !["菜单", "网址"].includes(command) || !result.startsWith("西州 ERP\n")) {
-    return reply(result);
-  }
-  const lines = result.split("\n");
-  const home = lines[1];
-  if (!/^https:\/\/[^\s?#]+\/$/.test(home)) return reply(result);
-  if (command === "网址") return reply(home);
+const bindingGuide = "请先在 ERP 的微信草稿中生成绑定码并发送绑定指令。";
+const menuLabels = ["西州 ERP", "图纸录入", "微信草稿", "效果渲染", "报价系统"];
+const menuCommands = ["菜单", "你好", "您好", "ERP", "打开ERP", "网址"];
 
-  // Only split the ERP's fixed menu, never links in customer text or AI replies.
-  const links = [home];
-  const labels = ["西州 ERP"];
-  const notes = [];
-  for (let i = 2; i < lines.length; i++) {
-    const link = lines[i + 1];
-    if (link?.startsWith(home + "?wx=") && /^(entry|drafts|render|quote|[0-9a-f]{24})$/.test(link.slice(home.length + 4))) {
-      labels.push(lines[i]);
-      links.push(link);
-      i++;
-    } else {
-      if (lines[i].includes("https://")) return reply(result);
-      notes.push(lines[i]);
-    }
+function validHome(home) {
+  if (!/^https:\/\/[^/\s?#@\\]+\/(?:[^\s?#\\]*\/)?$/.test(home)) return false;
+  try {
+    return Boolean(new URL(home).hostname);
+  } catch {
+    return false;
   }
-  if (links.length < 2 || links.length > 6) return reply(result);
-  const guide = "链接顺序：" + labels.map((name, i) => (i + 1) + ". " + name).join("、") + "\n" + notes.join("\n").trim();
+}
+
+// Only isolate links from fixed ERP responses, never arbitrary URLs in customer or model text.
+function webReplyParts(message, result) {
+  if (message.paths.length || !result.includes("https://")) return;
+  const command = message.text.toUpperCase().replace(/^[。！! ]+|[。！! ]+$/g, "");
+  const lines = result.split("\n");
+  const unbound = lines[0] === bindingGuide;
+  const status = ["查询绑定", "绑定状态", "查看绑定"].includes(command) &&
+    lines.length === 3 && lines[0].startsWith("已绑定 ERP 账号：") && /^近 30 天微信草稿：\d+ 份$/.test(lines[1]);
+  if ((unbound && lines.length === 2) || status) {
+    const link = lines.pop();
+    if (!link.endsWith("?wx=drafts") || !validHome(link.slice(0, -"?wx=drafts".length))) return;
+    return { guide: lines.join("\n"), links: [link], labels: ["微信草稿"] };
+  }
+
+  const bound = /^绑定\s*[0-9A-F]{12}$/.test(command) && lines[0].startsWith("已绑定 ERP 账号：") && lines[1] === "";
+  if (!bound && !menuCommands.includes(command)) return;
+  const prefix = lines.splice(0, bound ? 2 : unbound ? 1 : 0).join("\n").trim();
+  const home = lines[1];
+  if (!validHome(home)) return;
+  const links = [home, ...["entry", "drafts", "render", "quote"].map(id => home + "?wx=" + id)];
+  const labels = [...menuLabels];
+  for (const [i, link] of links.entries()) {
+    if (lines.shift() !== labels[i] || lines.shift() !== link) return;
+  }
+  if (prefix && lines.length) return;
+  if (lines.at(-2) === "核对本单" && lines.at(-1).startsWith(home + "?wx=") &&
+      /^[0-9a-f]{24}$/.test(lines.at(-1).slice(home.length + 4))) {
+    links.push(lines.pop());
+    labels.push(lines.pop());
+  }
+  const notes = lines.join("\n").trim();
+  if (/https?:\/\//i.test(prefix + notes)) return;
+  if (command === "网址" && !unbound) return { links: [home] };
+  const order = "链接顺序：" + labels.map((name, i) => (i + 1) + ". " + name).join("、");
+  return { guide: [prefix, order, notes].filter(Boolean).join("\n"), links, labels };
+}
+
+async function menuReply(api, message, result, signal) {
+  const parts = webReplyParts(message, result);
+  if (!parts) return reply(result);
+  const { guide, links, labels } = parts;
+  if (!guide) return reply(links[0]);
   // The hook returns one payload. Use the active account's own adapter for preceding bubbles.
   let sent = 0;
   try {

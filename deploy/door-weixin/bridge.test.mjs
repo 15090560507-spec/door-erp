@@ -61,16 +61,60 @@ test("explicit menu sends one URL per bubble to the original account and peer", 
   assert.ok(messages.every(m => !("from" in m) && !("accountId" in m)));
 });
 
-test("website command is a bare link; greetings and binding prompts remain unchanged", async () => {
+const bindingGuide = "请先在 ERP 的微信草稿中生成绑定码并发送绑定指令。";
+const publicMenu = menu.split("\n\n")[0];
+
+test("website command is a bare link; greetings split the same way as the menu", async () => {
   const sent = [];
-  const sendText = async msg => sent.push(msg);
+  const sendText = async msg => sent.push(msg.text);
   const { ask } = menuFixture(sendText);
   assert.equal((await ask("网址")).reply.text, home);
-  assert.equal((await ask("你好")).reply.text, menu);
+  assert.deepEqual(sent, []);
+  for (const command of ["你好！", "您好", "erp", "打开ERP"]) {
+    const last = await ask(command);
+    assert.deepEqual([...sent.splice(0).slice(1), last.reply.text], urls);
+  }
+});
+
+test("binding and unbound menus keep instructions before five standalone public URLs", async () => {
+  const success = "已绑定 ERP 账号：测试销售（test）。直接发客户、门型和尺寸就可以了。";
+  for (const [command, text, guide] of [
+    ["绑定 012345abcdef", success + "\n\n" + publicMenu, success],
+    ["菜单", bindingGuide + "\n" + publicMenu, bindingGuide],
+  ]) {
+    const sent = [];
+    const { ask } = menuFixture(async msg => sent.push(msg.text), text);
+    const last = await ask(command);
+    assert.ok(sent[0].startsWith(guide + "\n链接顺序："));
+    assert.doesNotMatch(sent[0], /https:|012345abcdef/);
+    assert.deepEqual([...sent.slice(1), last.reply.text], urls.slice(0, 5));
+    assert.equal((await menuFixture(undefined, text).ask(command)).reply.text, text);
+  }
+});
+
+test("unbound and account status replies isolate the drafts URL on IP and HTTPS domain", async () => {
+  const status = "已绑定 ERP 账号：测试销售（test）\n近 30 天微信草稿：2 份";
+  for (const command of ["1", "查询绑定", "绑定状态", "查看绑定"]) {
+    const guide = command === "1" ? bindingGuide : status;
+    const link = command === "1" ? urls[2] : "https://erp.example.com/?wx=drafts";
+    const sent = [];
+    const { ask } = menuFixture(async msg => sent.push(msg), guide + "\n" + link);
+    assert.equal((await ask(command, "b")).reply.text, link);
+    assert.deepEqual(sent.map(m => [m.accountId, m.to, m.text]), [["b", "owner-b", guide]]);
+  }
+});
+
+test("do not isolate links in unrelated, malformed, or mixed-origin replies", async () => {
+  const sent = [];
+  const sendText = async msg => sent.push(msg);
   const unbound = "请先绑定。\n" + menu;
   assert.equal((await menuFixture(sendText, unbound).ask("菜单")).reply.text, unbound);
   const other = menu.replace(urls[1], "https://other.invalid/");
   assert.equal((await menuFixture(sendText, other).ask("菜单")).reply.text, other);
+  for (const text of [menu, bindingGuide + "\nhttps://erp.example.com@other.invalid/?wx=drafts",
+    bindingGuide + "\n" + urls[2] + "&extra=1", "绑定码无效或已过期，请在 ERP 重新生成。"]) {
+    assert.equal((await menuFixture(sendText, text).ask("随便问问")).reply.text, text);
+  }
   assert.deepEqual(sent, []);
 });
 
