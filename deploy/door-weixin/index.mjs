@@ -180,6 +180,13 @@ function messageIndex(queue, event) {
   }
   const index = queue.findIndex(m => m.text && m.text === body);
   if (index >= 0) return index;
+  // Older hosts may wrap the attachment in a multi-line transcript. Match
+  // only the path of one queued inbound event, never a path taken from text.
+  const attachments = body.split(/\r?\n/).filter(line => line.startsWith("[media attached:"));
+  if (attachments.length === 1) {
+    const exact = media.filter(m => m.paths.some(path => path && attachments[0].includes(path)));
+    if (exact.length === 1) return queue.indexOf(exact[0]);
+  }
   // Match complete bodies only, not a digit embedded in a dimension or timestamp.
   const matches = queue.filter(m => m.text && (body.endsWith("\n" + m.text) || body.endsWith("] " + m.text)));
   if (matches.length === 1) return queue.indexOf(matches[0]);
@@ -189,37 +196,75 @@ function messageIndex(queue, event) {
   return -1;
 }
 
+function inboundMedia(event, mid) {
+  const meta = event.metadata || {};
+  const quoted = Boolean(event.replyToId || event.replyToIdFull || event.replyToIsQuote ||
+    meta.replyToId || meta.replyToIdFull || meta.replyToIsQuote || meta.replyToBody);
+  // The Weixin adapter appends quoted attachments after the user's own media.
+  // Never treat a quoted order sheet as a new reference image.
+  if (Array.isArray(event.media) && event.media.length) {
+    const current = event.media.filter(item => item?.path && (!item.messageId || String(item.messageId) === mid)
+      && !["reply", "quote", "quoted", "reply_to"].includes(item.source)
+      && (!quoted || String(item.messageId) === mid || imagePlaceholder(event.content?.trim())));
+    return { paths: current.map(m => m.path), types: current.map(m => m.contentType || m.kind), quoted };
+  }
+  if (quoted && !imagePlaceholder(event.content?.trim())) return { paths: [], types: [], quoted };
+  return {
+    paths: Array.isArray(meta.mediaPaths) && meta.mediaPaths.length ? meta.mediaPaths : (meta.mediaPath ? [meta.mediaPath] : []),
+    types: Array.isArray(meta.mediaTypes) && meta.mediaTypes.length ? meta.mediaTypes : [meta.mediaType],
+    quoted,
+  };
+}
+
 export function registerBridge(api, submit = send, wait = sleep) {
   // cleanedBody may contain an envelope or quoted history. Only forward the
   // original message_received event for this account and direct conversation.
   const pending = new Map();
   const inflight = new Map();
   api.on("message_received", (event, ctx) => {
-    if (ctx.channelId !== channel || !ctx.accountId || !event.from || !event.messageId) return;
+    const messageId = event.messageId ?? ctx.messageId ?? event.metadata?.messageId;
+    if (ctx.channelId !== channel || !ctx.accountId || !event.from || !messageId) return;
     const key = ctx.sessionKey || event.sessionKey;
     const suffix = ":" + channel + ":" + ctx.accountId.toLowerCase() + ":direct:" + event.from.toLowerCase();
     if (!key?.endsWith(suffix)) return;
     const queue = pending.get(key) || [];
-    const mid = String(event.messageId);
+    const mid = String(messageId);
     if (queue.some(m => m.mid === mid)) return;
     if (pending.size >= 256 && !pending.has(key)) pending.delete(pending.keys().next().value);
-    const meta = event.metadata || {};
     queue.push({
       received: Date.now(), mid, text: (event.content || "").trim(),
       from: event.from, accountId: ctx.accountId,
       peer: createHash("sha256").update(suffix).digest("hex"),
-      paths: Array.isArray(meta.mediaPaths) && meta.mediaPaths.length ? meta.mediaPaths : (meta.mediaPath ? [meta.mediaPath] : []),
-      types: Array.isArray(meta.mediaTypes) && meta.mediaTypes.length ? meta.mediaTypes : [meta.mediaType],
+      ...inboundMedia(event, mid),
     });
     pending.set(key, queue.slice(-12));
   });
+
+  // At dispatch time OpenClaw still supplies the original message id. The later
+  // agent hook only receives a decorated prompt; it cannot reliably identify photos.
+  api.on("before_dispatch", async (event, ctx) => {
+    const key = ctx.sessionKey || event.sessionKey;
+    const mid = event.messageId ?? ctx.messageId;
+    if (ctx.channelId !== channel || !ctx.accountId || !key || !mid || event.isGroup) return;
+    const queue = (pending.get(key) || []).filter(m => Date.now() - m.received < 180000);
+    const index = queue.findIndex(m => m.mid === String(mid) && m.accountId === ctx.accountId);
+    if (index < 0) return;
+    const message = queue[index];
+    if (!message.paths.length && !imagePlaceholder(message.text)) return;
+    const result = await consume(key, queue, index, ctx);
+    return { handled: true, text: result.reply?.text || "" };
+  }, { timeoutMs: 130000 });
 
   api.on("before_agent_reply", async (event, ctx) => {
     const key = ctx.sessionKey;
     if (ctx.messageProvider !== channel && ctx.channel !== channel && !key?.includes(":" + channel + ":")) return;
     const queue = (pending.get(key) || []).filter(m => Date.now() - m.received < 180000);
     const index = messageIndex(queue, event);
-    if (index < 0) return reply("未匹配到独立的微信原消息，本条未入单。请单独重发一条。");
+    if (index < 0) return reply("没能核对这条微信消息，未改动订单。若发的是色板，请先发“按色板生成订单效果图”，再单独发图。");
+    return consume(key, queue, index, ctx);
+  }, { eligibleTriggers: ["user"], timeoutMs: 130000 });
+
+  async function consume(key, queue, index, ctx) {
     const [message] = queue.splice(index, 1);
     if (queue.length) pending.set(key, queue);
     else pending.delete(key);
@@ -236,7 +281,7 @@ export function registerBridge(api, submit = send, wait = sleep) {
     } finally {
       if (inflight.get(key) === next) inflight.delete(key);
     }
-  }, { eligibleTriggers: ["user"], timeoutMs: 130000 });
+  }
 
   async function forward(message, ctx) {
     const { peer, mid, paths, types } = message;
@@ -267,6 +312,7 @@ export function registerBridge(api, submit = send, wait = sleep) {
         } catch { /* Older hosts use the synchronous response. */ }
       }
       const request = { peer, mid, text, images };
+      if (message.quoted) request.quoted = true;
       if (confirm && adapter?.sendMedia && adapter?.sendText && api.runtime.channel.media?.saveMediaBuffer) {
         request.auto_delivery = true;
       }

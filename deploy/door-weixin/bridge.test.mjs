@@ -274,6 +274,25 @@ test("Weixin image envelopes use staged bytes and stay ahead of the color follow
   assert.equal(messages.length, 3);
   await hooks.before_agent_reply({ cleanedBody: "[图片]", messageId: "5" }, ctx);
   assert.equal(messages.at(-1).mid, "5");
+  hooks.message_received({ from: "owner", content: "[图片]", messageId: "6",
+    media: [{ path: file, kind: "image" }] }, ctx);
+  assert.equal(await hooks.before_dispatch({ messageId: "6", isGroup: true }, ctx), undefined);
+  assert.equal(await hooks.before_dispatch({ messageId: "6" }, { ...ctx, accountId: "other" }), undefined);
+  const result = await hooks.before_dispatch({ messageId: "6", body: "decorated by the host" }, ctx);
+  assert.deepEqual(result, { handled: true, text: "门要做什么颜色？" });
+  assert.equal(messages.at(-1).mid, "6");
+  assert.deepEqual(messages.at(-1).images, messages[1].images);
+  assert.equal(await hooks.before_dispatch({ messageId: "6" }, ctx), undefined);
+  hooks.message_received({ from: "owner", content: "重新生成效果图", messageId: "7", replyToId: "old",
+    media: [{ path: file, contentType: "image/jpeg", messageId: "old" }], metadata: { mediaPaths: [file] } }, ctx);
+  assert.equal(await hooks.before_dispatch({ messageId: "7" }, ctx), undefined);
+  await hooks.before_agent_reply({ cleanedBody: "重新生成效果图" }, ctx);
+  assert.equal(messages.at(-1).mid, "7");
+  assert.equal(messages.at(-1).quoted, true);
+  assert.deepEqual(messages.at(-1).images, []);
+  await hooks.before_agent_reply({ cleanedBody: "metadata\n[media attached: " + file + " (image/jpeg)]\nimage instructions" }, ctx);
+  assert.equal(messages.at(-1).mid, "4");
+  assert.deepEqual(messages.at(-1).images, messages[1].images);
 });
 
 test("rejects wrong sender, group and paths outside incoming media", async () => {

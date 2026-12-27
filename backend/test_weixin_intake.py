@@ -829,6 +829,8 @@ def test_natural_composite_and_grounded_lookup(preview, setup):
     assert wx.drawing_request("生成订单图，带背面效果图的！") == "back"
     assert wx.drawing_request("出一张订货单，附上正反面效果图") == "both"
     assert wx.drawing_request("生成订单线稿图，要带正面效果图") == "front"
+    assert wx.drawing_request("生成订单效果图") == "front"
+    assert wx.drawing_request("生成订单正反面效果图") == "both"
     assert wx.drawing_request("不要生成订单图，带正面效果图的") is None
     assert wx.drawing_request("门宽改为1800，再生成订单图，带正面效果图") is None
     assert wx.drawing_request("生成带正反面效果图的订单") == "both"
@@ -1226,6 +1228,108 @@ def test_color_sample_trailing_customer_and_missing_attachment(preview):
     assert "杭州张老板" in prompt and "色板重新渲染" in prompt
     render.assert_not_called()
     model.assert_not_awaited()
+
+
+def test_color_sample_before_quoted_order_retry_and_followup(preview, setup):
+    send, render, _, model = preview
+    add_single_door(send, model, "钱国军")
+    send("prior", "生成正面效果图订单")
+    assert send("prior-ok", "确认").content == b"composite"
+    model.reset_mock()
+    recap = send("understand", "你能理解我的意思吗").json()["reply"]
+    assert "钱国军" in recap and "正面效果图订单" in recap and "没有待确认的新色板" in recap
+    staged = send("photo", "", images=[sample_image()]).json()["reply"]
+    assert "钱国军" in staged and "已收到一张图片" in staged and "按图录入" in staged
+    prompt = send("redo", "重新生成效果图", quoted=True).json()["reply"]
+    assert "正面效果图订单" in prompt and "微信色板" in prompt
+    prompt = send("darker", "颜色深一点!").json()["reply"]
+    assert all(word in prompt for word in ("钱国军", "正面效果图订单", "微信色板", "颜色深一点", "确认"))
+    assert "3号色" not in prompt
+    recap = send("review", "你明白我的意思吗？").json()["reply"]
+    assert "微信色板" in recap and "颜色深一点" in recap
+    render.assert_called_once()
+    assert send("render", "确认").content == b"composite"
+    assert "已处理" in send("render", "确认").json()["reply"]
+    assert render.call_count == 2
+    request = render.call_args.args[0]
+    assert "图2色板基础上，颜色深一点" in request.prompt and "3号色" not in request.prompt
+    assert request.style_reference["originalName"] == "wechat-color.jpg"
+    form, sides = setup[0].app.state.render_weixin_order.call_args.args
+    assert form["dhdw"] == "钱国军" and form["ys"] == "3号色" and list(sides) == ["front"]
+    model.assert_not_awaited()
+
+
+def test_color_sample_tone_revises_offer_without_changing_production_color(preview):
+    send, render, _, model = preview
+    model.reset_mock()
+    send("redo", "重新生成效果图")
+    assert "颜色深一点" in send("dark", "颜色深一点！").json()["reply"]
+    prompt = send("light", "再浅一点").json()["reply"]
+    assert "杭州张老板" in prompt and "颜色浅一点" in prompt and "颜色深一点" not in prompt
+    render.assert_not_called()
+    assert send("go", "确认").content.startswith(b"\xff\xd8")
+    request = render.call_args.args[0]
+    assert "颜色浅一点" in request.prompt and "颜色深一点" not in request.prompt and "2号色" in request.prompt
+    assert not request.style_reference
+    assert "2号色" in send("check", "查看草稿").json()["reply"]
+    model.assert_not_awaited()
+
+
+def test_color_sample_model_receives_only_context_and_cannot_approve(preview):
+    send, render, _, model = preview
+    send("initial", "生成效果图")
+    send("pic", "", images=[sample_image()])
+    offer = send("order", "生成订单效果图").json()["reply"]
+    assert "正面效果图订单" in offer and "微信色板" in offer
+    tool_reply(model, "darken")
+    revised = send("shade", "这回门板的明度往下压一点").json()["reply"]
+    assert "颜色深一点" in revised and "微信色板" in revised and "正面效果图订单" in revised
+    payload = json.loads(model.call_args.kwargs["json"]["messages"][1]["content"])
+    assert json.loads(payload["context"])["render"] == {"mode": "front", "hasSwatch": True, "tone": ""}
+    assert "base64" not in payload["context"]
+    assert "需渲染" not in send("wrong", "这回门板的明度往上提一点").json()["reply"]
+    assert "未调用" in send("no", "确认渲染").json()["reply"]
+    render.assert_not_called()
+
+
+def test_color_sample_quoted_retry_without_swatch_and_followup(preview):
+    send, render, _, model = preview
+    send("order", "生成订单效果图")
+    assert send("paid", "确认").content == b"composite"
+    model.reset_mock()
+    retry = send("repaint", "重新生成效果图", quoted=True).json()["reply"]
+    assert "正面效果图订单" in retry and "微信色板" not in retry
+    darker = send("tone", "颜色深一点").json()["reply"]
+    assert "正面效果图订单" in darker and "颜色深一点" in darker
+    assert send("yes", "确认").content == b"composite"
+    request = render.call_args.args[0]
+    assert request.style_reference["role"] == "previous" and "颜色深一点" in request.prompt
+    model.assert_not_awaited()
+
+
+def test_color_sample_can_be_redirected_to_intake(preview, monkeypatch):
+    send, render, _, _ = preview
+    send("render", "生成效果图")
+    send("pic", "", images=[sample_image()])
+    extract = AsyncMock(return_value={"fields": [], "questions": []})
+    monkeypatch.setattr(wx, "extract_fields", extract)
+    send("ocr", "按图录入")
+    assert extract.call_args.args[0].images[0].startswith("data:image/jpeg;base64,")
+    assert "还没有收到" in send("lost", "如图颜色").json()["reply"]
+    assert "未调用" in send("no", "确认渲染").json()["reply"]
+    render.assert_not_called()
+
+
+def test_color_sample_photo_is_not_a_paid_request(preview):
+    send, render, _, model = preview
+    send("ask", "生成正面效果图订单")
+    send("pic", "", images=[sample_image()])
+    assert "色板重新渲染" in send("premature", "确认").json()["reply"]
+    assert "颜色深一点" in send("dark", "调深一些").json()["reply"]
+    send("stop", "取消")
+    assert "未调用" in send("late", "确认渲染").json()["reply"]
+    assert "还没有收到" in send("lost", "如图颜色").json()["reply"]
+    render.assert_not_called()
 
 
 def test_effect_confirmation_and_cached_image(preview):

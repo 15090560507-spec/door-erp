@@ -52,7 +52,7 @@ openclaw plugins inspect door-weixin --runtime
 openclaw channels status
 ```
 
-检查 message_received 和 before_agent_reply 都已注册。遇到权限警告或钩子缺失先停下排查，不要放开全局权限。后续更新时重新准备文件并重启网关即可。撤回插件：`openclaw plugins disable door-weixin` 后重启网关。停用服务端接收还需撤销 .env 的 WEIXIN_INTAKE_TOKEN 并重建 backend；不要删除正式订单数据。
+检查 message_received、before_dispatch 和 before_agent_reply 都已注册。遇到权限警告或钩子缺失先停下排查，不要放开全局权限。后续更新时重新准备文件并重启网关即可。撤回插件：`openclaw plugins disable door-weixin` 后重启网关。停用服务端接收还需撤销 .env 的 WEIXIN_INTAKE_TOKEN 并重建 backend；不要删除正式订单数据。
 
 ## 3. 验收
 
@@ -104,6 +104,10 @@ openclaw channels status
 ## 微信色板出图
 
 先发“客户名 效果图颜色参考这个 生成订单效果图”，看到客户和出图要求后，5 分钟内发一张色板。也可将图片和要求一起发送。收到色板后可补发“如图颜色”。核对客户、面向和费用后，5 分钟内单独回复“确认”，或“取消”放弃。
+
+当前订单已出过效果图或正在等出图确认时，也可先单发图片，看到“已收到一张图片”再发“重新生成效果图”。延续这单上次的单图或订单版式；若图片是订单资料，改发“按图录入”。待确认时可补充“颜色深一点”或“再浅一点”，以最新的确认信息为准。问“你理解我的意思吗”可核对当前客户和出图要求，不会触发渲染。
+
+插件在 OpenClaw 的 before_dispatch 阶段按当前私聊及消息编号读取入站图片，不把引用的旧订单图作为新色板。旧版宿主仍可通过 before_agent_reply 处理能核对到原消息的图片。
 
 “订单效果图”默认在正面嵌入渲染图，反面保留线稿；可以指定反面、正反面，或只生成单张效果图。新色板会触发重绘，不套用旧图，不改生产色号。色板在微信草稿库中短暂等待确认，过期、切单、改参或取消后不再使用。确认时将 CAD 线稿、色板作为两张输入交给支持多图的图生图模型，参考图按 ERP 渲染任务的文件规则保存。颜色以实物样板为准。
 

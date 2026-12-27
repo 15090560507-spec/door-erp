@@ -29,6 +29,8 @@ quote_info 问以前报多少钱、单价或合计；quote_image 取已保存的
 sheet 黑白线稿，effect 单张效果图，front/back/both 带正面/背面/双面效果图的订单，view 取效果图或查进度；
 要求按用户另发的图片配色时，在 effect/front/back/both 工具中另加 "colorSample":true，等待一张色板。
 “做张订单效果图，颜色照我后面发的样品”是 front 加 colorSample:true。只给色号或文字颜色不算色板。
+context.render 是当前单尚待确认的渲染要求或暂存的色板，并非生产色号。此时只补充调深、调浅的要求，
+用 darken 或 lighten，例如“这回门板的明度往下压一点”是 darken。只限当前单，不填 fields，不修改生产参数。
 resize 相对修改门框高度或宽度，axis 用 dh 或 dw，delta 为有符号整数毫米，只填本轮明确的增减量；
 clarify 无法确定指代、多个不相容的操作、越权或没有对应工具时请用户核对。
 例如“张老板那个门按1500重新算一下” → {"name":"price","target":{"customer":"张老板"},"unitPrice":1500}；
@@ -52,7 +54,7 @@ class Reference(BaseModel):
 class Tool(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     name: Literal["orders", "open", "lookup", "compare", "quote_count", "quote_info", "quote_image",
-                  "price", "sheet", "effect", "front", "back", "both", "view", "resize", "clarify"]
+                  "price", "sheet", "effect", "front", "back", "both", "view", "resize", "darken", "lighten", "clarify"]
     target: Reference = Field(default_factory=Reference)
     other: Reference | None = None
     unitPrice: float | None = Field(default=None, gt=0, le=9999999.99, allow_inf_nan=False)
@@ -212,6 +214,13 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False):
         return resize(tool, text, row, labels)
     if NEGATION.search(text):
         return Plan(reply=UNCLEAR)
+    if name in {"darken", "lighten"}:
+        darker = bool(re.search(r"加深|压暗|[调偏更再稍点些]深|[深暗](?:一?[点些]|一度)|(?:明度|亮度).{0,5}[降低下压]", text))
+        lighter = bool(re.search(r"提亮|[调偏更再稍点些]浅|[浅亮](?:一?[点些]|一度)|(?:明度|亮度).{0,5}[升高上提]", text))
+        if (not row["active"] or darker == lighter or darker != (name == "darken")
+                or re.search(r"色号|生产|报价|改订单|确认|[?？]|\d", text)):
+            return Plan(reply=UNCLEAR)
+        return Plan(row, drawing="dark" if darker else "light")
     if name in DRAWINGS:
         if name == "sheet" and (not re.search("画|绘|稿|图|单子|订单|订货单", text)
                                 or re.search("改成|换成|调整|修改|增加|减少|确认|报价", text)):

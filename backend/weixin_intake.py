@@ -1,5 +1,6 @@
 """Private Weixin drafts. Printing a sheet can create a drawing, never submit it for review."""
 import asyncio
+import base64
 import hashlib
 import json
 import logging
@@ -210,6 +211,7 @@ class Message(BaseModel):
     mid: str = Field(min_length=1, max_length=200)
     text: str = Field(default="", max_length=24000)
     images: list[str] = Field(default_factory=list, max_length=3)
+    quoted: bool = False
     auto_delivery: bool = False
     delivery: str = Field(default="", pattern=r"^[a-f0-9]{32}$")
 
@@ -349,7 +351,7 @@ def composite_request(compact, draft):
     attach = r"(?:带上?|带有|附带|附上|加上?|包含|有|配上?)"
     match = re.fullmatch(
         r"(?P<request>.{0,80}?)"
-        rf"(?:{attach}?{render}的?{sheet}|{sheet}(?:上|里|中)?(?:需要|要|记得)?{attach}{render}的?)"
+        rf"(?:{attach}?{render}的?{sheet}|{sheet}(?:上|里|中)?(?:需要|要|记得)?{attach}?{render}的?)"
         r"(?:给我|吧|好吗|可以吗|谢谢)?", compact)
     if not match:
         return None
@@ -407,11 +409,13 @@ def drawing_request(text, draft=None):
     return None
 
 
-async def understand(body, draft, recent=()):
+async def understand(body, draft, recent=(), render=None):
     context = {"known": {f["key"]: f["value"] for f in draft["fields"]},
                "question": draft.get("last_prompt", draft["question"]), "history": draft["text"][-1500:]}
     if recent:
         context["recent"] = recent
+    if render:
+        context["render"] = render
     return await extract_fields(
         Intake(text=body.text, images=body.images, context=json.dumps(context, ensure_ascii=False)), weixin=True)
 
@@ -549,6 +553,33 @@ def order_state(con, row):
     return draft, state, weixin_quote.previous_for(con, row, draft)
 
 
+def render_context(state):
+    offer = state["offer"] if state and state["expires"] > time.time() else ""
+    mode = offer.partition(":")[0] or (state["display"] if state else "preview")
+    return offer, "effect" if mode == "preview" else mode
+
+
+def recap(current, state, pending, quote):
+    if not current:
+        return "还没有选定订单。可以发客户名和要求，或发“最近订单”选一单。"
+    subject = weixin_orders.label(current) + "\n"
+    offer, mode = render_context(state)
+    target = weixin_effect.ORDERS.get(pending["mode"] if pending else mode, "单张正面效果图")
+    if pending and not pending["image"]:
+        return subject + f"要做{target}，还没收到可用的色板。请再发一张图，收到后我会先跟你核对。"
+    if pending and not offer:
+        return subject + "已收到一张图片，还没用它改图。发“如图颜色”按它配色，或发“按图录入”识别订单资料。"
+    if offer:
+        tone = weixin_effect.TONES.get(weixin_effect.offer_tone(offer), "").split("，")[0]
+        source = "按刚发的微信色板配色" if pending else "本次没有附加新色板"
+        return subject + f"待确认：{target}，{source}" + (f"，{tone}" if tone else "") + "。还没开始这次渲染，订单色号不变。"
+    if quote and not quote["quote_id"] and quote["expires"] > time.time():
+        return subject + "这单有一份报价待确认，尚未保存。请核对前面的明细，确认无误再发“确认报价”。"
+    if state and any(weixin_effect.task_ids(state).values()):
+        return subject + f"上次出图请求是{target}。当前没有待确认的新色板。要换颜色，可以先发一张色板，再说希望怎么调。"
+    return subject + "这是我当前跟进的订单。还没确定你要调整哪一项，暂时没有改动。"
+
+
 @router.post("/message", dependencies=[Depends(gateway)])
 async def receive(body: Message, request: Request):
     started = time.monotonic()
@@ -583,6 +614,11 @@ async def receive(body: Message, request: Request):
             original = body.text
             active = con.execute("SELECT * FROM drafts WHERE generation=? AND active=1", (generation,)).fetchone()
             pending = active and con.execute("SELECT * FROM swatches WHERE draft_id=?", (active["id"],)).fetchone()
+            if not body.images and re.fullmatch(
+                    r"(?:你|您)?(?:能|可以)?(?:理解|明白|听懂|懂|知道)(?:了)?(?:我的?意思|我说的|我想要什么)?(?:了)?(?:吗|没|了吗|没有)",
+                    compact_request(body.text)):
+                _, state, quote = order_state(con, active)
+                return {"reply": recap(active, state, pending, quote)}
             sample_mode, selection = weixin_orders.color_request(
                 con, uid, generation, body.text, bool(body.images), pending)
             if (not sample_mode and not selection and not body.images and not menu
@@ -605,15 +641,41 @@ async def receive(body: Message, request: Request):
             body.text = inline[1].strip()
             draft = empty_draft()
         view = body.text == "查看草稿" and not body.images
+        offer, last_mode = render_context(state)
+        same_order = current and current["active"] and not selection and not inline
+        # An uncaptioned photo after a render may be a color card or new order data.
+        # Stage it without OCR or a paid offer until the user specifies its purpose.
+        has_render = any(weixin_effect.task_ids(state).values())
+        stage_photo = same_order and not pending and not body.text and len(body.images) == 1 and (offer or has_render)
+        if stage_photo:
+            sample_mode = last_mode
+        if same_order and pending and pending["image"] and not body.images and compact_request(body.text) == "按图录入":
+            body.images = ["data:image/jpeg;base64," + base64.b64encode(pending["image"]).decode("ascii")]
+            body.text = ""
         drawing = sample_mode or drawing_request(body.text, draft)
         edit = re.fullmatch(r"(?:请)?(?:修改|调整|修改一下|改)(正反面|正面|反面|背面)?(?:效果图|渲染图|图)[\s:：，,]+(.+)", body.text, re.S)
         if edit and not sample_mode:
             drawing = "edit"
-        if state and body.text.strip("。！! ") == "确认":
+        if state and not body.images and body.text.strip("。！! ") == "确认":
             drawing = "confirm" if state["offer"] else "view"
-        if (pending and not pending["image"] and not body.images and not selection
-                and body.text.strip("。！! ") in {"确认", "确认生成效果图", "确认渲染"}):
-            drawing = sample_mode = pending["mode"]
+        tone = ""
+        edit_text = body.text
+        if same_order and not body.images:
+            retry = drawing == "effect" and re.search("重新|再生成|再出", body.text)
+            if pending and drawing in {"front", "back", "both", "effect"}:
+                drawing = sample_mode = pending["mode"] if retry else drawing
+            elif (pending and (not pending["image"] or not offer)
+                  and body.text.strip("。！! ") in {"确认", "确认生成效果图", "确认渲染"}):
+                # A photo by itself is not permission to spend money.
+                drawing = sample_mode = pending["mode"]
+            elif retry and body.quoted and not offer and has_render:
+                drawing = "edit"
+                edit_text = f"重新生成{weixin_effect.ORDERS.get(last_mode, '正面效果图')}，以本单上次效果图为基础，保留结构。"
+            adjustment = weixin_effect.tone_request(body.text)
+            if adjustment and (pending or offer):
+                drawing = adjustment
+            elif adjustment and has_render:
+                drawing = "edit"
         switch = False
         if inline:
             view, drawing = False, None
@@ -633,7 +695,11 @@ async def receive(body: Message, request: Request):
                 current = active
                 with db() as con:
                     draft, state, previous_quote = order_state(con, current)
-            result = await understand(body, draft, () if inline or body.images else history)
+            render = None
+            if same_order and not body.images and (pending or offer):
+                render = {"mode": pending["mode"] if pending else last_mode,
+                          "hasSwatch": bool(pending and pending["image"]), "tone": weixin_effect.offer_tone(offer)}
+            result = await understand(body, draft, () if inline or body.images else history, render)
             # Let the model decide intent, but require fresh customer evidence and order details.
             if "tool" in result and not inline and not body.images:
                 with db() as con:
@@ -667,6 +733,21 @@ async def receive(body: Message, request: Request):
                     if (drawing in {"sheet", "effect"} and re.search(r"订单|订货单|线稿", body.text)
                             and re.search(r"效果图|渲染图", body.text)):
                         drawing = "check_order"
+        # Both short replies and model-interpreted requests must revise the same
+        # active offer. The model cannot pick a file, a different customer or approval.
+        if drawing in weixin_effect.TONES:
+            if not same_order or not (pending or offer):
+                navigation_reply = "当前没有待确认的调色请求。请先选定订单并发送出图要求。"
+            elif ":color-" in offer and not pending:
+                navigation_reply = "这次色板已失效，请重新发色板和调色要求。"
+            else:
+                tone, drawing = drawing, last_mode
+                if pending:
+                    drawing = sample_mode = pending["mode"]
+                elif offer.count(":") >= 2:
+                    drawing, edit_text = "edit", offer.split(":", 2)[2]
+        elif same_order and sample_mode:
+            tone = weixin_effect.offer_tone(offer)
         activate = current is not None and not current["active"]
         sample = None
         wait_for_sample = False
@@ -682,9 +763,13 @@ async def receive(body: Message, request: Request):
                 except HTTPException as exc:
                     navigation_reply = f"{exc.detail}。未使用旧色板，请重新发送一张。"
                     wait_for_sample = True
-            elif pending and not activate and pending["mode"] == sample_mode:
+            elif pending and not activate and (same_order or pending["mode"] == sample_mode):
                 sample = pending["image"]
-            if current and not navigation_reply and not sample:
+            if stage_photo and sample:
+                navigation_reply = (f"{weixin_orders.label(current)}\n已收到一张图片，未修改订单。"
+                                    "5 分钟内发“重新生成效果图”按它配色，或发“按图录入”识别订单资料。")
+                wait_for_sample = True
+            elif current and not navigation_reply and not sample:
                 customer = next((f["value"] for f in draft["fields"] if f["key"] == "dhdw"), "当前客户")
                 target = weixin_effect.ORDERS.get(sample_mode, "正面效果图")
                 navigation_reply = (f"{customer} · {target}\n请在 5 分钟内发一张颜色样板，收到后会先请你确认。"
@@ -731,7 +816,7 @@ async def receive(body: Message, request: Request):
                 reply = report.required
                 if not reply and drawing != "sheet":
                     effect = await weixin_effect.prepare(drawing, state, report.form, request.app.state,
-                                                         body.text if drawing == "edit" else "", swatch=sample)
+                                                         edit_text if drawing == "edit" else "", swatch=sample, tone=tone)
                     reply, sheet = effect.reply, effect.image
                 elif not reply:
                     try:
