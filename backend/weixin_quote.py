@@ -76,19 +76,57 @@ def preview(app, form, task_id, price):
     quote = QuoteCreate(customerName=form["dhdw"], projectName=form.get("gdmc", ""),
                         quoteDate=datetime.now(timezone(timedelta(hours=8))).date().isoformat(),
                         noticeText=calculated["notice"], doorGroups=[group]).model_dump()
-    lines = [f"{form['dhdw']} · {form['door_type']} · {group['doorQuantity']} 樘",
-             f"按外围面积报价，门框 {form['dw']} × {form['dh']} mm。"]
-    for row, detail in zip(group["items"], calculated["lines"], strict=True):
+    return Result(format_preview(form, quote, calculated), {"payload": quote, "key": secrets.token_hex(16)})
+
+
+def format_preview(form, quote, calculated):
+    """Use short lines in the same order as the JPG, without relying on fixed-width WeChat fonts."""
+    group = calculated["group"]
+    door = next(row for row in group["items"] if row.get("pricingRole") == "mainDoor")
+    product = " ".join(str(v) for v in (form.get("material"), form.get("product_name") or form.get("zzcl")) if v)
+    lines = [
+        "【产品报价单 · 待确认】",
+        f"客户名称：{quote['customerName']}",
+        f"项目名称：{quote['projectName'] or '未填写'}",
+        f"报价日期：{quote['quoteDate']}",
+        "",
+        "【品名与规格】",
+        f"品名：{product or '未填写'}",
+        f"门型：{form['door_type']}　开向：{door.get('openDirection') or '未填写'}",
+    ]
+    front, back = form.get("zmks"), form.get("fmks")
+    if front and front == back:
+        lines.append(f"正反面款式：{front}")
+    else:
+        lines.extend([f"正面款式：{front or '未填写'}", f"反面款式：{back or '未填写'}"])
+    lines.extend([
+        f"门框尺寸：{form['dw']} × {form['dh']} mm",
+        f"计价尺寸：{door['width']} × {door['height']} mm",
+        "",
+        "【单樘明细】",
+    ])
+    for index, (row, detail) in enumerate(zip(group["items"], calculated["lines"], strict=True), 1):
         unit = "㎡" if row["unit"] in {"m2", "m²", "㎡"} else row["unit"]
-        name = row["productName"]
-        if row.get("pricingRole") == "mainDoor":
-            minimum = "（不足 2 ㎡，按 2 ㎡起算）" if row.get("quantity") == 2 else ""
-            lines.append(f"{name}\n计价尺寸 {row['width']} × {row['height']} mm{minimum}")
-            name = "门体"
-        lines.append(f"{name}：{detail['qty']} {unit} × {row['unitPrice']} 元 = {detail['amount']} 元")
-    lines.extend([f"单樘 {calculated['subtotal']} 元 × {group['doorQuantity']} 樘，合计 {calculated['total']} 元。",
-                  quote["noticeText"], "仅计以上明细，尚未保存。5 分钟内回复“确认报价”保存并发送报价单图片，或回复“取消”。"])
-    return Result("\n".join(lines), {"payload": quote, "key": secrets.token_hex(16)})
+        name = "门体（外围面积）" if row is door else row["productName"]
+        lines.append(f"{index:02d}　{name}")
+        if row is door and row.get("quantity") == 2:
+            lines.append("不足 2 ㎡，按 2 ㎡起算")
+        rate = f"{row['unitPrice']} 元" + (f"/{unit}" if unit else "")
+        lines.append(f"{detail['qty']} {unit} × {rate} = {detail['amount']} 元")
+    lines.extend([
+        "",
+        f"单樘小计：{calculated['subtotal']} 元",
+        f"订购数量：{group['doorQuantity']} 樘",
+        f"报价合计：{calculated['total']} 元",
+        "",
+        quote["noticeText"],
+        "仅计以上明细，尚未保存。",
+        "",
+        "请在 5 分钟内回复：",
+        "“确认报价”保存并发送报价单图片",
+        "“取消”放弃本次报价",
+    ])
+    return "\n".join(lines)
 
 
 def jpeg(quote):

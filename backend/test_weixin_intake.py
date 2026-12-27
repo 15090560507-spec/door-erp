@@ -430,7 +430,12 @@ def test_quote_confirmation_matches_preview_and_never_saves_twice(preview, quote
     monkeypatch.setattr(pricing.accessory_db, "get_all", lambda: [
         {"id": 1, "name": "三维可调合页 对开", "unit": "套", "unitPrice": 80, "category": "合页"}])
     preview_text = send("offer", "这个报价生成一个 单价1000/平方").json()["reply"]
-    assert "4.3200 ㎡ × 1000 元" in preview_text and "合页" in preview_text and "4400 元" in preview_text
+    assert preview_text.startswith("【产品报价单 · 待确认】\n客户名称：杭州张老板\n项目名称：未填写\n报价日期：")
+    assert "门型：对开门　开向：右外开\n正反面款式：平板" in preview_text
+    assert "门框尺寸：1800 × 2400 mm\n计价尺寸：1800 × 2400 mm" in preview_text
+    assert "【单樘明细】\n01　门体（外围面积）\n4.3200 ㎡ × 1000 元/㎡ = 4320 元" in preview_text
+    assert "02　三维可调合页 对开\n1 套 × 80 元/套 = 80 元" in preview_text
+    assert "单樘小计：4400 元\n订购数量：1 樘\n报价合计：4400 元" in preview_text
     assert "确认报价" in preview_text and not quotes.get_all()
     assert send("view", "查看报价").json()["reply"] == preview_text
     assert main.task_db.get_task(task_id)["quote_status"] == "未报价"
@@ -449,6 +454,19 @@ def test_quote_confirmation_matches_preview_and_never_saves_twice(preview, quote
     assert [r["unitPrice"] for r in group["items"]] == [1000, 80]
     assert model.await_count == 2
     render.assert_not_called()
+
+
+def test_quote_preview_labels_different_styles_and_project(preview, quotes):
+    send, _, _, model = preview
+    text = "项目名称湖畔花园，正面拼接模压竖条，反面平板"
+    answer(model, text, gdmc="湖畔花园", zmks="拼接模压竖条", fmks="平板")
+    send("edit", text)
+    info = send("price", "单价1000/平方").json()["reply"]
+    assert "项目名称：湖畔花园" in info
+    assert "正面款式：拼接模压竖条\n反面款式：平板" in info
+    assert "正反面款式" not in info
+    assert "尚未保存" in info and "5 分钟内" in info and "“取消”" in info
+    assert not quotes.get_all()
 
 
 def test_quote_uses_actual_outer_size_minimum_and_count(preview, quotes):
