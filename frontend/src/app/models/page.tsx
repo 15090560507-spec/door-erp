@@ -107,13 +107,13 @@ export default function ModelsPage() {
         {!loading && ai && <fieldset disabled={changing} className="min-w-0 border-0 p-0">
           <section className="pt-7">
             <h2 className="flex items-center gap-2 font-semibold"><MessageSquareText size={18} className="text-blue-700" />对话</h2>
-            <p className="mt-1.5 text-[13px] text-zinc-600">网页开单、微信接单、转写文字整理</p>
+            <p className="mt-1.5 text-[13px] text-zinc-600">渲染问答、网页开单、微信接单、转写文字整理</p>
             <ModelRow kind="chat" key={ai.updatedAt} name={ai.model} address={ai.baseUrl} ready={Boolean(ai.hasApiKey && ai.model && ai.baseUrl)}
               edit={() => setEditor({ kind: "chat", config: ai })} />
           </section>
           <section className="pt-7">
             <h2 className="flex items-center gap-2 font-semibold"><ScanLine size={18} className="text-blue-700" />图片理解</h2>
-            <p className="mt-1.5 text-[13px] text-zinc-600">开单读图、报价识别、图案识别</p>
+            <p className="mt-1.5 text-[13px] text-zinc-600">渲染看图问答、开单读图、报价识别、图案识别</p>
             <ModelRow kind="vision" key={ai.updatedAt} name={ai.visionModel} address={ai.visionBaseUrl}
               ready={Boolean(ai.hasVisionKey && ai.visionModel && ai.visionBaseUrl)}
               edit={() => setEditor({ kind: "vision", config: ai })} />

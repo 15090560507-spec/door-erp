@@ -85,6 +85,21 @@ def asr_wav(audio):
     return wav_bytes(pcm)
 
 
+async def request_model(url, key, **kwargs):
+    try:
+        async with httpx.AsyncClient(timeout=100, follow_redirects=False) as client:
+            response = await client.post(url, headers={"Authorization": "Bearer " + key}, **kwargs)
+            response.raise_for_status()
+            return response.json()
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        hint = {401: "密钥无效或与服务地址不匹配", 403: "无调用权限", 429: "额度不足或请求过于频繁",
+                413: "文件太大，请分段上传"}.get(status, "请核对模型、接口地址和输入格式")
+        raise HTTPException(502, f"模型服务返回 {status}：{hint}") from None
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+        raise HTTPException(502, "模型服务连接失败或响应格式异常，请检查配置后重试") from None
+
+
 async def probe_model(kind, config):
     """Only use saved connections and synthetic data, never customer files."""
     base = config.get("baseUrl", "").rstrip("/")

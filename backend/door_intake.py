@@ -5,14 +5,13 @@ import os
 import re
 from datetime import datetime, timezone, timedelta
 
-import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from auth import ENTRY_ROLES, require_roles
 from quote_routes import ai_config_db, _normalize_ai_model, valid_speech_url
-from ai_routing import ASR_URL, DEEPSEEK_BASES, asr_wav, vision_config
+from ai_routing import ASR_URL, DEEPSEEK_BASES, asr_wav, request_model, vision_config
 from intake_panels import PANEL_CHOICES, PANEL_FIELDS, PANEL_PROMPT, PANEL_WIDTHS, separate_panel_fields
 from reference_pattern_service import MAX_UPLOAD, prepare_image
 
@@ -148,21 +147,6 @@ def review_result(content, source, image_count=0, *, weixin=False):
         if raw.get("drawing") in ("sheet", "effect", "view", "edit"):
             result["drawing"] = raw["drawing"]
     return result
-
-
-async def request_model(url, key, **kwargs):
-    try:
-        async with httpx.AsyncClient(timeout=100, follow_redirects=False) as client:
-            response = await client.post(url, headers={"Authorization": "Bearer " + key}, **kwargs)
-            response.raise_for_status()
-            return response.json()
-    except httpx.HTTPStatusError as exc:
-        status = exc.response.status_code
-        hint = {401: "密钥无效或与服务地址不匹配", 403: "无调用权限", 429: "额度不足或请求过于频繁",
-                413: "文件太大，请分段上传"}.get(status, "请核对模型、接口地址和输入格式")
-        raise HTTPException(502, f"模型服务返回 {status}：{hint}") from None
-    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
-        raise HTTPException(502, "模型服务连接失败或响应格式异常，请检查配置后重试") from None
 
 
 @router.post("/extract")

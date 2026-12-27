@@ -77,6 +77,7 @@ class RenderDatabase:
         self.model_configs = JsonTable(MODEL_CONFIGS_FILE, [])
         self.assets = JsonTable(ASSETS_FILE, [])
         self.tasks = JsonTable(TASKS_FILE, [])
+        self.answers = JsonTable(os.path.join(RENDER_DB_DIR, "answers.json"), {})
         self.line_art_extractions = JsonTable(LINE_ART_EXTRACTIONS_FILE, [])
         self.segmentations = JsonTable(SEGMENTATIONS_FILE, [])
         self._ensure_default_config()
@@ -203,6 +204,18 @@ class RenderDatabase:
             return False
 
         return self.assets.update(mutate)
+
+    def list_answers(self, uid: str, thread_id: str = "") -> list[dict]:
+        records = self.answers.load().get(uid, [])
+        if thread_id:
+            records = [item for item in records if item["threadId"] == thread_id]
+        return records[-100:]
+
+    def save_answer(self, uid: str, answer: dict) -> dict:
+        def append(users):
+            users.setdefault(uid, []).append(answer)
+            return answer
+        return self.answers.update(append)
 
     def create_task(self, data: dict) -> dict:
         now = utc_now_iso()

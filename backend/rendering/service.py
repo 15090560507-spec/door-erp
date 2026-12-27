@@ -177,6 +177,7 @@ async def create_render_task_request(
     parent_id: str = "",
     parent_index: int = -1,
     reference_order: list[str] | None = None,
+    thread_id: str = "",
 ) -> tuple[dict, RenderProviderRequest]:
     config = render_db.get_model_config(model_config_id, include_secret=True)
     if not config:
@@ -309,7 +310,7 @@ async def create_render_task_request(
         references = [ordered_refs[k] for k in reference_order] if reference_order else list(ordered_refs.values())
         chat_info = {"message": prompt.strip(), "parentId": parent_id, "imageIndex": parent_index,
                      "references": [r.get("assetId") or r["id"] for r in references],
-                     "threadId": ((parent.get("chat") or {}).get("threadId") or parent_id) if parent else ""}
+                     "threadId": ((parent.get("chat") or {}).get("threadId") or parent_id) if parent else thread_id}
         labels = ["图1：结构线稿，门框覆盖门扇线条，保持门框、分区、比例与开向。"]
         if previous:
             labels.append("图2：用户选中的上一版效果。只修改本轮要求的部分，其他外观和构图保持不变。")

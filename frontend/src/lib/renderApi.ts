@@ -255,8 +255,40 @@ export async function deleteRenderAsset(id: string): Promise<void> {
   await api.delete(`/render/assets/${id}`);
 }
 
+export type RenderAnswer = {
+  id: string; threadId: string; question: string; answer: string; model: string;
+  createdAt: string; taskId: string; imageIndex: number; imageCount: number;
+};
+
+export async function listRenderAnswers(signal: AbortSignal) {
+  const { data } = await api.get<{ answers: RenderAnswer[] }>("/render/answers", { signal });
+  return data.answers || [];
+}
+
+export async function askRenderQuestion(input: {
+  question: string; mode: "text" | "vision"; threadId: string; taskId: string; imageIndex: number;
+  pictures: (File | string)[];
+}) {
+  const form = new FormData();
+  form.append("question", input.question);
+  form.append("mode", input.mode);
+  form.append("threadId", input.threadId);
+  form.append("taskId", input.taskId);
+  form.append("imageIndex", String(input.imageIndex));
+  for (const picture of input.pictures) {
+    form.append("pictures", typeof picture === "string" ? picture : "upload");
+    if (typeof picture !== "string") form.append("uploads", picture);
+  }
+  try {
+    const { data } = await api.post<{ turn: RenderAnswer }>("/render/answers", form, {timeout: 120000});
+    return data.turn;
+  } catch (error: unknown) {
+    throw normalizeRenderError(error);
+  }
+}
+
 export async function createRenderTask(input: {
-  chat?: { parentId: string; imageIndex: number; referenceOrder: string[] };
+  chat?: { parentId: string; imageIndex: number; referenceOrder: string[]; threadId?: string };
   modelConfigId: string;
   prompt: string;
   size: string;
@@ -281,6 +313,7 @@ export async function createRenderTask(input: {
   formData.append("count", String(input.chat ? input.count : 1));
   if (input.chat) {
     formData.append("chat", "true");
+    if (input.chat.threadId) formData.append("threadId", input.chat.threadId);
     formData.append("parentTaskId", input.chat.parentId);
     formData.append("parentImageIndex", String(input.chat.imageIndex));
     formData.append("referenceOrder", JSON.stringify(input.chat.referenceOrder));

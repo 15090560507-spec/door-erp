@@ -7,6 +7,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPExcepti
 from fastapi.responses import FileResponse
 
 from .database import render_db
+from .answers import ask
 from .cad_line_art import export_dxf_line_art
 from .line_art import extract_uploaded_line_art, recrop_uploaded_line_art
 from .models import LineArtCropUpdate, ModelDiscovery, RenderAssetUpdate, RenderModelConfigCreate, RenderModelConfigUpdate
@@ -112,11 +113,28 @@ def delete_asset(asset_id: str, current_user: dict = Depends(get_current_user)):
     return {"ok": True}
 
 
+@render_router.get("/api/render/answers")
+def list_answers(current_user: dict = Depends(get_current_user)):
+    return {"answers": render_db.list_answers(current_user["uid"])}
+
+
+@render_router.post("/api/render/answers")
+async def answer_question(
+    question: str = Form(...), mode: str = Form(...),
+    threadId: str = Form(""), taskId: str = Form(""), imageIndex: int = Form(-1),
+    pictures: list[str] | None = Form(None), uploads: list[UploadFile] | None = File(None),
+    current_user: dict = Depends(get_current_user),
+):
+    return {"turn": await ask(current_user["uid"], question, mode, threadId, taskId, imageIndex,
+                              pictures or [], uploads or [])}
+
+
 @render_router.post("/api/render/tasks")
 async def create_render_task(
     background_tasks: BackgroundTasks,
     lineArt: UploadFile | None = File(None),
     chat: bool = Form(False),
+    threadId: str = Form(""),
     parentTaskId: str = Form(""),
     parentImageIndex: int = Form(-1),
     referenceOrder: str = Form("[]"),
@@ -142,6 +160,8 @@ async def create_render_task(
     current_user: dict = Depends(get_current_user),
 ):
     try:
+        if threadId and (not chat or parentTaskId or not render_db.list_answers(current_user["uid"], threadId)):
+            raise HTTPException(400, "请选择自己的问答记录开始渲染")
         task, provider_request = await create_render_task_request(
             model_config_id=modelConfigId,
             prompt=prompt,
@@ -166,6 +186,7 @@ async def create_render_task(
             segmentation_id=segmentationId,
             source_dxf=sourceDxf,
             chat=chat,
+            thread_id=threadId,
             parent_id=parentTaskId,
             parent_index=parentImageIndex,
             reference_order=_parse_string_list(referenceOrder),
