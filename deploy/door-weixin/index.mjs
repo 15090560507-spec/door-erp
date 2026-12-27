@@ -160,25 +160,56 @@ async function followDelivery(api, adapter, target, poll, submit, wait) {
   await adapter.sendText({ ...target, text: fallback });
 }
 
+// The host may replace the original image placeholder with a media envelope.
+// Paths in that envelope are never used to open files.
+function imagePlaceholder(value) {
+  return !value || /^(?:\[图片\]|\[image\]|<media:image>|\[media attached:[^\r\n]*\])(?:\s*(?:<media:image>|\[图片\]))?$/i.test(value);
+}
+
+function messageIndex(queue, event) {
+  const body = (event.cleanedBody || "").trim();
+  if (event.messageId != null) {
+    const index = queue.findIndex(m => m.mid === String(event.messageId));
+    if (index >= 0 && queue[index].paths.length) return index;
+  }
+  const media = queue.filter(m => m.paths.length && imagePlaceholder(m.text));
+  if (imagePlaceholder(body) && media.length) {
+    if (media.length === 1) return queue.indexOf(media[0]);
+    const exact = media.filter(m => m.paths.some(path => path && body.includes(path)));
+    return exact.length === 1 ? queue.indexOf(exact[0]) : -1;
+  }
+  const index = queue.findIndex(m => m.text && m.text === body);
+  if (index >= 0) return index;
+  // Match complete bodies only, not a digit embedded in a dimension or timestamp.
+  const matches = queue.filter(m => m.text && (body.endsWith("\n" + m.text) || body.endsWith("] " + m.text)));
+  if (matches.length === 1) return queue.indexOf(matches[0]);
+  if (media.length === 1 && /(?:\n|\] )(?:<media:image>|\[图片\]|\[media attached:[^\r\n]*\])$/i.test(body)) {
+    return queue.indexOf(media[0]);
+  }
+  return -1;
+}
+
 export function registerBridge(api, submit = send, wait = sleep) {
   // cleanedBody may contain an envelope or quoted history. Only forward the
   // original message_received event for this account and direct conversation.
   const pending = new Map();
+  const inflight = new Map();
   api.on("message_received", (event, ctx) => {
     if (ctx.channelId !== channel || !ctx.accountId || !event.from || !event.messageId) return;
     const key = ctx.sessionKey || event.sessionKey;
     const suffix = ":" + channel + ":" + ctx.accountId.toLowerCase() + ":direct:" + event.from.toLowerCase();
     if (!key?.endsWith(suffix)) return;
     const queue = pending.get(key) || [];
-    if (queue.some(m => m.mid === event.messageId)) return;
+    const mid = String(event.messageId);
+    if (queue.some(m => m.mid === mid)) return;
     if (pending.size >= 256 && !pending.has(key)) pending.delete(pending.keys().next().value);
     const meta = event.metadata || {};
     queue.push({
-      received: Date.now(), mid: event.messageId, text: event.content.trim(),
+      received: Date.now(), mid, text: (event.content || "").trim(),
       from: event.from, accountId: ctx.accountId,
       peer: createHash("sha256").update(suffix).digest("hex"),
-      paths: meta.mediaPaths || (meta.mediaPath ? [meta.mediaPath] : []),
-      types: meta.mediaTypes || [meta.mediaType],
+      paths: Array.isArray(meta.mediaPaths) && meta.mediaPaths.length ? meta.mediaPaths : (meta.mediaPath ? [meta.mediaPath] : []),
+      types: Array.isArray(meta.mediaTypes) && meta.mediaTypes.length ? meta.mediaTypes : [meta.mediaType],
     });
     pending.set(key, queue.slice(-12));
   });
@@ -187,24 +218,34 @@ export function registerBridge(api, submit = send, wait = sleep) {
     const key = ctx.sessionKey;
     if (ctx.messageProvider !== channel && ctx.channel !== channel && !key?.includes(":" + channel + ":")) return;
     const queue = (pending.get(key) || []).filter(m => Date.now() - m.received < 180000);
-    const body = event.cleanedBody.trim();
-    let index = queue.findIndex(m => m.text === body);
-    if (index < 0) {
-      // Match the complete message after a host envelope, not digits inside a size or timestamp.
-      const matches = queue.filter(m => m.text && (body.endsWith("\n" + m.text) || body.endsWith("] " + m.text)));
-      if (matches.length === 1) index = queue.indexOf(matches[0]);
-    }
-    if (index < 0 && queue.length === 1 && queue[0].paths.length && (!body || body === "[图片]")) index = 0;
+    const index = messageIndex(queue, event);
     if (index < 0) return reply("未匹配到独立的微信原消息，本条未入单。请单独重发一条。");
     const [message] = queue.splice(index, 1);
     if (queue.length) pending.set(key, queue);
     else pending.delete(key);
+    // A short follow-up must not overtake an image while it is still being read from disk.
+    const previous = inflight.get(key);
+    const next = (async () => {
+      if (previous) await previous.catch(() => {});
+      if (ctx.hookInvocation?.signal?.aborted) return { handled: true };
+      return forward(message, ctx);
+    })();
+    inflight.set(key, next);
+    try {
+      return await next;
+    } finally {
+      if (inflight.get(key) === next) inflight.delete(key);
+    }
+  }, { eligibleTriggers: ["user"], timeoutMs: 130000 });
+
+  async function forward(message, ctx) {
     const { peer, mid, paths, types } = message;
     let text = message.text;
     if (text === "[语音]") return reply("这条语音没有转写文字，请在微信转成文字后发送。");
-    if (text === "[图片]") text = "";
+    if (imagePlaceholder(text)) text = "";
     if (["[文件]", "[视频]"].includes(text)) return reply("请发送文字或 JPG、PNG、WebP 截图。");
-    const files = paths.filter((_, i) => types[i]?.startsWith("image"));
+    const files = paths.filter((_, i) => types[i]?.startsWith("image") ||
+      ((!types[i] || types[i] === "application/octet-stream") && !text));
     if (!text && !files.length) return reply("没有取得图片，请重新发送或用文字补充。");
     if (files.length > 3) return reply("每次最多发送 3 张图片。");
     let images;
@@ -268,7 +309,7 @@ export function registerBridge(api, submit = send, wait = sleep) {
     } catch {
       return reply("暂时无法确认 ERP 接单结果，请先查看草稿。");
     }
-  }, { eligibleTriggers: ["user"], timeoutMs: 130000 });
+  }
 }
 
 export default {

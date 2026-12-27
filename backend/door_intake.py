@@ -53,16 +53,20 @@ class Intake(BaseModel):
     images: list[str] = Field(default_factory=list, max_length=3)
 
 
-def image_part(data_url: str):
+def validated_jpeg(data_url: str) -> bytes:
     if len(data_url) > 4 * ((MAX_UPLOAD + 2) // 3) + 32:
         raise HTTPException(400, "每张图片不得超过 8 MB")
     prefix, _, encoded = data_url.partition(",")
     if prefix not in {"data:image/jpeg;base64", "data:image/png;base64", "data:image/webp;base64"}:
         raise HTTPException(400, "请选择 JPG、PNG 或 WebP 图片")
     try:
-        image = prepare_image(base64.b64decode(encoded, validate=True))
+        return prepare_image(base64.b64decode(encoded, validate=True))
     except ValueError:
         raise HTTPException(400, "无法读取图片，请使用 8 MB、2500 万像素以内的 JPG、PNG 或 WebP") from None
+
+
+def image_part(data_url: str):
+    image = validated_jpeg(data_url)
     url = "data:image/jpeg;base64," + base64.b64encode(image).decode("ascii")
     return {"type": "image_url", "image_url": {"url": url}}
 

@@ -18,6 +18,42 @@ ACTION = re.compile(r"报价|报个价|单价|线稿|订单图|订货单|效果�
 VERB = r"(?:直接|重新|再)?(?:生成|出|打印|查看|重发|发我|发|做|来|改|该|看)(?:一?[个张份])?"
 
 
+def color_request(con, uid, generation, text, with_image, pending):
+    """Keep an explicit reference image out of OCR and the order's production fields."""
+    value = re.sub(r"[\s，,。.!！?？、~～：:]+", "", text)
+    short = re.fullmatch(r"如图颜色|颜色如图|按这个颜色|就这个颜色|这张|参考这个|色板|色卡|色样|按图颜色|颜色参考这张", value)
+    if pending and ((not value and with_image) or short):
+        return pending["mode"], None
+    if not with_image and value in {"如图颜色", "颜色如图", "按图颜色"}:
+        return "", Selection(reply="还没有收到这单的有效色板。请先发“客户名 按色板生成订单效果图”，再发一张图片。")
+    if re.search(r"不要|别|取消|不用|不需要|修改订单|改色号|报价|单价|新单", value):
+        return "", None
+    cue = re.search(r"色板|色卡|色样|颜色(?:参考|参照|按|照|如|用|跟)|(?:如图|参考|参照|按|照|用|跟).{0,10}(?:颜色|配色)|"
+                    r"参考(?:这个|这张图|图片)(?:生成|渲染)|按图配色", value)
+    if not cue or not ((with_image and short) or re.search("效果图|渲染|订单图|线稿|订货单|出图", value)):
+        return "", None
+    # Customer references come before the color/drawing instruction. Never guess an unknown customer.
+    prefix = re.split(r"效果图|渲染|正面|反面|背面|双面|正反面|订单|订货单|线稿", value[:cue.start()], 1)[0]
+    prefix = re.sub(r"^(?:麻烦|请)?(?:帮我|给我|给|把|为)?(?:" + VERB + r")?", "", prefix)
+    prefix = re.sub(r"(?:" + VERB + r")?(?:按|用|照|参考)?(?:这张|这个|下面)?的?$", "", prefix)
+    selection = None
+    if prefix and prefix not in {"这单", "当前", "本单", "这张图", "图中", "如图"}:
+        selection = select(con, uid, generation, "切换到" + prefix)
+    else:
+        # The customer can follow the sample instruction: “按这个颜色给张三生成订单效果图”.
+        tail = re.search(r"(?:给|为|帮)(.+?)的?(?:生成|出一张|做一张|做个|订单效果图)", value[cue.start():])
+        if tail and tail[1] not in {"我", "这单", "本单"}:
+            selection = select(con, uid, generation, "切换到" + tail[1])
+        elif re.search("老板|先生|女士|师傅", value):
+            selection = Selection(reply="请先发“切换到客户名”选定订单，再发送色板要求。")
+    mode = "front" if re.search(r"订单|线稿|订货单|单子", value) else "effect"
+    if re.search(r"正反面|双面|正面和?(?:背|反)面", value):
+        mode = "both"
+    elif re.search(r"反面|背面", value):
+        mode = "back"
+    return mode, selection
+
+
 def label(row):
     data = json.loads(row["content"])
     fields = {f["key"]: f["value"] for f in data["fields"]}

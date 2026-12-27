@@ -1136,6 +1136,98 @@ def test_panel_edit_does_not_replace_product_name_and_old_fields_block_print(pre
     assert "门板设置" in wx.review([{"key": "fmks", "value": "品借款，三列式，锁边180mm"}], []).required
 
 
+def sample_image(rgb=(82, 78, 92)):
+    buf = io.BytesIO()
+    Image.new("RGB", (50, 100), rgb).save(buf, "PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def test_weixin_customer_swatch_replaces_old_render_without_editing_draft(preview, setup):
+    send, render, _, model = preview
+    add_single_door(send, model, "钱国军")
+    send("old", "生成正面效果图订单")
+    assert send("confirm-old", "确认").content == b"composite"
+    assert not render.call_args.args[0].all_references
+    send("switch", "切换到杭州张老板")
+    model.reset_mock()
+    app = setup[0].app.state
+    wait = send("want", "钱国军 效果图颜色参考这个 生成订单效果图").json()["reply"]
+    assert "钱国军" in wait and "正面效果图订单" in wait and "颜色样板" in wait
+    assert "颜色样板" in send("too-early", "确认").json()["reply"]
+    assert "色板重新渲染" in send("photo", "", images=[sample_image()]).json()["reply"]
+    prompt = send("color", "如图颜色").json()["reply"]
+    assert "钱国军" in prompt and "需渲染正面" in prompt and "确认" in prompt
+    assert render.call_count == 1
+    assert send("yes", "确认").content == b"composite"
+    assert render.call_count == 2
+    request = render.call_args.args[0]
+    assert request.line_art["role"] == "line_art" and request.all_references == [request.style_reference]
+    assert "图2是颜色样板" in request.prompt and "颜色：3号色" not in request.prompt
+    with Image.open(request.style_reference["filePath"]) as image:
+        assert image.size == (50, 100)
+        assert max(abs(a - b) for a, b in zip(image.getpixel((0, 0)), (82, 78, 92))) <= 3
+    form, sides = app.render_weixin_order.call_args.args
+    assert form["dhdw"] == "钱国军" and form["ys"] == "3号色" and list(sides) == ["front"]
+    assert send("get", "查看效果图").content == b"composite"
+    assert send("repeat", "生成正面效果图订单").content == b"composite"
+    assert render.call_count == 2
+    with wx.db() as con:
+        assert not con.execute("SELECT 1 FROM swatches").fetchone()
+    model.assert_not_awaited()
+
+
+def test_color_sample_is_scoped_and_must_be_approved(preview, setup):
+    send, render, _, model = preview
+    add_single_door(send, model)
+    command = "王老板 按这个颜色生成订单效果图"
+    assert "未找到" in send("unknown", "另一客户 按这个颜色生成订单效果图", images=[sample_image()]).json()["reply"]
+    assert "只发一张" in send("many", command, images=[sample_image()] * 2).json()["reply"]
+    assert "确认" in send("offer", command, images=[sample_image()]).json()["reply"]
+    send("switch", "切换到杭州张老板")
+    send("back", "切换到王老板")
+    assert "未调用" in send("stale", "确认生成效果图").json()["reply"]
+    send("again", command, images=[sample_image()])
+    with wx.db() as con:
+        con.execute("UPDATE swatches SET image=?", (b"not-the-approved-image",))
+    assert "未调用" in send("tampered", "确认").json()["reply"]
+    send("third", command, images=[sample_image()])
+    with wx.db() as con:
+        con.execute("UPDATE swatches SET expires=0")
+    assert "失效" in send("expired", "确认").json()["reply"]
+    send("last", command, images=[sample_image()])
+    send("cancel", "取消")
+    assert "未调用" in send("no", "确认生成效果图").json()["reply"]
+    render.assert_not_called()
+
+
+def test_color_sample_single_preview_auto_delivery(preview, monkeypatch):
+    send, _, _, model = preview
+    model.reset_mock()
+    start = Mock()
+    monkeypatch.setattr(effect, "start", start)
+    prompt = send("preview", "按这个颜色生成效果图", images=[sample_image()]).json()["reply"]
+    assert "正面效果图" in prompt and "效果图订单" not in prompt
+    result = send("ok", "确认", auto_delivery=True).json()
+    assert "delivery" in result
+    job, = start.call_args.args[0].jobs
+    assert job.request.style_reference and start.call_args.args[0].mode == "preview"
+    model.assert_not_awaited()
+
+
+def test_color_sample_trailing_customer_and_missing_attachment(preview):
+    send, render, _, model = preview
+    add_single_door(send, model)
+    model.reset_mock()
+    assert "还没有收到" in send("lost", "如图颜色").json()["reply"]
+    prompt = send("tail", "按这个颜色给杭州张老板生成订单效果图").json()["reply"]
+    assert "杭州张老板" in prompt and "颜色样板" in prompt
+    assert "未使用旧色板" in send("bad", "", images=["data:image/png;base64,AA=="]).json()["reply"]
+    prompt = send("retry", "", images=[sample_image()]).json()["reply"]
+    assert "杭州张老板" in prompt and "色板重新渲染" in prompt
+    render.assert_not_called()
+    model.assert_not_awaited()
+
+
 def test_effect_confirmation_and_cached_image(preview):
     send, render, front, model = preview
     offer = send("offer", "生成效果图！").json()["reply"]

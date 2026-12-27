@@ -27,6 +27,8 @@ quote_info 问以前报多少钱、单价或合计；quote_image 取已保存的
 单价用 unitPrice 数字，只能抄本轮明示的每平价格，没说就省略，不能把尺寸当单价；
 紧接价格查询或报价的“那按1200呢”是当前单 price，unitPrice 为 1200。单独数字不要推测为报价。
 sheet 黑白线稿，effect 单张效果图，front/back/both 带正面/背面/双面效果图的订单，view 取效果图或查进度；
+要求按用户另发的图片配色时，在 effect/front/back/both 工具中另加 "colorSample":true，等待一张色板。
+“做张订单效果图，颜色照我后面发的样品”是 front 加 colorSample:true。只给色号或文字颜色不算色板。
 resize 相对修改门框高度或宽度，axis 用 dh 或 dw，delta 为有符号整数毫米，只填本轮明确的增减量；
 clarify 无法确定指代、多个不相容的操作、越权或没有对应工具时请用户核对。
 例如“张老板那个门按1500重新算一下” → {"name":"price","target":{"customer":"张老板"},"unitPrice":1500}；
@@ -56,6 +58,7 @@ class Tool(BaseModel):
     unitPrice: float | None = Field(default=None, gt=0, le=9999999.99, allow_inf_nan=False)
     axis: Literal["dw", "dh"] | None = None
     delta: int | None = Field(default=None, ge=-99999, le=99999)
+    colorSample: bool = False
 
 
 class Plan(NamedTuple):
@@ -159,6 +162,7 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False):
         return Plan(reply=UNCLEAR)
     name, target = tool.name, tool.target
     if (name == "clarify" or result["fields"] or result["questions"] or result.get("drawing")
+            or (tool.colorSample and name not in {"effect", "front", "back", "both"})
             or result.get("orderIntent") in ("new", "clarify")
             or (tool.other and name != "compare") or (tool.unitPrice is not None and name != "price")
             or ((tool.axis or tool.delta is not None) and name != "resize")):

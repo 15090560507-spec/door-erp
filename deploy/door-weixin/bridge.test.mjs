@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, mkdir, writeFile, unlink, rmdir } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { registerBridge } from "./index.mjs";
 
 function fixture(result = "门要做什么颜色？", runtime, wait) {
@@ -233,6 +236,44 @@ test("a pending digit or image cannot replace a new order message", async () => 
   hooks.message_received({ from: "owner", content: "[图片]", messageId: "3", metadata: { mediaPath: "pending" } }, ctx);
   await hooks.before_agent_reply({ cleanedBody: "新单" }, ctx);
   assert.deepEqual(messages.map(m => m.text), ["1800", "1"]);
+});
+
+test("Weixin image envelopes use staged bytes and stay ahead of the color follow-up", async t => {
+  const state = await mkdtemp(join(tmpdir(), "door-weixin-test-"));
+  const root = join(state, "media", "inbound");
+  await mkdir(root, { recursive: true });
+  const file = join(root, "swatch.jpg");
+  const data = Buffer.from([255, 216, 4, 5, 255, 217]);
+  await writeFile(file, data);
+  const old = process.env.OPENCLAW_STATE_DIR;
+  process.env.OPENCLAW_STATE_DIR = state;
+  t.after(async () => {
+    if (old === undefined) delete process.env.OPENCLAW_STATE_DIR;
+    else process.env.OPENCLAW_STATE_DIR = old;
+    await unlink(file);
+    await rmdir(root);
+    await rmdir(join(state, "media"));
+    await rmdir(state);
+  });
+  const { hooks, messages, context } = fixture();
+  const ctx = context("a", "owner");
+  const text = "钱国军 效果图颜色参考这个 生成订单效果图";
+  hooks.message_received({ from: "owner", content: text, messageId: "1" }, ctx);
+  hooks.message_received({ from: "owner", content: "[图片]", messageId: "2",
+    metadata: { mediaPath: file, mediaPaths: [] } }, ctx);
+  hooks.message_received({ from: "owner", content: "如图颜色", messageId: "3" }, ctx);
+  await Promise.all([text, "[media attached: /untrusted/path (image/jpeg)]\n<media:image>", "如图颜色"]
+    .map(cleanedBody => hooks.before_agent_reply({ cleanedBody }, ctx)));
+  assert.deepEqual(messages.map(m => [m.mid, m.text]), [["1", text], ["2", ""], ["3", "如图颜色"]]);
+  assert.deepEqual(messages[1].images, ["data:image/jpeg;base64," + data.toString("base64")]);
+  for (const messageId of ["4", "5"]) {
+    hooks.message_received({ from: "owner", content: "<media:image>", messageId,
+      metadata: { mediaPath: file, mediaType: "image/jpeg" } }, ctx);
+  }
+  await hooks.before_agent_reply({ cleanedBody: "[图片]" }, ctx);
+  assert.equal(messages.length, 3);
+  await hooks.before_agent_reply({ cleanedBody: "[图片]", messageId: "5" }, ctx);
+  assert.equal(messages.at(-1).mid, "5");
 });
 
 test("rejects wrong sender, group and paths outside incoming media", async () => {
