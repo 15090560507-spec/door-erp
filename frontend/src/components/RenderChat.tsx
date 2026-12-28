@@ -45,6 +45,7 @@ const actions = ["text", "vision", "render"] as const;
 const errorText = (e: unknown) => (e as {userMessage?: string})?.userMessage || (e as Error)?.message || "操作失败，请重试";
 type RefItem = { key: string; role: Role; use?: RenderReferenceUse; file?: File; stored?: RenderTaskFile; assetId?: string;
   region?: ReferenceRegion; placedOn?: File | string };
+type AssetDraft = { name: string; category: string } & ({ file: File; asset?: never } | { asset: RenderAsset; file?: never });
 
 function materialKind(use: RenderReferenceUse) {
   if (isDecoration(use)) return use;
@@ -200,12 +201,13 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
   const [index, setIndex] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [saveFile, setSaveFile] = useState<File | null>(null);
-  const [assetEdit,setAssetEdit] = useState<RenderAsset>();
+  const [drafts,setDrafts] = useState<AssetDraft[]>([]);
+  const assetEdit = drafts[0]?.asset;
+  const [dragging,setDragging] = useState(false);
+  const draggedRef = useRef<RefItem | null>(null);
+  const [libraryError,setLibraryError] = useState("");
   const [deleting,setDeleting] = useState(false);
   const addAsset = useRef<HTMLInputElement>(null);
-  const [name, setName] = useState("");
-  const [saveCategory, setSaveCategory] = useState("门扇款式");
   const [favorite, setFavorite] = useState(true);
   const input = useRef<HTMLTextAreaElement>(null);
   const upload = useRef<HTMLInputElement>(null);
@@ -428,6 +430,11 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
     setIgnored(old=>[...old,key]);
     setRefs(old=>old.filter(r=>r.key!==key));
   }
+  function removeLine() {
+    source.set(null);
+    setRefs(old=>old.map(r=>r.placedOn || r.region ? {...r,region:undefined,placedOn:undefined} : r));
+    setError("");
+  }
   function insert(asset?: RenderAsset) {
     const start = cursor - (asset && mention ? mention[0].length : 0);
     const word = asset ? "@"+asset.name+" " : "@";
@@ -442,16 +449,31 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
     const images = files.filter(f=>f.type.startsWith("image/"));
     if (!images.length) return setError("请选择图片，DXF 请从结构线稿导入");
     if (asLine && !parent) source.set(images.shift()!);
-    const selected = images.length>1 || category==="全部" || category==="收藏" ? "" : category;
-    const additions = images.map(file=>({key:"local-"+(++nextFileId.current),file,...initialReference(selected,file.name)}));
+    // The library filter only assigns categories to library uploads, not to chat attachments.
+    const additions = images.map(file=>({key:"local-"+(++nextFileId.current),file,...initialReference("",file.name)}));
     setRefs(old=>[...old,...additions]);
     setError("");
   }
+  function addFiles(files: File[], ref?: RefItem, fromStar=false) {
+    if (busy || !files.length || drafts.length) return;
+    const invalid = files.find(file=>!file.type.startsWith("image/") || !file.size);
+    if (invalid) return setLibraryError(invalid.name+" 不是有效图片，本次未添加");
+    setDrafts(files.map(file=>{
+      const {role,use} = ref ? {role:ref.role,use:usage(ref)} : initialReference("",file.name);
+      const surface = materialKind(use);
+      const suggested = use==="auto" ? "其他" : use==="locator" ? "定位图" :
+        !surface && role==="hardware" && ["拉手","合页"].includes(category) ? category : purposes[surface || role];
+      return {file,name:file.name.replace(/\.[^.]+$/,""),
+        category:fromStar || category==="全部" || category==="收藏" ? suggested : category};
+    }));
+    setFavorite(fromStar || category==="收藏");
+    setLibraryError("");setError("");
+  }
   function closeAsset() {
-    setAssetEdit(undefined);setSaveFile(null);setDeleting(false);setError("");
+    setDrafts([]);setDeleting(false);setError("");
   }
   async function saveAsset() {
-    if (busy || (!saveFile && !assetEdit) || !name.trim()) return;
+    if (busy || !drafts.length || drafts.some(d=>!d.name.trim())) return;
     setBusy(true);setError("");
     try {
       if (deleting && assetEdit) {
@@ -460,18 +482,25 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
         setCatalog(old=>old.filter(a=>a.id!==assetEdit.id));
         closeAsset();return;
       }
-      const info={category:saveCategory,name:name.trim(),favorite};
-      const a = assetEdit ? await updateRenderAsset(assetEdit.id,info) : await uploadRenderAsset({...info,file:saveFile!});
-      setCatalog(old=>[a,...old.filter(x=>x.id!==a.id)]);
-      setRefs(old=>old.map(r=>{
-        if (assetEdit) return r.assetId===assetEdit.id && saveCategory!==assetEdit.category ? toRef(a) : r;
-        if (!saveFile || r.file!==saveFile) return r;
-        const ref = toRef(a);
-        const finish = materialKind(usage(r));
-        if (finish && purposes[finish]===saveCategory) return {...r,...ref,role:r.role,use:r.use,file:undefined};
-        return canPlace(usage(ref)) ? {...ref,region:r.region,placedOn:r.placedOn} : ref;
-      }));
-      setCategory(chatAsset(a).category);setQuery("");closeAsset();
+      const savedCategories = new Set<string>();
+      for (const draft of drafts) {
+        const info={category:draft.category,name:draft.name.trim(),favorite};
+        const a = draft.asset ? await updateRenderAsset(draft.asset.id,info) : await uploadRenderAsset({...info,file:draft.file});
+        savedCategories.add(chatAsset(a).category);
+        setCatalog(old=>[a,...old.filter(x=>x.id!==a.id)]);
+        setRefs(old=>old.map(r=>{
+          if (draft.asset) return r.assetId===draft.asset.id && draft.category!==draft.asset.category ? toRef(a) : r;
+          if (r.file!==draft.file) return r;
+          const ref = toRef(a);
+          const finish = materialKind(usage(r));
+          if (finish && purposes[finish]===draft.category) return {...r,...ref,role:r.role,use:r.use,file:undefined};
+          return canPlace(usage(ref)) ? {...ref,region:r.region,placedOn:r.placedOn} : ref;
+        }));
+        // Only unsaved files stay in the dialog if a later upload fails.
+        setDrafts(old=>old.slice(1));
+      }
+      setCategory(category==="收藏" && favorite ? "收藏" : savedCategories.size===1 ? [...savedCategories][0] : "全部");
+      setQuery("");closeAsset();
     } catch(e) {setError(errorText(e));}
     finally {setBusy(false);}
   }
@@ -567,6 +596,7 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
   }
 
   const showing = searchAssets(catalog,query).filter(a=>category==="全部" || (category==="收藏"?a.favorite:a.category===category));
+  const saveCategories = drafts.length ? Array.from(new Set([...CHAT_CATEGORIES,"其他","定位图",...catalog.map(a=>a.category)])) : [];
   const options = mention ? searchAssets(catalog,mention[1]).slice(0,8) : [];
   const sourceName = (parent ? original?.originalName : drawing?.project || drawing?.customer || source.file?.name) || "结构线稿";
   const previous = parent?.images[index];
@@ -579,6 +609,7 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
         <b title={sourceName}>{sourceName}</b>
         {parent ? <small>原线稿</small> : <button disabled={locked} onClick={()=>open("source")}>更换线稿</button>}
       </figcaption>
+      {!parent && <button className="rc-remove-line" aria-label="移除线稿" title="移除本轮线稿" disabled={locked} onClick={removeLine}><X/></button>}
     </figure>}
     {previous && <figure>
       <Photo url={previous.src} name="修改底图" preview={preview}/>
@@ -592,7 +623,11 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
       const surface = materialKind(use);
       const update = (role: Role, next: RenderReferenceUse) => setRefs(chosen.map(x=>x.key===r.key ?
         {...x,role,use:next,region:(role===r.role || use==="auto") && canPlace(next) ? x.region : undefined} : x));
-      return <figure key={r.key}>
+      return <figure key={r.key} onDragStart={e=>{
+        if (!r.file || !(e.target instanceof HTMLImageElement)) return;
+        draggedRef.current=r;
+        e.dataTransfer.effectAllowed="copy";
+      }} onDragEnd={()=>{draggedRef.current=null;}}>
         <Photo url={(a && a.url)||r.stored?.url} file={r.file} name={label} preview={preview}/>
         <span>图{position+Number(hasLine)+Number(!!previous)+1}</span>
         <figcaption className="rc-reference">
@@ -604,11 +639,8 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
                 const thumb=e.currentTarget.closest("figure")?.querySelector("img")?.src;
                 if (src && thumb) setPlacement({key:r.key,src,thumb,number:position+Number(!!previous)+2,label,region:r.region});
               }}><Scan/></button>}
-            {r.file && <button disabled={busy} title="保存到素材库" aria-label="保存到素材库" onClick={()=>{
-              setSaveFile(r.file!);setName(label.replace(/\.[^.]+$/,""));
-              setSaveCategory(use==="auto" ? "其他" : use==="locator" ? "定位图" :
-                !surface && r.role==="hardware" && ["拉手","合页"].includes(category) ? category : purposes[surface || r.role]);
-            }}><Star/></button>}
+            {r.file && <button disabled={busy} title="保存到素材库" aria-label="保存到素材库"
+              onClick={()=>addFiles([r.file!],r,true)}><Star/></button>}
             <button disabled={busy} aria-label={"移除"+label} title="移除" onClick={()=>remove(r.key)}><X/></button>
           </div>
           <div className="rc-row rc-purpose">
@@ -640,8 +672,11 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
     else setHideLibrary(!hideLibrary);
   }
   return <div className="rc" data-pane={pane} data-left={!hideHistory} data-right={!hideLibrary}
-    onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();attach(Array.from(e.dataTransfer.files),!hasLine);}}
-    onPaste={e=>{if(!studio && !saveFile && !assetEdit && e.clipboardData.files.length){e.preventDefault();attach(Array.from(e.clipboardData.files),!hasLine);}}}>
+    onDragOver={e=>e.preventDefault()} onDrop={e=>{
+      e.preventDefault();
+      if (!studio && !drafts.length && !draggedRef.current && e.dataTransfer.files.length) attach(Array.from(e.dataTransfer.files),!hasLine);
+    }}
+    onPaste={e=>{if(!studio && !drafts.length && e.clipboardData.files.length){e.preventDefault();attach(Array.from(e.clipboardData.files),!hasLine);}}}>
     {placement && <RenderPlacement item={placement} close={()=>setPlacement(undefined)} save={region=>{
       setRefs(chosen.map(r=>r.key===placement.key ? {...r,region,placedOn:lineKey} : r));
       setPlacement(undefined);
@@ -768,23 +803,36 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
         </div>}
       </div>
     </main>
-    <aside className="rc-library">
+    <aside className="rc-library" data-dragging={dragging}
+      onDragOver={e=>{
+        e.preventDefault();e.stopPropagation();
+        const accepted = !busy && (!!draggedRef.current?.file || e.dataTransfer.types.includes("Files"));
+        e.dataTransfer.dropEffect=accepted ? "copy" : "none";
+        setDragging(accepted);
+      }}
+      onDragLeave={e=>{
+        if (!(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) setDragging(false);
+      }}
+      onDrop={e=>{
+        e.preventDefault();e.stopPropagation();setDragging(false);
+        const ref = draggedRef.current;
+        draggedRef.current=null;
+        if (ref?.file) addFiles([ref.file],ref);
+        else addFiles(Array.from(e.dataTransfer.files));
+      }}>
       <div className="rc-row"><h2>素材库</h2>
         <button aria-label="收起素材库" title="收起素材库" onClick={()=>panel("library")}><X/></button></div>
       <label className="rc-search"><Search/><input placeholder="搜索名称、编号或标签" value={query} onChange={e=>setQuery(e.target.value)}/></label>
       <div className="rc-cats">{Array.from(new Set(["全部","收藏",...CHAT_CATEGORIES,...catalog.map(a=>a.category)])).map(c=>
         <button aria-pressed={category===c} key={c} onClick={()=>setCategory(c)}>{c}</button>)}</div>
-      <input hidden type="file" aria-label="上传素材文件" ref={addAsset} accept="image/*" onChange={e=>{
-        const file=e.target.files?.[0];e.target.value="";
-        if (!file) return;
-        if (!file.type.startsWith("image/")) return setError("请选择图片文件");
-        const inferred=initialReference("",file.name);
-        const suggested = inferred.use==="auto" ? "其他" : inferred.use==="locator" ? "定位图" : purposes[materialKind(inferred.use) || inferred.role];
-        setSaveCategory(category==="全部" || category==="收藏" ? suggested : category);
-        setFavorite(category==="收藏");setName(file.name.replace(/\.[^.]+$/,""));setSaveFile(file);setError("");
+      <input hidden type="file" aria-label="上传素材文件" ref={addAsset} accept="image/*" multiple onChange={e=>{
+        addFiles(Array.from(e.target.files || []));e.target.value="";
       }}/>
+      {libraryError && <div className="rc-row rc-error" role="alert">{libraryError}
+        <button aria-label="关闭素材提示" onClick={()=>setLibraryError("")}><X/></button></div>}
       <div className="rc-grid" key={category}>
-        <button className="rc-add" title="添加素材" aria-label="添加素材" disabled={busy} onClick={()=>addAsset.current?.click()}><Plus/>添加素材</button>
+        <button className="rc-add" title="点击或拖入图片添加素材" aria-label="添加素材" disabled={busy} onClick={()=>addAsset.current?.click()}>
+          <Plus/>{dragging?"松开添加":"添加素材"}</button>
         {showing.map(a=><div key={a.id}>
           <button className="rc-pick" aria-pressed={chosen.some(r=>r.key===a.id)} onClick={()=>toggle(a)}>
             <img src={a.thumbnailUrl||a.url} loading="lazy" alt=""/><b title={a.name}>{a.name}</b>
@@ -793,24 +841,40 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
             onClick={()=>void updateRenderAsset(a.id,{favorite:!a.favorite}).then(updated=>setCatalog(prev=>prev.map(x=>x.id===updated.id?updated:x))).catch(e=>setError(errorText(e)))}>
             <Star fill={a.favorite?"#f6b83e":"none"}/></button>
           <button className="rc-star rc-asset-edit" title="编辑素材" aria-label={"编辑素材："+a.name} disabled={busy} onClick={()=>{
-            setAssetEdit(a);setName(a.name);setSaveCategory(a.category);setFavorite(a.favorite);setError("");
+            setDrafts([{asset:a,name:a.name,category:a.category}]);setFavorite(a.favorite);setLibraryError("");setError("");
           }}><Pencil/></button>
         </div>)}
       </div>
       {!showing.length && <small>{catalogBusy?"加载中…":"暂无匹配素材"}</small>}
     </aside>
-    {(saveFile || assetEdit) && <div className="rc-overlay"><div className="rc-save" role="dialog" aria-label={assetEdit?"编辑素材":"保存到素材库"}>
+    {drafts.length>0 && <div className="rc-overlay"><div className="rc-save" role="dialog" aria-label={assetEdit?"编辑素材":"保存到素材库"}>
       <h2>{deleting?"从素材库删除？":assetEdit?"编辑素材":"保存到素材库"}</h2>
-      <Photo file={saveFile} name={name} url={assetEdit?.url} preview={preview}/>
+      <div className="rc-drafts" data-batch={drafts.length>1}>
+        {drafts.map((draft,i)=>{
+          const update = (patch: Partial<Pick<AssetDraft,"name"|"category">>) =>
+            setDrafts(old=>old.map(d=>d===draft ? {...d,...patch} : d));
+          const suffix = drafts.length>1 ? " "+(i+1) : "";
+          return <div className="rc-draft" key={i}>
+            <Photo file={draft.file} name={draft.name} url={draft.asset?.url} preview={preview}/>
+            {!deleting && <>
+              <input aria-label={"素材名称"+suffix} value={draft.name} disabled={busy} onChange={e=>update({name:e.target.value})}/>
+              <select aria-label={"素材分类"+suffix} value={draft.category} disabled={busy} onChange={e=>update({category:e.target.value})}>
+                {saveCategories.map(c=><option key={c}>{c}</option>)}
+              </select>
+              {drafts.length>1 && <button title="移除此图" aria-label={"移除待上传图片"+suffix} disabled={busy}
+                onClick={()=>setDrafts(old=>old.filter(d=>d!==draft))}><X/></button>}
+            </>}
+          </div>;
+        })}
+      </div>
       {deleting ? <p>删除「{assetEdit?.name}」会影响其他人选用该素材。</p> : <>
-      <input aria-label="素材名称" value={name} onChange={e=>setName(e.target.value)}/>
-      <select aria-label="素材分类" value={saveCategory} onChange={e=>setSaveCategory(e.target.value)}>{Array.from(new Set([...CHAT_CATEGORIES,"其他","定位图",...catalog.map(a=>a.category)])).map(c=><option key={c}>{c}</option>)}</select>
-      <label><input type="checkbox" checked={favorite} onChange={e=>setFavorite(e.target.checked)}/> 同时收藏</label>
+      <label><input type="checkbox" checked={favorite} disabled={busy} onChange={e=>setFavorite(e.target.checked)}/> 同时收藏</label>
       </>}
       {error && <p className="rc-error">{error}</p>}
       <div className="rc-row">{assetEdit && !deleting && <button className="rc-danger" title="删除素材" aria-label="删除素材" disabled={busy} onClick={()=>setDeleting(true)}><Trash2/></button>}
       <span className="rc-spacer"/><button disabled={busy} onClick={closeAsset}>取消</button>
-      <button className={deleting?"rc-danger":"rc-send"} disabled={busy||!name.trim()} onClick={()=>void saveAsset()}>{deleting?"确认删除":"保存"}</button></div>
+      <button className={deleting?"rc-danger":"rc-send"} disabled={busy || catalogBusy || drafts.some(d=>!d.name.trim())}
+        onClick={()=>void saveAsset()}>{busy ? <LoaderCircle className="animate-spin"/> : deleting?"确认删除":drafts.length>1?"保存 "+drafts.length+" 张":"保存"}</button></div>
     </div></div>}
   </div>;
 }
