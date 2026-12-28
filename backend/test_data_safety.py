@@ -323,6 +323,32 @@ check("users: admin 密码已哈希", users["admin"]["password"].startswith("pbk
 check("users: 销售小A使用新默认密码", user_db.authenticate("A", "123654") is not None)
 check("users: 销售小A旧默认密码失效", user_db.authenticate("A", "123") is None)
 
+def check_entry_accounts():
+    legacy = {"B": ("绘图员", "图纸绘制"), "C": ("初审员", "图纸初审")}
+    before = user_db.load_all_users()
+    for uid, (role, module) in legacy.items():
+        check(f"users: {uid} 默认进入图纸信息录入",
+              (before[uid]["role"], before[uid]["default_module"]) == ("录入员", "图纸信息录入"))
+        before[uid].update(role=role, default_module=module)
+    before["B"]["management_permissions"] = ["sales.read"]
+    path = os.path.join(DATA_DIR, "legacy_users.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(before, f)
+    migrated = UserDatabaseManager(path, user_db.backup_dir)
+    after = migrated.load_all_users()
+    for uid in legacy:
+        check(f"users: 旧账号 {uid} 仅改变岗位和入口",
+              after[uid] == {**before[uid], "role": "录入员", "default_module": "图纸信息录入"})
+    migrated.add_or_update_user("B", "test-password", "绘图员", "技术小B")
+    edited = migrated.load_all_users()
+    edited["C"].update(name="新同事", role="初审员", default_module="图纸初审")
+    migrated.save(edited)
+    restarted = UserDatabaseManager(path, user_db.backup_dir).load_all_users()
+    check("users: 重启不覆盖人工调岗或同账号其他人员", restarted == edited)
+
+
+check_entry_accounts()
+
 # 5b. 登录验证
 result = user_db.authenticate("admin", "admin888")
 check("users: admin 登录成功", result is not None and result["uid"] == "admin")

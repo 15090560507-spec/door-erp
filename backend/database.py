@@ -341,8 +341,8 @@ class UserDatabaseManager:
             default_users = {
                 "admin": {"password": hash_password("admin888"), "role": "超级管理员", "name": "系统管理员", "default_module": "后台管理"},
                 "A": {"password": hash_password("123654"), "role": "录入员", "name": "销售小A", "default_module": "图纸信息录入"},
-                "B": {"password": hash_password("123"), "role": "绘图员", "name": "技术小B", "default_module": "图纸绘制"},
-                "C": {"password": hash_password("123"), "role": "初审员", "name": "初审小C", "default_module": "图纸初审"},
+                "B": {"password": hash_password("123"), "role": "录入员", "name": "技术小B", "default_module": "图纸信息录入"},
+                "C": {"password": hash_password("123"), "role": "录入员", "name": "初审小C", "default_module": "图纸信息录入"},
                 "D": {"password": hash_password("123"), "role": "总工", "name": "总工小D", "default_module": "图纸终审"}
             }
             self._atomic_save(default_users)
@@ -423,6 +423,18 @@ class UserDatabaseManager:
                 stored = sales_a.get("password", "")
                 if stored and any(verify_password(candidate, stored) for candidate in ("123", "123456")):
                     sales_a["password"] = hash_password("123654")
+                    changed = True
+
+            # 只转换旧版内置岗位。后台手工保存的账号总有 permissions 字段，不能在重启时改回。
+            for uid, name, role, module in (
+                ("B", "技术小B", "绘图员", "图纸绘制"),
+                ("C", "初审小C", "初审员", "图纸初审"),
+            ):
+                user = users.get(uid)
+                if not user or "permissions" in user:
+                    continue
+                if (user.get("name"), user.get("role"), user.get("default_module")) == (name, role, module):
+                    user.update(role="录入员", default_module="图纸信息录入")
                     changed = True
 
             if changed:
