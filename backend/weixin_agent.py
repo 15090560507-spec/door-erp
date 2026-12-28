@@ -25,6 +25,14 @@ day（今天/昨天/前天，指草稿更新日）或单独 previous:true（刚�
 客户可能仅存在 ERP 绘图任务中。查询这类订单也使用 open、lookup、sheet、effect、price 等工具并给出 target。
 例如“给台州林虹报个价”用 {"name":"price","target":{"customer":"台州林虹"}}，即使没说单价也要保留客户名。
 例如“台州林虹那张门有多高”用 {"fields":{},"questions":[],"lookup":["dh"],"tool":{"name":"lookup","target":{"customer":"台州林虹"}}}。
+业务咨询、讨论方案、解释术语和闲聊直接用 {"fields":{},"questions":[],"tool":{"name":"chat","answer":"简短自然的中文答复"}}。
+咨询不必要求用户先填表。建议与已确定的订单事实要区分，不猜测用户之前说过的话。
+chat 无权执行操作、查其他单、提供订单金额或宣称操作成功。涉及实际订单和报价查询时使用对应工具，不得用 chat 编造结果。
+客户切换优先于填表。当前正在录甲也可以直接处理乙，不要让用户重复甲的资料。点名的客户必须填入 target。
+例如“甲先放一下，算算乙那单每平1500”用 {"name":"price","target":{"customer":"乙"},"unitPrice":1500}。
+同一句给不同客户分别报价和出效果图，用 quote_and_render：target 是报价对象、other 是效果图对象，按语义区分，不按出现顺序。
+例如“给乙报个价，再给丙出效果图”用 {"name":"quote_and_render","target":{"customer":"乙"},"other":{"customer":"丙"}}。
+涉及已有订单的操作以上述工具为准，不把客户切换当开新单或多规格录入；只在真正录入多樘新门时才提问 multiple。
 可用 name：
 orders 列最近订单；open 查看/切换草稿；lookup 查参数（另在顶层 lookup 给字段数组）；
 compare 比较两单，target 和 other 为两个对象，省略二者指当前和上一单；
@@ -76,7 +84,7 @@ class Reference(BaseModel):
 
 class Tool(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    name: Literal["orders", "open", "lookup", "compare", "quote_count", "quote_info", "quote_image",
+    name: Literal["chat", "quote_and_render", "orders", "open", "lookup", "compare", "quote_count", "quote_info", "quote_image",
                   "price", "quote_edit", "quote_items", "sheet", "effect", "front", "back", "both", "view", "resize", "darken", "lighten", "clarify"]
     target: Reference = Field(default_factory=Reference)
     other: Reference | None = None
@@ -87,6 +95,7 @@ class Tool(BaseModel):
     edits: list[weixin_quote.Edit] = Field(default_factory=list, max_length=12)
     itemNames: list[str] = Field(default_factory=list, max_length=12)
     referenceParts: list[str] = Field(default_factory=list, max_length=8)
+    answer: str = Field(default="", max_length=1000)
 
 
 class Plan(NamedTuple):
@@ -97,12 +106,45 @@ class Plan(NamedTuple):
     view: bool = False
     change: dict | None = None
     design: weixin_design.Design | None = None
+    render_row: sqlite3.Row | None = None
+    chat: bool = False
 
 
 UNCLEAR = "还没确定是哪一单、要做什么，本次没有改动。请说客户和具体要求，或发“最近订单”核对。"
 DRAWINGS = {"sheet", "effect", "front", "back", "both", "view"}
 CHINA = timezone(timedelta(hours=8))
 NEGATION = re.compile(r"不要|别|不用|取消|暂不|假如|如果|无需|不想|不需要|不再|不许|不生成|不出|不改")
+PRICE = re.compile(r"报价|报个价|报下价|算价|单价|每平|报一下价|报一份价")
+RENDER = re.compile(r"效果图|渲染图|渲染|成品图|实景图")
+PAIR_HINT = "请分别说明哪位客户要报价、哪位要出效果图，例如“给张三报价，给李四出效果图”。本次未保存、未出图。"
+
+
+def paired_request(text):
+    return bool(PRICE.search(text) and RENDER.search(text))
+
+
+def paired_price(tool, text):
+    """Verify each subject against its own clause, including when the model reverses them."""
+    if not tool.other or NEGATION.search(text) or re.search(r"改价|修改|调整|参考图|色板|反面|背面|双面|正反|线稿|订货单|明细|配件", text):
+        return None
+    if any(not ref.customer.strip() or ref.day or ref.previous for ref in (tool.target, tool.other)):
+        return None
+    customer, other = tool.target.customer, tool.other.customer
+    if customer == other:
+        return None
+    # Do not apply a price from one half of the message to the other half.
+    for split in re.finditer(r"[，,。；;、\n]|然后|同时|另外|再给|再帮|还有|顺便|以及|和", text):
+        left, right = text[:split.start()], text[split.end():]
+        quote, render = (left, right) if customer in left else (right, left)
+        if (customer not in quote or other not in render or other in quote or customer in render
+                or not PRICE.search(quote) or not RENDER.search(render) or PRICE.search(render) or RENDER.search(quote)):
+            continue
+        price = weixin_quote.intent(quote.replace(customer, "", 1))
+        if isinstance(price, float) and tool.unitPrice in (None, price):
+            return price
+        if tool.unitPrice is None and not re.search(r"\d|每平|单价|元|千|百", text.replace(customer, "").replace(other, "")):
+            return "ask"
+    return None
 
 
 def date_for(day):
@@ -189,6 +231,16 @@ def resize(tool, text, row, labels):
     return Plan(row, change={"key": axis, "label": labels[axis], "quote": text[:200], "value": old + delta})
 
 
+def mentioned_customers(text, rows=()):
+    """Check literal names locally; never send a customer directory to the model."""
+    names = {fields(row).get("dhdw") for row in rows}
+    names.update((task["params"] or {}).get("dhdw") or task["customer"]
+                 for task in weixin_tasks.catalog().values())
+    return {name for name in names if isinstance(name, str) and name and name in text
+            and (len(name) > 1 or (name.isascii() and name.isalpha()
+                                   and re.search(r"(?<![a-zA-Z])" + name + r"(?![a-zA-Z])", text)))}
+
+
 def plan(con, uid, generation, text, result, labels, *, unresolved=False):
     """Resolve one tool call without modifying any ERP order."""
     try:
@@ -202,9 +254,20 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False):
             or (tool.edits and name != "quote_edit")
             or (tool.itemNames and name != "quote_items")
             or result.get("orderIntent") in ("new", "clarify")
-            or (tool.other and name != "compare") or (tool.unitPrice is not None and name != "price")
+            or (tool.other and name not in {"compare", "quote_and_render"})
+            or (tool.unitPrice is not None and name not in {"price", "quote_and_render"})
+            or (tool.answer and name != "chat")
             or ((tool.axis or tool.delta is not None) and name != "resize")):
         return Plan(reply=UNCLEAR)
+    if name == "chat":
+        answer = tool.answer.strip()
+        if (not answer or tool.target != Reference() or result.get("lookup")
+                or re.search(r"https?://|已(?:经)?(?:为你|帮你|成功)?(?:保存|修改|同步|提交|生成|删除|切换|下单|创建|发送|报价|渲染)|"
+                             r"报价合计|[0-9]\s*元|确认报价|确认生成效果图", answer, re.I)):
+            return Plan(reply=UNCLEAR)
+        return Plan(reply=answer, chat=True)
+    if paired_request(text) and name != "quote_and_render":
+        return Plan(reply=PAIR_HINT)
     if name == "orders":
         return Plan(reply=weixin_orders.select(con, uid, generation, "最近订单").reply)
     if name == "quote_count":
@@ -218,25 +281,45 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False):
                             (uid, generation, date_for(day).isoformat())).fetchone()[0]
         return Plan(reply=f"{day}本次微信绑定已记录 {count} 份确认保存的报价，不含试算或网页报价。")
 
-    if unresolved and not (target.customer.strip() or target.door or target.day or target.previous):
-        return Plan(reply="没有匹配到指定订单，请发“最近订单”核对客户和门型。")
     rows = con.execute("SELECT d.*, f.rowid AS visited, f.action FROM drafts d LEFT JOIN focus f ON f.draft_id=d.id "
                        "WHERE d.uid=? AND d.generation=? ORDER BY f.rowid DESC, d.updated DESC",
                        (uid, generation)).fetchall()
-    # Do not silently act on the current draft if a customer named in the request was omitted.
+    shared = name in {"open", "lookup", "sheet", "front", "back", "both", "effect",
+                      "price", "quote_items", "quote_info", "quote_image"}
+    names = mentioned_customers(text, rows)
+    active_name = next((fields(r).get("dhdw") for r in rows if r["active"]), None)
+    if active_name in names and len(names) > 1 and re.search(
+            re.escape(active_name) + r"(?:的?这?单子?)?(?:先|暂时)?(?:放|搁|等一下|暂停|不管)", text):
+        names.remove(active_name)
+    # A missing subject may only be recovered from one explicit name, never inferred from recent activity.
+    if (shared and not target.customer and not target.day and not target.previous
+            and len(names) == 1 and active_name not in names):
+        target = target.model_copy(update={"customer": next(iter(names))})
+    if unresolved and not (target.customer.strip() or target.door or target.day or target.previous):
+        return Plan(reply="没有匹配到指定订单，请核对客户名或 ERP 任务编号。")
     refs = (target, tool.other)
     if any(day in text and not any(ref and ref.day == day for ref in refs) for day in ("昨天", "前天")):
         return Plan(reply=UNCLEAR)
     if re.search(r"老板|先生|女士|师傅", text) and not any(ref and ref.customer for ref in refs):
         return Plan(reply=UNCLEAR)
-    names = {fields(r).get("dhdw") for r in rows}
     for customer in names:
-        if customer and customer in text and not any(
-                ref and ref.customer and customer.endswith(ref.customer) for ref in refs):
-            return Plan(reply=UNCLEAR)
+        if not any(ref and ref.customer and customer.endswith(ref.customer) for ref in refs):
+            return Plan(reply="请核对要处理的是哪位客户：" + "、".join(sorted(names)[:5]) + "？本次未操作。")
     rows = weixin_tasks.unique(rows)
-    shared = name in {"open", "lookup", "sheet", "front", "back", "both", "effect",
-                      "price", "quote_items", "quote_info", "quote_image"}
+    if name == "quote_and_render":
+        price = paired_price(tool, text)
+        if not price:
+            return Plan(reply=PAIR_HINT)
+        binding = con, uid, generation
+        quote_row, error = resolve(rows, target, text, shared=binding)
+        if error:
+            return Plan(reply=error + "\n两项请求都未执行。")
+        render_row, error = resolve(rows, tool.other, text, shared=binding)
+        if error:
+            return Plan(reply=error + "\n两项请求都未执行。")
+        if quote_row["id"] == render_row["id"]:
+            return Plan(reply=PAIR_HINT)
+        return Plan(quote_row, quote=price, render_row=render_row)
     row, error = resolve(rows, target, text, shared=(con, uid, generation) if shared else None)
     if error:
         return Plan(reply=error)

@@ -90,7 +90,7 @@ def test_form_questions_corrections_and_new_order(setup):
     answer(model, text, sl="1", product_name="不锈钢镀铜门", ys="3号色", zmls="标配拉手", fmls="标配拉手", st_val="霸王锁体",
            sel_hys="三维可调合页", fingerprint_lock="无")
     summary = send("3", text).json()["reply"]
-    assert "3号色" in summary and "2号色" not in summary and "尚未正式提交" in summary
+    assert "3号色" in summary and "2号色" not in summary and "已同步到待绘制" in summary
     assert "必填项已齐" in summary and "选填项" not in summary
     assert send("4", "查看草稿").json()["reply"] == summary
     assert model.await_count == 3
@@ -204,7 +204,8 @@ def test_print_bound_draft_links_one_pending_drawing(setup):
     assert "更新" in send("old", "生成线稿", accept="*/*").json()["reply"]
     plot.assert_not_called()
     before = send("5", "查看草稿").json()
-    assert not main.task_db.load_all_tasks() and "尚未正式提交" in before["reply"]
+    initial, = main.task_db.load_all_tasks()
+    assert initial["id"] in before["reply"] and "已同步到待绘制" in before["reply"]
     response = send("6", "生成线稿")
     assert response.headers["content-type"] == "image/jpeg" and response.content == b"jpg bytes"
     assert response.headers["cache-control"] == "no-store"
@@ -271,8 +272,7 @@ def test_legacy_draft_print_visible_in_drawing_list_and_overview(setup, monkeypa
     assert "必填项已齐" in send("enter", text).json()["reply"]
     item, = client.get(PATH + "/drafts").json()["items"]
     original = client.get(PATH + "/drafts/" + item["id"]).json()
-    assert "taskId" not in original
-    assert erp.get("/api/tasks/overview").json()["today_created"] == 0
+    assert original["taskId"] and erp.get("/api/tasks/overview").json()["today_created"] == 1
     client.app.state.render_weixin_sheet = main._weixin_sheet
     sheet = send("print", "生成线稿")
     assert sheet.content.startswith(b"\xff\xd8")
@@ -285,6 +285,8 @@ def test_legacy_draft_print_visible_in_drawing_list_and_overview(setup, monkeypa
         assert task["door_type"] == "单门" and "weixin_source" not in task
         assert task["weixin_account"] == "测试销售（A）"
     # Lost SQLite commit after the task was already saved: retry via the same draft.
+    for key in ("taskId", "linkedVersion", "syncNote"):
+        original.pop(key, None)
     with wx.db() as con:
         con.execute("UPDATE drafts SET content=? WHERE id=?", (json.dumps(original), item["id"]))
     assert send("retry", "生成线稿").headers["x-door-task"] == task_id
@@ -315,9 +317,10 @@ def test_old_weixin_task_account_requires_matching_link(preview, setup, monkeypa
     assert not erp.get("/api/tasks/" + task_id).json()["weixin_account"]
 
 
-def test_failed_or_stale_sheet_and_effect_do_not_create_task(preview, setup):
+def test_failed_or_stale_sheet_and_effect_do_not_change_task(preview, setup):
     import main
     send, *_ = preview
+    original, = main.task_db.load_all_tasks()
     send("offer", "生成效果图")
     send("ok", "确认")
     plot = setup[0].app.state.render_weixin_sheet
@@ -325,7 +328,7 @@ def test_failed_or_stale_sheet_and_effect_do_not_create_task(preview, setup):
     assert send("fail", "生成线稿").status_code == 503
     plot.side_effect = lambda _: (wx.unbind({"uid": "A"}), b"jpg")[1]
     assert send("stale", "生成线稿").status_code == 409
-    assert not main.task_db.load_all_tasks()
+    assert main.task_db.load_all_tasks() == [original]
 
 
 @pytest.mark.parametrize("change", [{"status": "待初审"}, {"ref_text": "网页记录"}, {"quote_status": "已报价"}])
@@ -398,7 +401,15 @@ def test_missing_erp_store_is_not_a_delete(preview, setup, monkeypatch, tmp_path
     assert "杭州张老板" in send("recovered", "查看草稿").json()["reply"]
 
 
-def test_manual_import_shares_link_and_rejects_other_users_or_stale_forms(preview, setup):
+@pytest.fixture
+def legacy_preview(setup, monkeypatch, request):
+    # Simulate a pre-upgrade complete draft whose ERP task has not been created.
+    with monkeypatch.context() as patch:
+        patch.setattr(wx, "sync_drawing", lambda *args: None)
+        return request.getfixturevalue("preview")
+
+
+def test_manual_import_shares_link_and_rejects_other_users_or_stale_forms(legacy_preview, setup):
     import main
     from fastapi import HTTPException
     client, user, _, send = setup
@@ -573,7 +584,8 @@ def test_history_scoped_to_binding_and_stale_forms_cannot_be_quoted(preview, quo
     client, user, *_ = setup
     wx.unbind(user)
     send("rebind", client.post(PATH + "/code").json()["command"])
-    assert "杭州张老板" not in send("recent", "最近订单").json()["reply"]
+    assert "杭州张老板" not in send("recent", "最近草稿").json()["reply"]
+    assert "杭州张老板" in send("shared", "最近订单").json()["reply"]
     other = send("other", "查看杭州张老板的报价单")
     assert "没有可直接取回" in other.json()["reply"] and "x-door-quote" not in other.headers
     assert "1000 元" not in other.json()["reply"] and "4320 元" not in other.json()["reply"]
@@ -723,7 +735,7 @@ def test_agent_ambiguous_suffix_and_rebinding(preview, quotes, setup):
     tool_reply(model, "quote_count")
     assert "0 份" in send("count", "今天我做了几份报价").json()["reply"]
     tool_reply(model, "quote_image", target={"customer": "张老板"})
-    assert "未找到" in send("bad", "张老板的价格表再发我").json()["reply"]
+    assert "多份" in send("bad", "张老板的价格表再发我").json()["reply"]
     assert len(quotes.get_all()) == 1
 
 
@@ -812,7 +824,7 @@ def test_shared_erp_select_render_and_quote_read_only(preview, setup, quotes):
     model.assert_not_awaited()
     answer(model, "宽改1900", dw=1900)
     assert "未修改" in send("edit", "宽改1900").json()["reply"]
-    assert main.task_db.get_task(task_id) == before and len(main.task_db.load_all_tasks()) == 1
+    assert main.task_db.get_task(task_id) == before and len(main.task_db.load_all_tasks()) == 2
 
 
 def test_erp_task_updated_then_deleted_invalidates_approvals(preview, setup, quotes):
@@ -870,10 +882,161 @@ def bind_colleague(setup, monkeypatch):
     assert "已绑定" in send("bind-b", client.post(PATH + "/code").json()["command"], peer="b").json()["reply"]
 
 
-def test_colleague_can_only_find_published_order(preview, setup, quotes, monkeypatch):
+def test_auto_shared_without_print_and_live_edit(preview, setup, quotes, monkeypatch):
     import main
     send, render, _, model = preview
     add_single_door(send, model, "台州林虹")
+    task, other = main.task_db.load_all_tasks()
+    assert task["customer"] == "台州林虹" and not task["ref_text"]
+    assert task["status"] == "待绘制" and other["customer"] == "杭州张老板"
+    bind_colleague(setup, monkeypatch)
+    for command in ("最近订单", "查看最近订单", "帮我查一下最近的订单"):
+        listing = send(command, command, peer="b").json()["reply"]
+        assert task["id"] in listing and listing.count("台州林虹") == 1
+    assert "台州林虹" not in send("own", "最近草稿", peer="b").json()["reply"]
+    assert "3000 元" in send("offer", "给台州林虹报价 单价1500", peer="b").json()["reply"]
+    answer(model, "宽改成1100", dw=1100)
+    assert task["id"] in send("change", "宽改成1100").json()["reply"]
+    assert "没有有效" in send("stale", "确认报价", peer="b").json()["reply"]
+    assert "1100" in send("live", "查看台州林虹的信息", peer="b").json()["reply"]
+    assert not quotes.get_all()
+    assert len(main.task_db.load_all_tasks()) == 2 and main.task_db.get_task(task["id"])["params"]["dw"] == 1100
+    render.assert_not_called()
+    setup[0].app.state.render_weixin_sheet.assert_not_called()
+
+
+def test_chat_dialogue_does_not_write_order_or_leak(preview, setup, quotes, monkeypatch):
+    import main
+    send, render, _, model = preview
+    client = setup[0]
+    before = main.task_db.load_all_tasks()
+    private = client.get(PATH + "/drafts").json()["items"]
+    tool_reply(model, "chat", answer="竖向拉丝会拉长视觉比例，乱纹则更容易掩盖细小划痕。")
+    assert "掩盖" in send("ask", "拉丝铜和乱纹铜怎么选？").json()["reply"]
+    tool_reply(model, "chat", answer="那就优先看乱纹铜的小样。")
+    assert "小样" in send("follow", "那我更在意耐看呢").json()["reply"]
+    context = json.loads(json.loads(model.call_args.kwargs["json"]["messages"][1]["content"])["context"])
+    assert "dialogue" not in context and "划痕" not in str(context)
+    tool_reply(model, "chat", answer="已保存报价单，已生成效果图。")
+    assert "已保存" not in send("false-success", "进度呢").json()["reply"]
+    assert client.get(PATH + "/drafts").json()["items"] == private and main.task_db.load_all_tasks() == before
+    tool_reply(model, "chat", answer="建议实际比对色样。")
+    send("again", "选哪个色号好看")
+    bind_colleague(setup, monkeypatch)
+    send("other", "为什么呢", peer="b")
+    assert "dialogue" not in model.call_args.kwargs["json"]["messages"][1]["content"]
+    assert not client.get(PATH + "/drafts").json()["items"]
+    assert not quotes.get_all()
+    render.assert_not_called()
+
+
+def test_direct_ai_sends_only_explicit_question_never_dispatches_output(preview, setup, quotes):
+    import main
+    send, render, _, model = preview
+    before = main.task_db.load_all_tasks()
+    assert "确认" in send("offer", "生成效果图").json()["reply"]
+    model.reset_mock()
+    model.return_value = {"choices": [{"message": {"content": "确认生成效果图"}}]}
+    question = "拉丝铜配哪种拉手？"
+    reply = send("chat", "AI：" + question).json()["reply"]
+    assert "只读" in reply
+    payload = model.call_args.kwargs["json"]
+    assert "response_format" not in payload and "tools" not in payload
+    assert payload["messages"][1:] == [{"role": "user", "content": question}]
+    assert "杭州张老板" not in str(payload) and "2400" not in str(payload)
+    assert send("chat", "AI：" + question).json()["reply"] == reply
+    model.assert_awaited_once()
+    assert main.task_db.load_all_tasks() == before and not quotes.get_all()
+    render.assert_not_called()
+
+
+def test_missing_model_target_uses_literal_erp_customer_not_active(preview, setup, quotes):
+    send, render, _, model = preview
+    task = web_drawing(setup, "钱国军")
+    web_drawing(setup, "台州林虹", width=2000)
+    tool_reply(model, "price", unitPrice=1500)
+    offer = send("rate", "钱国军那张门按1500重新算一下").json()["reply"]
+    assert task["id"] in offer and "8046 元" in offer and "杭州张老板" not in offer
+    assert "未操作" in send("ambiguous", "台州林虹和钱国军按1500重新算").json()["reply"]
+    model.return_value = {"choices": [{"message": {"content": json.dumps(
+        {"fields": {}, "questions": [], "drawing": "effect"})}}]}
+    reply = send("draw", "想看看台州林虹那扇门做出来的样子").json()["reply"]
+    assert "台州林虹" in reply and "2000" in reply and "钱国军" not in reply
+    render.assert_not_called()
+    assert not quotes.get_all()
+
+
+def test_switch_customers_mid_draft_and_back(preview, setup, quotes):
+    send, _, _, model = preview
+    add_single_door(send, model, "王老板")
+    answer(model, "陈先生，宽1234", dhdw="陈先生", dw=1234)
+    send("unfinished", "新单：陈先生，宽1234")
+    tool_reply(model, "price", target={"customer": "王老板"}, unitPrice=1500)
+    offer = send("other", "陈先生这单先放放，王老板那个按1500重新算一下").json()["reply"]
+    assert "3000 元" in offer and "王老板" in offer, offer
+    image = send("third", "杭州张老板单子的效果图").json()["reply"]
+    assert "杭州张老板" in image and "需渲染" in image, image
+    assert "没有有效" in send("stale", "确认报价").json()["reply"]
+    restored = send("resume", "切换到陈先生").json()["reply"]
+    assert "1234" in restored and "请补充" in restored
+    assert not quotes.get_all()
+
+
+@pytest.mark.parametrize("with_price", [True, False])
+def test_pair_quote_and_effect_have_separate_targets_and_approvals(preview, setup, quotes, with_price):
+    import main
+    send, render, side, model = preview
+    price_task = web_drawing(setup, "台州林虹")
+    art_task = web_drawing(setup, "钱国军", 2200)
+    tool_reply(model, "quote_and_render", target={"customer": "台州林虹"}, other={"customer": "钱国军"},
+               **({"unitPrice": 1500} if with_price else {}))
+    text = "给钱国军出张效果图，台州林虹单价1500元/平报价" if with_price else "报台州林虹单子的报价，钱国军单子的效果图"
+    reply = send("two", text).json()["reply"]
+    assert "台州林虹" in reply and "钱国军" in reply and "2200" in reply and "确认生成效果图" in reply, reply
+    assert "分别" in send("which", "确认").json()["reply"]
+    render.assert_not_called()
+    assert not quotes.get_all()
+    if not with_price:
+        assert "每平" in reply
+        reply = send("rate", "1500元/平").json()["reply"]
+    assert "8046 元" in reply
+    assert send("save", "确认报价").headers["x-door-quote"] == "1"
+    assert quotes.get_by_id(1)["doorGroups"][0]["taskId"] == price_task["id"]
+    render.assert_not_called()
+    assert send("draw", "确认生成效果图").content.startswith(b"\xff\xd8")
+    assert side.call_args.args[0]["dhdw"] == "钱国军"
+    render.assert_called_once()
+    assert "分别" in send("which", "确认").json()["reply"]
+    assert "没有有效" in send("again", "确认生成效果图").json()["reply"]
+    render.assert_called_once()
+    assert main.task_db.get_task(art_task["id"]) == art_task
+
+
+def test_pair_fails_closed_on_swapped_targets_and_deleted_drawings(preview, setup, quotes):
+    import main
+    send, render, _, model = preview
+    web_drawing(setup, "台州林虹")
+    art = web_drawing(setup, "钱国军")
+    text = "给台州林虹报价每平1500，再给钱国军出张效果图"
+    tool_reply(model, "quote_and_render", target={"customer": "钱国军"}, other={"customer": "台州林虹"})
+    assert "未出图" in send("swapped", text).json()["reply"]
+    tool_reply(model, "price", target={"customer": "台州林虹"}, unitPrice=1500)
+    assert "未出图" in send("lost", text).json()["reply"]
+    assert "杭州张老板" in send("same", "查看草稿").json()["reply"]
+    tool_reply(model, "quote_and_render", target={"customer": "台州林虹"}, other={"customer": "钱国军"})
+    assert "确认生成效果图" in send("both", text).json()["reply"]
+    main.delete_task(art["id"], setup[1])
+    assert "未调用" in send("deleted", "确认生成效果图").json()["reply"]
+    assert not quotes.get_all()
+    render.assert_not_called()
+
+
+def test_colleague_can_only_find_published_order(legacy_preview, setup, quotes, monkeypatch):
+    import main
+    send, render, _, model = legacy_preview
+    with monkeypatch.context() as patch:
+        patch.setattr(wx, "sync_drawing", lambda *args: None)
+        add_single_door(send, model, "台州林虹")
     bind_colleague(setup, monkeypatch)
     model.reset_mock()
     assert "未找到" in send("private", "查看台州林虹的订单", peer="b").json()["reply"]
@@ -896,11 +1059,12 @@ def test_colleague_can_only_find_published_order(preview, setup, quotes, monkeyp
 def test_incomplete_draft_stays_private_on_sync(preview):
     import main
     send, _, _, model = preview
+    original, = main.task_db.load_all_tasks()
     answer(model, "李老板", dhdw="李老板")
     send("new", "新单：李老板")
     reply = send("sync", "同步到ERP").json()["reply"]
     assert "尚未同步" in reply and "门型" in reply
-    assert not main.task_db.load_all_tasks()
+    assert main.task_db.load_all_tasks() == [original]
 
 
 def test_colleague_conflicting_partial_draft_requires_selection(preview, setup, quotes, monkeypatch):

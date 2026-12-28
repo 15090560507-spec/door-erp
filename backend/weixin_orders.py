@@ -84,6 +84,8 @@ def match_drawings(con, uid, generation, target, matches, *, explicit=False, par
     if not tasks:
         return ([] if explicit else matches), ""
     if len(tasks) > 1:
+        if not explicit and {json.loads(r["content"]).get("taskId") for r in matches} == {t["id"] for t in tasks}:
+            return matches, ""
         return [], weixin_tasks.listing(tasks, heading="找到多份 ERP 绘图任务，请选编号")
 
     task = tasks[0]
@@ -107,6 +109,37 @@ def match_drawings(con, uid, generation, target, matches, *, explicit=False, par
     return [weixin_tasks.open_task(con, uid, generation, task)], ""
 
 
+def recent_orders(rows, page, *, private=False):
+    # Keep only one entry per drawing. Do not create a private cursor for every ERP task.
+    entries, linked = [], set()
+    for row in rows:
+        data = json.loads(row["content"])
+        if private and data.get("erpVersion") and not data.get("linkedVersion"):
+            continue
+        linked.add(data.get("taskId"))
+        entries.append((row["updated"], row, None))
+    if not private:
+        for task in weixin_tasks.catalog().values():
+            if task["id"] in linked:
+                continue
+            try:
+                stamp = datetime.fromisoformat(task.get("created_at") or "").timestamp()
+            except (ValueError, TypeError, OSError, OverflowError):
+                stamp = 0
+            entries.append((stamp, None, task))
+    entries.sort(key=lambda item: item[0], reverse=True)
+    start = (page - 1) * PAGE_SIZE
+    items = entries[start:start + PAGE_SIZE]
+    if not items:
+        return Selection(reply="本页暂无订单。" if entries else "暂无微信草稿。" if private else "暂无微信订单或 ERP 绘图任务。")
+    lines = ["我的微信草稿" if private else "最近订单 · 微信及 ERP 绘图任务"]
+    lines.extend(label(row) if row else weixin_tasks.label(task) for _, row, task in items)
+    lines.append("可直接发客户名和要求，或发“#编号 生成线稿”。")
+    if len(entries) > start + PAGE_SIZE:
+        lines.append(f"下一页：{'最近草稿' if private else '最近订单'}{page + 1}")
+    return Selection(reply="\n".join(lines))
+
+
 def select(con, uid, generation, text, *, specified=False):
     # Keep prices intact: never turn separate numbers or a comma into a new unit price.
     compact = re.sub(r"\s+", "", text).strip("。！!？?.")
@@ -114,9 +147,11 @@ def select(con, uid, generation, text, *, specified=False):
                         r"(?:最近)?(?:绘图任务|图纸任务|任务|订单|单子)|绘图任务|图纸任务)(?:列表)?(?:第?(\d{1,5})页?)?", compact, re.I)
     if page:
         return Selection(reply=weixin_tasks.listing(list(weixin_tasks.catalog().values()), max(1, int(page[1] or 1))))
+    recent = re.fullmatch(r"(?:请|麻烦)?(?:帮我)?(?:查看|查一下|看看|看下|列出|显示|发我)?"
+                          r"(最近的?订单|历史订单|订单列表|草稿列表|最近草稿)(?:第?(\d{1,4})页?)?", compact)
     explicit = bool(re.search("ERP|绘图任务|图纸任务", compact, re.I))
     lookup = re.fullmatch(LOOKUP + r"(.+?)的?" + DETAIL, compact)
-    if explicit or lookup:
+    if not recent and (explicit or lookup):
         if compact.startswith(("新单", "另开一单", "新订单", "开新单")):
             return None
         compact = re.sub(r"(?:在|从)?ERP(?:系统)?(?:里面?的?|中的?|的)?(?:绘图任务|图纸任务|任务|订单)?|绘图任务|图纸任务",
@@ -128,7 +163,6 @@ def select(con, uid, generation, text, *, specified=False):
             return Selection(reply=weixin_tasks.listing(list(weixin_tasks.catalog().values())))
         if not specified and not ACTION.search(compact) and not compact.startswith(("#", "切换", "切到", "选单", "选择")):
             compact = "切换到" + compact
-    recent = re.fullmatch(r"(?:查看)?(?:最近订单|历史订单|订单列表|草稿列表|最近草稿)(\d{1,4})?", compact)
     switch = re.fullmatch(r"(?:切换到|切换至|切换|切到|选单|选择)(.+)", compact)
     code = re.fullmatch(r"#([0-9a-fA-F]{8})(.*)", compact)
     action = (re.search(r"报价|单价|报个价|(?:只|仅)(?:需要)?[报算计]|门体|整门|主门|每平|\d+(?:\.\d+)?元?(?:每|/|一)?(?:平|㎡)", compact)
@@ -150,8 +184,11 @@ def select(con, uid, generation, text, *, specified=False):
         if re.search(r"这张|这幅|上张|上一张|刚才|做成|放在|换成|修改|改成|调整|取消|先别|不要", prefix):
             return None
         target = re.sub(r"^(?:麻烦|请)?(?:帮我|给我)?(?:给|把|为)?(?:" + VERB + r")?(?:之前输入的|之前的)?", "", prefix)
+        if action[0] in {"报价", "报个价"}:
+            target = target.removeprefix("报")
         target = re.sub(r"(?:订货单|订单)$", "", target)
         target = re.sub(VERB + r"$", "", target)
+        target = re.sub(r"(?<=.)(?:这|那)?(?:订货单|订单|单子)的?$", "", target)
         if specified:
             target = re.sub(r"^(?:给|为)", "", target)
             target = re.sub(r"(?<=.)(?:这|那)(?:一)?(?:张单子?|份订单|个订单|单)的?$", "", target)
@@ -173,16 +210,7 @@ def select(con, uid, generation, text, *, specified=False):
     if not code and not (switch and target.startswith("#")):
         rows = weixin_tasks.unique(rows)
     if recent:
-        page = max(1, int(recent[1] or 1))
-        start = (page - 1) * PAGE_SIZE
-        items = rows[start:start + PAGE_SIZE]
-        if not items:
-            return Selection(reply="本页暂无订单。" if rows else "近 30 天本次绑定暂无微信订单。")
-        lines = ["近 30 天微信订单"] + [label(row) for row in items]
-        lines.append("发“切换到 #编号”继续，或发“#编号 查看报价单”。")
-        if len(rows) > start + PAGE_SIZE:
-            lines.append(f"下一页：最近订单{page + 1}")
-        return Selection(reply="\n".join(lines))
+        return recent_orders(rows, max(1, int(recent[2] or 1)), private="草稿" in recent[1])
 
     matches = []
     for row in rows:
@@ -219,7 +247,7 @@ def select(con, uid, generation, text, *, specified=False):
                 or action[0] in {"报价", "单价", "报个价", "订单图"}):
             return None
         return Selection(reply="在你的微信订单和 ERP 绘图任务中未找到匹配的单子。请核对客户名或发送 ERP 任务编号。"
-                         "如果是同事的微信草稿，请对方先发“同步到ERP”。",
+                         "同事的微信订单需填齐必填项，旧草稿可由本人发“同步到ERP”。",
                          unresolved=not (switch or code))
     if len(matches) > 1:
         lines = ["找到多份订单，请核对客户和门型，未切换："] + [label(row) for row in matches[:PAGE_SIZE]]

@@ -197,14 +197,14 @@ reply 用简短中文陈述本轮，不要提问，不要宣称已填表或保�
 例如当前是甲客户，用户要求为乙客户画图并给出门的规格，应判 new。独立新单只提取本轮明确参数，
 绝不沿用旧客户的规格、选填项和回答。客户称呼原样保留地名，dhdw 的 quote 必须包含该称呼。
 只提名字、比较、引用别人的单、否定、试探或纠正姓名时不能判 new。
-只补充尺寸或款式通常是 update，不能因为改了尺寸就另开一单。无法确定是否换客户或同时说了多个客户时判 clarify。
+只补充尺寸或款式通常是 update，不能因为改了尺寸就另开一单。录入时无法确定归属判 clarify。跨客户查单、报价和出图使用业务工具。
 “门宽度W*高H”表示门框宽W、高H；“无门套”表示内外都无包套。
 正反面分别给出的毫米数不能当成整扇门厚度或门框尺寸，含义不明确时请求核对。
 若本轮仅要求给当前订单看图，附加 drawing 字段：要黑白线稿或订货单图片为 sheet，
 想看成品外观、做出来的样子或请求渲染为 effect，查询已生成的效果图或进度为 view。
 要求在订单、订货单或线稿上显示效果图，正面为 front、反面为 back、双面为 both。
 完整读完请求再判断：“生成订单线稿图，带正面效果图的”是 front，不能只按前半句返回 sheet。
-提到当前客户及门型以指明要出哪一单的图，不是新单或修改。与当前单不符时先核对，不能出图。
+提到客户及门型以指明要出哪一单的图，不是新单或修改。若点名其他客户，用带 target 的工具查找，不能对当前单出图。
 例如“出个带效果图的单子”是 front，“正面留线稿，背面换成实景图”是 back。
 仅说生成效果图是 effect，不是 front。不要把合成订货单误判为修改门的参数。
 如果仅询问当前单已有信息，返回 lookup 字段，值为相关字段名数组，fields 为空、questions 为空。
@@ -246,25 +246,42 @@ reply 用简短中文陈述本轮，不要提问，不要宣称已填表或保�
     return result
 
 
-async def _extract(config, prompt, content, body, weixin):
-    section = "图片理解" if isinstance(content, list) else "对话"
+async def _complete(config, messages, section, *, structured, weixin):
     base, key, model = (str(config.get(k) or "").strip() for k in ("baseUrl", "apiKey", "model"))
     if not base or not key or not model:
         raise HTTPException(400, f"请管理员在「模型配置」的「{section}」中填写模型、地址和密钥")
     url = base.rstrip("/") + "/" + (config.get("endpointPath") or "/chat/completions").strip().lstrip("/")
-    payload = {
-        "model": _normalize_ai_model(model),
-        "messages": [{"role": "system", "content": prompt},
-                     {"role": "user", "content": content}],
-        "response_format": {"type": "json_object"},
-    }
-    if weixin and not body.images and base.rstrip("/") in DEEPSEEK_BASES:
+    payload = {"model": _normalize_ai_model(model), "messages": messages}
+    if structured:
+        payload["response_format"] = {"type": "json_object"}
+    if weixin and section == "对话" and base.rstrip("/") in DEEPSEEK_BASES:
         payload["thinking"] = {"type": "disabled"}
     answer = await request_model(url, key, json=payload)
     try:
-        return review_result(answer["choices"][0]["message"]["content"], body.text, len(body.images), weixin=weixin)
+        value = answer["choices"][0]["message"]["content"]
+        if not isinstance(value, str) or not value.strip():
+            raise TypeError
+        return value
     except (KeyError, IndexError, TypeError):
         raise HTTPException(502, f"整理模型响应不兼容，请检查「{section}」模型接口") from None
+
+
+async def _extract(config, prompt, content, body, weixin):
+    section = "图片理解" if isinstance(content, list) else "对话"
+    messages = [{"role": "system", "content": prompt}, {"role": "user", "content": content}]
+    value = await _complete(config, messages, section, structured=True, weixin=weixin)
+    return review_result(value, body.text, len(body.images), weixin=weixin)
+
+
+async def weixin_chat(question: str):
+    """Only the explicit question after 'AI:'; no draft, messages, attachments or ERP tools."""
+    messages = [
+        {"role": "system", "content": "你是门厂 AI 咨询助手。直接用简洁中文回答本次问题。你无法查看历史消息或 ERP 数据，"
+         "不能执行操作、生成图纸或代表公司报价，不能声称已经做过任何操作。"},
+        {"role": "user", "content": question},
+    ]
+    value = await _complete(ai_config_db.get(), messages, "对话", structured=False, weixin=True)
+    return "AI 咨询（只读）\n" + value.strip()[:1500]
 
 
 @router.get("/speech-limits")
