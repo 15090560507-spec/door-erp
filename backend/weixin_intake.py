@@ -708,7 +708,7 @@ async def batch_request(binding, body, steps, app, *, rate_job=None, chosen=None
             elif plan.drawing == "sheet":
                 reply = brain.propose(jobs, row, "线稿", None, "可按这份图纸生成线稿。")
             else:
-                effect = await weixin_effect.prepare(plan.drawing, state, report.form, app)
+                effect = await weixin_effect.prepare(plan.drawing, state, report.form, app, variant=plan.variant)
                 reply = (brain.propose(jobs, row, "出图", effect.offer, effect.reply) if effect.offer else
                          "已有可用结果，请切换到这单查看效果图。" if effect.image else effect.reply)
         elif plan.view:
@@ -1001,6 +1001,7 @@ async def receive(body: Message, request: Request):
         if ask:
             quote_action = None
         tool_action = ""
+        variant = None
         chat = bool(direct)
         if direct:
             navigation_reply = await weixin_chat(direct[1], turns)
@@ -1032,15 +1033,24 @@ async def receive(body: Message, request: Request):
                 if design_row:
                     staged = weixin_design.Design(**json.loads(design_row["payload"]))
                     render = {**(render or {}), "attached": len(staged.images), "parts": staged.parts}
-                if current and weixin_agent.mentioned_customers(body.text) - {weixin_agent.fields(current).get("dhdw")}:
-                    turns, render = [], None
+                current_name = str(weixin_agent.fields(current).get("dhdw") or "") if current else ""
+                mentions = weixin_agent.mentioned_customers(body.text, include_short=True)
+                if current and any(not current_name.endswith(name) for name in mentions):
+                    turns, render, history = [], None, []
                     context_draft = empty_draft()
                 else:
                     context_draft = draft
+                if render and offer:
+                    proposal = weixin_effect.offer_variant(offer)
+                    if proposal:
+                        render["pendingAppearance"] = proposal["values"]
                 result = await brain.decide(
                     db, binding, body, turns,
                     lambda context: understand(body, context_draft, history, render, agent=context),
-                    has_quote=bool(previous_quote and context_draft is draft))
+                    has_quote=bool(previous_quote and context_draft is draft), render=render,
+                    require_target=context_draft is not draft,
+                    access="shared" if context_draft.get("erpVersion") else
+                    "draft" if current and context_draft is draft else "none")
                 if "steps" in result:
                     return await batch_request(binding, body, result["steps"], request.app.state)
                 if (context_draft is not draft and result["fields"] and not independent_order(body, result)):
@@ -1048,7 +1058,7 @@ async def receive(body: Message, request: Request):
             else:
                 result = await understand(body.model_copy(update={"images":[]}) if caption else body, draft,
                                           () if inline or body.images else history, render, quote_context)
-            if not body.images and not inline and not unresolved and not mixed and not specified:
+            if not agent_turn and not body.images and not inline and not unresolved and not mixed and not specified:
                 result = weixin_agent.image_followup(result, body.text, render)
             # Older models sometimes return a current-order drawing/lookup despite an explicit customer.
             if (not body.images and not inline and "tool" not in result and not result["fields"]
@@ -1070,8 +1080,9 @@ async def receive(body: Message, request: Request):
             elif "tool" in result and not inline and (not body.images or caption):
                 with db() as con:
                     brain.stale(con, binding)
-                    plan = weixin_agent.plan(con, uid, generation, body.text, result, FIELDS,
-                                             unresolved=bool(unresolved), render=render)
+                    plan = result.get("_plan") or weixin_agent.plan(
+                        con, uid, generation, body.text, result, FIELDS, unresolved=bool(unresolved), render=render)
+                    variant = plan.variant
                     chat = plan.chat
                     if plan.render_row:
                         other_draft, other_state, _ = order_state(con, plan.render_row)
@@ -1086,7 +1097,7 @@ async def receive(body: Message, request: Request):
                 if caption and plan.row and plan.drawing and not sample_mode:
                     plan = plan._replace(design=weixin_design.Design(["自动匹配"] * len(body.images), plan.drawing, body.text[:500]))
                 if (agent_turn and plan.row and current["active"] and plan.drawing in {"effect", "front", "back"}
-                        and not sample_mode and not plan.design):
+                        and not sample_mode and not plan.design and not variant):
                     if design_row:
                         design, drawing, navigation_reply = await run_in_threadpool(
                             weixin_design.collect, body.text, [], design_row["payload"], plan.drawing, offer)
@@ -1236,7 +1247,7 @@ async def receive(body: Message, request: Request):
                 if not reply and drawing != "sheet":
                     effect = await weixin_effect.prepare(drawing, state, report.form, request.app.state,
                                                          edit_text if drawing == "edit" else "", swatch=sample, tone=tone,
-                                                         design=design)
+                                                         design=design, variant=variant)
                     reply, sheet = effect.reply, effect.image
                 elif not reply:
                     try:
@@ -1274,6 +1285,9 @@ async def receive(body: Message, request: Request):
             if chat or (agent_turn and navigation_reply and not tool_action):
                 if chat:
                     brain.remember(con, generation, scope, direct[1] if direct else utterance, reply)
+                elif active:
+                    # A failed revision must not leave a bare "confirm" authorizing the previous image.
+                    con.execute("UPDATE effects SET offer='', expires=0 WHERE draft_id=?", (active["id"],))
                 con.execute("INSERT INTO receipts VALUES (?,?,?,?)", (generation, body.mid, now, reply))
                 return {"reply": reply}
             if active and not job and not (quote and quote.row_options):

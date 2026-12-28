@@ -2,6 +2,7 @@
 import json
 import re
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Literal, NamedTuple
 
@@ -30,8 +31,7 @@ day（今天/昨天/前天，指草稿更新日）或单独 previous:true（刚�
 chat 无权执行操作、查其他单、提供订单金额或宣称操作成功。涉及实际订单和报价查询时使用对应工具，不得用 chat 编造结果。
 客户切换优先于填表。当前正在录甲也可以直接处理乙，不要让用户重复甲的资料。点名的客户必须填入 target。
 例如“甲先放一下，算算乙那单每平1500”用 {"name":"price","target":{"customer":"乙"},"unitPrice":1500}。
-同一句给不同客户分别报价和出效果图，用 quote_and_render：target 是报价对象、other 是效果图对象，按语义区分，不按出现顺序。
-例如“给乙报个价，再给丙出效果图”用 {"name":"quote_and_render","target":{"customer":"乙"},"other":{"customer":"丙"}}。
+非 agent 模式才使用 quote_and_render：target 是报价对象、other 是效果图对象，按语义区分，不按出现顺序。
 涉及已有订单的操作以上述工具为准，不把客户切换当开新单或多规格录入；只在真正录入多樘新门时才提问 multiple。
 可用 name：
 orders 列最近订单；open 查看/切换草稿；lookup 查参数（另在顶层 lookup 给字段数组）；
@@ -58,7 +58,7 @@ rename 用 target 和 label 改明细品名；notice 用 label 替换报价备�
 sheet 黑白线稿，effect 单张效果图，front/back/both 带正面/背面/双面效果图的订单，view 取效果图或查进度；
 edit 在上一张图上做局部调整，不是从头生成。context.render.previousMode 表示本单上次渲染的版式，
 preview 是单图，front/back/both 是正面/背面/双面效果图订单。followingImage 为真表示正在接着讨论上一次出图。
-刚出图后，用户对外观提出调整时，即使没说“图”或客户名，也返回 {"fields":{},"questions":[],"tool":{"name":"edit"}}。
+刚出图后，即使没说“图”或客户名，也要结合上次的图理解本轮要求。局部修图用 edit；试搭素材、重新出图用 render。
 例如“门扇的线条太粗了 改细一点”“让中间看起来更通透，其他不动”。不限于这些措辞，不必把要求映射到订单参数。
 只选工具，系统会将原话用于改图。不能编造改动或代替用户确认。咨询、评价但没要求改动时用 chat。
 要求按用户另发的图片配色时，在 effect/front/back/both 工具中另加 "colorSample":true，等待一张色板。
@@ -76,7 +76,7 @@ clarify 无法确定指代、多个不相容的操作、越权或没有对应工
 “不对，我说的是昨天那个” → {"name":"open","target":{"day":"昨天"}}；
 “其他不变，高度增加100” → {"name":"resize","axis":"dh","delta":100}，不可把 100 当最终高度；
 “张老板和李老板的单子有什么区别” → {"name":"compare","target":{"customer":"张老板"},"other":{"customer":"李老板"}}。
-同一请求可先定位再执行，不要同时改参数和报价/出图。工具调用时不填 fields、drawing、orderIntent。
+同一请求可先定位再执行。不要同时写生产参数和报价/出图。工具调用时不填 fields、drawing、orderIntent。
 不能调用确认、保存、删除、付款工具，不能将否定、引用、假设、询问用法理解为操作。
 """
 
@@ -92,7 +92,7 @@ class Reference(BaseModel):
 class Tool(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     name: Literal["chat", "quote_and_render", "orders", "open", "lookup", "compare", "quote_count", "quote_info", "quote_image",
-                  "price", "quote_edit", "quote_items", "sheet", "effect", "front", "back", "both", "view", "edit", "resize", "darken", "lighten", "clarify"]
+                  "price", "quote_edit", "quote_items", "sheet", "render", "effect", "front", "back", "both", "view", "edit", "resize", "darken", "lighten", "clarify"]
     target: Reference = Field(default_factory=Reference)
     other: Reference | None = None
     unitPrice: float | None = Field(default=None, gt=0, le=9999999.99, allow_inf_nan=False)
@@ -102,6 +102,8 @@ class Tool(BaseModel):
     edits: list[weixin_quote.Edit] = Field(default_factory=list, max_length=12)
     itemNames: list[str] = Field(default_factory=list, max_length=12)
     referenceParts: list[str] = Field(default_factory=list, max_length=8)
+    layout: Literal["inherit", "preview", "front", "back", "both"] = "inherit"
+    appearance: dict[str, str] = Field(default_factory=dict, max_length=12)
     answer: str = Field(default="", max_length=1000)
 
 
@@ -115,10 +117,14 @@ class Plan(NamedTuple):
     design: weixin_design.Design | None = None
     render_row: sqlite3.Row | None = None
     chat: bool = False
+    variant: dict | None = None
 
 
 UNCLEAR = "还没确定是哪一单、要做什么，本次没有改动。请说客户和具体要求，或发“最近订单”核对。"
 DRAWINGS = {"sheet", "effect", "front", "back", "both", "view"}
+RENDER_TOOLS = {"render", "front", "back", "both", "effect"}
+APPEARANCE = {"ys", "texture", "zmks", "fmks", "frame_style", "trim_style_outer", "trim_style_inner",
+              "zmls", "fmls", "fingerprint_lock", "sel_hys", "glass_spec"}
 CHINA = timezone(timedelta(hours=8))
 NEGATION = re.compile(r"不要|别|不用|取消|暂不|假如|如果|无需|不想|不需要|不再|不许|不生成|不出|不改")
 PRICE = re.compile(r"报价|报个价|报下价|算价|单价|每平|报一下价|报一份价")
@@ -169,10 +175,23 @@ def recent(con, uid, generation):
     return [{"current": bool(row["active"]), "action": row["action"]} for row in rows]
 
 
+def literal_customer(name, text):
+    """A model-expanded name is not proof. Search by the exact spoken suffix, including collisions."""
+    if name in text:
+        return name
+    for i in range(max(1, len(name)-len(text)), len(name)-1):
+        suffix = name[i:]
+        if suffix in text and suffix not in {"老板", "先生", "女士", "师傅", "客户", "公司", "项目"}:
+            return suffix
+    return ""
+
+
 def resolve(rows, ref, text, *, shared=None):
     customer = ref.customer.strip()
+    if shared and customer:
+        customer = literal_customer(customer, text) or customer
     if (customer and customer not in text) or ref.door not in text or ref.day not in text:
-        return None, UNCLEAR
+        return None, "客户、门型或日期不在本条消息中，请核对指的是哪一单。"
     if ref.previous:
         if customer or ref.door or ref.day or not re.search(r"上[一个份张次笔单]|刚才|刚刚|之前|前面|两|俩|对比|比较", text):
             return None, UNCLEAR
@@ -238,14 +257,20 @@ def resize(tool, text, row, labels):
     return Plan(row, change={"key": axis, "label": labels[axis], "quote": text[:200], "value": old + delta})
 
 
-def mentioned_customers(text, rows=()):
+def mentioned_customers(text, rows=(), *, include_short=False):
     """Check literal names locally; never send a customer directory to the model."""
     names = {fields(row).get("dhdw") for row in rows}
     names.update((task["params"] or {}).get("dhdw") or task["customer"]
                  for task in weixin_tasks.catalog().values())
-    return {name for name in names if isinstance(name, str) and name and name in text
-            and (len(name) > 1 or (name.isascii() and name.isalpha()
-                                   and re.search(r"(?<![a-zA-Z])" + name + r"(?![a-zA-Z])", text)))}
+    found = set()
+    for name in names:
+        if not isinstance(name, str) or not name:
+            continue
+        literal = literal_customer(name, text) if include_short else (name if name in text else "")
+        if literal and (len(literal) > 1 or (literal.isascii() and literal.isalpha()
+                         and re.search(r"(?<![a-zA-Z])" + re.escape(literal) + r"(?![a-zA-Z])", text))):
+            found.add(literal)
+    return {s for s in found if not any(other != s and other.endswith(s) for other in found)}
 
 
 def can_edit_image(text):
@@ -280,6 +305,42 @@ def image_followup(result, text, render):
     return result
 
 
+def render_proposal(result, render, *, readonly=False):
+    """Normalize compatible model outputs into a single non-writing proposal."""
+    tool = result.get("tool")
+    if (result.get("questions") or result.get("lookup") or result.get("orderIntent") in ("new", "clarify")
+            or ("tool" in result and not isinstance(tool, dict))):
+        return result
+    fields = {f["key"]: f["value"] for f in result["fields"]}
+    if not fields or not fields.keys() <= APPEARANCE:
+        return result
+    if not tool:
+        # The model returned only visual fields while discussing a delivered image.
+        if not readonly and (not render or not (render.get("followingImage") or render.get("mode"))):
+            return result
+        if not readonly and result.get("orderIntent") == "update":
+            return result
+        tool = {"name": "render"}
+    if tool.get("name") not in (*RENDER_TOOLS, "edit") or tool.get("appearance"):
+        return result
+    return {**result, "fields": [], "tool": {**tool, "appearance": fields}}
+
+
+def grounded_appearance(values, text):
+    # Only literal, bounded appearance values may replace a field in the temporary copy.
+    for key, value in values.items():
+        if key not in APPEARANCE or not isinstance(value, str) or not value.strip() or len(value) > 120:
+            return False
+        pattern = re.escape(value.strip())
+        if value[0].isdigit():
+            pattern = r"(?<![a-zA-Z0-9.])" + pattern
+        if value[-1].isdigit():
+            pattern += r"(?!\d|\.\d)"
+        if not re.search(pattern, text):
+            return False
+    return True
+
+
 def plan(con, uid, generation, text, result, labels, *, unresolved=False, render=None):
     """Resolve one tool call without modifying any ERP order."""
     try:
@@ -287,6 +348,15 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
     except ValidationError:
         return Plan(reply=UNCLEAR)
     name, target = tool.name, tool.target
+    variant = None
+    if name == "render" or tool.appearance or tool.layout != "inherit":
+        if (name not in (*RENDER_TOOLS, "edit") or tool.referenceParts or tool.colorSample
+                or not grounded_appearance(tool.appearance, text) or not can_edit_image(text)
+                or len(text) > 1200 or (name != "render" and tool.layout != "inherit")):
+            return Plan(reply=UNCLEAR)
+        variant = {"values": tool.appearance, "brief": text.strip()}
+        if name in {"render", "edit"}:
+            name = {"inherit": "inherit", "preview": "effect"}.get(tool.layout, tool.layout)
     if (name == "clarify" and tool.answer.strip().endswith(("?", "？")) and len(tool.answer) <= 140
             and not re.search(r"https?://|确认|已|[0-9]\s*元|验证码|绑定码|密码|密钥", tool.answer, re.I)):
         return Plan(reply=tool.answer.strip(), chat=True)
@@ -331,7 +401,7 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
     rows = con.execute("SELECT d.*, f.rowid AS visited, f.action FROM drafts d LEFT JOIN focus f ON f.draft_id=d.id "
                        "WHERE d.uid=? AND d.generation=? ORDER BY f.rowid DESC, d.updated DESC",
                        (uid, generation)).fetchall()
-    shared = name in {"open", "lookup", "sheet", "front", "back", "both", "effect",
+    shared = name in {"open", "lookup", "sheet", "front", "back", "both", "effect", "inherit",
                       "price", "quote_items", "quote_info", "quote_image", "quote_edit"}
     names = mentioned_customers(text, rows)
     active_name = next((fields(r).get("dhdw") for r in rows if r["active"]), None)
@@ -340,7 +410,7 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
         names.remove(active_name)
     # A missing subject may only be recovered from one explicit name, never inferred from recent activity.
     if (shared and not target.customer and not target.day and not target.previous
-            and len(names) == 1 and active_name not in names):
+            and len(names) == 1 and (active_name not in names or variant)):
         target = target.model_copy(update={"customer": next(iter(names))})
     if unresolved and not (target.customer.strip() or target.door or target.day or target.previous):
         return Plan(reply="没有匹配到指定订单，请核对客户名或 ERP 任务编号。")
@@ -350,7 +420,7 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
     if re.search(r"老板|先生|女士|师傅", text) and not any(ref and ref.customer for ref in refs):
         return Plan(reply=UNCLEAR)
     for customer in names:
-        if not any(ref and ref.customer and customer.endswith(ref.customer) for ref in refs):
+        if not any(ref and ref.customer and customer.endswith(literal_customer(ref.customer, text) or ref.customer) for ref in refs):
             return Plan(reply="请核对要处理的是哪位客户：" + "、".join(sorted(names)[:5]) + "？本次未操作。")
     rows = weixin_tasks.unique(rows)
     if name == "quote_and_render":
@@ -402,6 +472,15 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
         if not render.get("followingImage") and not re.search(r"图|渲染|刚才那张|上一?张", text):
             return Plan(reply="是想修改上次的效果图，还是改订单参数？本次未改动。")
         return Plan(row, drawing="edit")
+    if variant:
+        # Inherit from the resolved customer's own version, never from the chat's old focus.
+        if name == "inherit":
+            state = con.execute("SELECT display,offer,expires FROM effects WHERE draft_id=?", (row["id"],)).fetchone()
+            mode = state["display"] if state else "preview"
+            if state and state["offer"] and state["expires"] > time.time():
+                mode = state["offer"].partition(":")[0]
+            name = "effect" if mode == "preview" else mode
+        return Plan(row, drawing=name, variant=variant)
     if NEGATION.search(text):
         return Plan(reply=UNCLEAR)
     if tool.referenceParts:

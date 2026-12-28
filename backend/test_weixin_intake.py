@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from PIL import Image
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 import auth
@@ -591,12 +591,18 @@ def test_visual_followup_after_delivery_reuses_order_image(preview, setup, text,
         monkeypatch.delenv("WEIXIN_AGENT_MODE")
     payload = {"fields": {}, "questions": [], **decision}
     model.return_value = {"choices": [{"message": {"content": json.dumps(payload)}}]}
+    needs_revision = agent_mode and (decision.get("fields") or decision.get("tool", {}).get("name") in {"clarify", "effect"})
+    if needs_revision:
+        # Only a revised model decision can select edit. The old route used keywords.
+        model.side_effect = [model.return_value, {"choices": [{"message": {"content": '{"tool":{"name":"edit"}}'}}]}]
     reply = send("request", text).json()["reply"]
     assert "杭州张老板" in reply and "修改正面效果图" in reply and text in reply and "确认" in reply, reply
     assert "最近订单" not in reply
     messages = model.call_args.kwargs["json"]["messages"]
     context = json.loads(json.loads(messages[1]["content"])["context"])
     assert context["render"] == {"previousMode": "front", "followingImage": True}
+    if needs_revision:
+        assert "error" in context["agent"]["observations"][-1]
     assert "base64" not in messages[1]["content"]
     render.assert_called_once()
     assert send("accept", "确认").content == b"composite"
@@ -768,6 +774,194 @@ def test_brain_turn_memory_is_bounded_private_and_clearable(preview, setup, monk
     send("next", "你还记得吗？")
     assert not dialogue_context(model)["agent"]["turns"]
     render.assert_not_called()
+
+
+@pytest.mark.parametrize("text,proposal", [
+    ("颜色改为3号色 重新生成效果图订单", {"tool": {"name": "render", "layout": "front", "appearance": {"ys": "3号色"}}}),
+    ("颜色改为3号色", {"orderIntent": "update", "fields": {"ys": {"quote": "3号色", "value": "3号色"}}}),
+    ("林虹 重新生成效果图颜色为3号色", {"tool": {"name": "render", "target": {"customer":"台州林虹"},
+                                            "appearance": {"ys": "3号色"}}}),
+    ("再看一版3号色，质感收敛些", {"drawing": "front", "fields": {"ys": {"quote":"3号色", "value":"3号色"}}}),
+])
+def test_brain_render_variants_are_bound_to_original_and_delivered(preview, setup, tmp_path, monkeypatch, text, proposal):
+    import main
+    send, render, line, model = preview
+    app = setup[0].app.state
+    task = web_drawing(setup)
+    before = main.task_db.get_task(task["id"])
+    material(tmp_path, "颜色", "2号色")
+    swatch = material(tmp_path, "颜色", "3号色")
+    send("open", "查一下台州林虹的订单")
+    send("first-image", "生成正面效果图订单")
+    assert send("yes", "确认").content == b"composite"
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.return_value = decision(**proposal)
+    reply = send("next", text).json()["reply"]
+    assert "台州林虹" in reply and "正面效果图订单" in reply and "不修改 ERP 原单" in reply, reply
+    assert "颜色「3号色」" in reply and "颜色「2号色」" not in reply and "确认" in reply, reply
+    assert dialogue_context(model)["agent"]["orderAccess"] == "shared"
+    assert render.call_count == 1
+    ticket = send("ok", "确认", auto_delivery=True).json()["delivery"]
+    assert send("poll", "", delivery=ticket).content == b"composite"
+    assert render.call_count == 2 and line.call_args.args[0]["ys"] == "3号色"
+    request = render.call_args.args[0]
+    assert request.assets[0]["assetId"] == swatch["id"] and text in request.prompt
+    assert app.render_weixin_order.call_args.args[0]["ys"] == "3号色"
+    assert send("view", "查看效果图").content == b"composite"
+    assert "2号色" in send("read", "查看草稿").json()["reply"]
+    assert main.task_db.get_task(task["id"]) == before
+
+
+def test_brain_replans_after_bad_schema_and_uses_original_brief(preview, setup, monkeypatch):
+    send, render, _, model = preview
+    web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    text = "林虹那一樘试试乌金，里面的浮雕像揉进门板一样，不要太抢眼"
+    model.side_effect = [
+        {"choices": [{"message": {"content": "bad-json"}}]},
+        decision(tool={"name": "render", "target": {"customer": "林虹"}, "appearance": {"ys": "乌金"}}),
+    ]
+    reply = send("plan", text).json()["reply"]
+    assert model.await_count == 2 and "error" in dialogue_context(model)["agent"]["observations"][0]
+    assert "台州林虹" in reply and text in reply and "确认" in reply, reply
+    render.assert_not_called()
+    send("ok", "确认")
+    assert text in render.call_args.args[0].prompt
+
+
+def test_brain_cannot_invent_or_splice_material_codes(preview, monkeypatch):
+    send, render, _, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    model.return_value = decision(tool={"name": "render", "appearance": {"ys": "5号色"}})
+    reply = send("bad", "给这张图换2.5号色").json()["reply"]
+    assert model.await_count == 2 and "未改订单" in reply and "确认" not in reply, reply
+    send("ok", "确认")
+    render.assert_not_called()
+
+
+def test_brain_corrects_missing_target_and_keeps_customers_separate(preview, setup, monkeypatch):
+    send, render, _, model = preview
+    web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    model.side_effect = [
+        decision(tool={"name":"render", "appearance":{"ys":"浅灰"}}),
+        decision(tool={"name":"render", "target":{"customer":"林虹"}, "appearance":{"ys":"浅灰"}}),
+    ]
+    reply = send("other", "林虹那扇试一下浅灰").json()["reply"]
+    assert "台州林虹" in reply and "浅灰" in reply and model.await_count == 2, reply
+    context = dialogue_context(model)
+    assert "杭州" not in str(context) and not context["agent"]["turns"] and not context.get("recent")
+    assert "target.customer" in context["agent"]["observations"][-1]["error"]
+    render.assert_not_called()
+
+
+def test_brain_does_not_override_clarification_with_a_keyword_edit(preview, monkeypatch):
+    send, render, _, model = preview
+    send("start", "生成正面效果图订单")
+    assert send("confirm", "确认").content == b"composite"
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    question = "你指的是中间的竖线还是四周的边线？"
+    tool_reply(model, "clarify", answer=question)
+    assert question in send("ask", "门扇的线条太粗了 改细一点").json()["reply"]
+    send("nothing", "确认")
+    assert render.call_count == 1
+
+
+def test_brain_read_must_identify_other_customer_before_access(preview, setup, monkeypatch):
+    send, render, _, model = preview
+    web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    model.side_effect = [
+        decision(inspect=[{"kind":"order", "keys":["dhdw"]}]),
+        decision(inspect=[{"kind":"order", "target":{"customer":"林虹"}, "keys":["dhdw"]}]),
+        decision(tool={"name":"render", "target":{"customer":"林虹"}, "appearance":{"ys":"浅灰"}}),
+    ]
+    reply = send("other", "林虹那扇试一下浅灰").json()["reply"]
+    assert "台州林虹" in reply and "杭州" not in reply and model.await_count == 3
+    context = dialogue_context(model)
+    assert "杭州" not in str(context)
+    error, record = context["agent"]["observations"]
+    assert "target.customer" in error["error"] and record["values"]["dhdw"] == "台州林虹"
+    render.assert_not_called()
+
+
+def test_brain_followup_revises_pending_appearance_without_writing(preview, setup, monkeypatch):
+    import main
+    send, render, side, model = preview
+    before = main.task_db.load_all_tasks()
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "render", layout="front", appearance={"ys":"3号色", "zmls":"长拉手"})
+    assert "3号色" in send("one", "先看3号色搭长拉手，做成正面的订单").json()["reply"]
+    tool_reply(model, "render", appearance={"ys":"2.5号色"})
+    reply = send("two", "想想还是2.5号色，别的照旧").json()["reply"]
+    assert "长拉手" in reply and "2.5号色" in reply and "正面效果图订单" in reply
+    assert dialogue_context(model)["render"]["pendingAppearance"] == {"ys":"3号色", "zmls":"长拉手"}
+    render.assert_not_called()
+    assert send("yes", "确认").content == b"composite"
+    assert side.call_args.args[0]["ys"] == "2.5号色" and side.call_args.args[0]["zmls"] == "长拉手"
+    assert main.task_db.load_all_tasks() == before
+
+
+def test_brain_failed_replan_cannot_confirm_old_image(preview, monkeypatch):
+    send, render, _, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "render", appearance={"ys":"灰色"})
+    assert "确认" in send("pending", "来个灰色方案").json()["reply"]
+    model.side_effect = TimeoutError()
+    assert "超时" in send("failed", "还是换紫铜").json()["reply"]
+    send("approve", "确认")
+    render.assert_not_called()
+
+
+def test_brain_outage_distinguishes_service_error_from_invalid_plan(preview, monkeypatch):
+    send, render, _, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    model.side_effect = HTTPException(502, "模型服务返回 401：test-token-must-not-leak")
+    reply = send("issue", "照着上次想法再试一张").json()["reply"]
+    assert model.await_count == 1 and "鉴权" in reply and "401" in reply and "test-token" not in reply, reply
+    assert "最近订单" not in reply
+    model.side_effect = [TimeoutError(), decision(tool={"name":"render", "appearance":{"ys":"银灰"}})]
+    reply = send("retry", "试试银灰").json()["reply"]
+    assert model.await_count == 3 and "银灰" in reply and "确认" in reply
+    render.assert_not_called()
+
+
+def test_brain_named_variant_does_not_reuse_other_customer_or_approval(preview, setup, monkeypatch):
+    send, render, _, model = preview
+    web_drawing(setup)
+    web_drawing(setup, "宁波林虹", 1900)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.return_value = decision(tool={"name":"render", "target":{"customer":"台州林虹"}, "appearance":{"ys":"乌金"}})
+    reply = send("ambiguous", "林虹来个乌金版").json()["reply"]
+    assert "台州林虹" in reply and "宁波林虹" in reply and "确认" not in reply, reply
+    assert "确认" in send("unique", "台州林虹来个乌金版").json()["reply"]
+    assert "取消" in send("cancel", "取消").json()["reply"]
+    send("stale", "确认")
+    render.assert_not_called()
+
+
+def test_weixin_doctor_is_synthetic_and_never_runs_tools(preview, monkeypatch, capsys):
+    import asyncio
+    import weixin_doctor
+    _, render, line, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    assert weixin_doctor.local_checks()
+    model.assert_not_awaited()
+    tool_reply(model, "render", layout="front", appearance={"ys":"7号色","zmls":"长拉手"})
+    assert asyncio.run(weixin_doctor.probe())
+    assert "杭州" not in str(dialogue_context(model))
+    model.side_effect = wx.HTTPException(502, "模型服务返回 429：private-provider-detail")
+    assert not asyncio.run(weixin_doctor.probe())
+    output = capsys.readouterr().out
+    assert "429" in output and "private-provider-detail" not in output
+    render.assert_not_called()
+    line.assert_not_called()
 
 
 def test_brain_model_reads_then_decides_without_sending_directory(preview, setup, quotes, monkeypatch):
