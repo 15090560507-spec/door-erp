@@ -108,6 +108,8 @@ CLARIFICATIONS = {
 def review_result(content, source, image_count=0, *, weixin=False):
     try:
         raw = json.loads(re.sub(r"^\s*\x60{3}(?:json)?|\x60{3}\s*$", "", content.strip()))
+        if weixin and not image_count and isinstance(raw, dict) and raw.keys() & {"tool", "inspect", "steps"}:
+            raw.setdefault("fields", {})
         if not isinstance(raw.get("fields"), dict) or not isinstance(raw.get("questions", []), list):
             raise ValueError
     except (TypeError, AttributeError, ValueError):
@@ -145,6 +147,12 @@ def review_result(content, source, image_count=0, *, weixin=False):
         fields.append({**back, "key": key, "label": FIELDS[key], "value": False})
     reply = raw.get("reply")
     result = {"fields": fields, "questions": questions, "reply": reply.strip()[:300] if isinstance(reply, str) else ""}
+    if weixin and not image_count and ("inspect" in raw or "steps" in raw):
+        if (raw["fields"] or raw.get("questions") or questions or raw.get("lookup") or raw.get("drawing")
+                or "tool" in raw or ("inspect" in raw and "steps" in raw) or raw.get("orderIntent") == "new"):
+            raise HTTPException(502, "对话模型混合了不兼容的操作，本次未执行")
+        key = "inspect" if "inspect" in raw else "steps"
+        result[key] = raw[key]
     if weixin and not image_count and "tool" in raw:
         result["tool"] = raw["tool"] if not raw["fields"] and not raw.get("questions") else None
     if weixin and raw.get("orderIntent") in ("new", "update", "clarify"):
@@ -164,7 +172,7 @@ async def extract(body: Intake):
     return await extract_fields(body)
 
 
-async def extract_fields(body: Intake, *, weixin=False):
+async def extract_fields(body: Intake, *, weixin=False, agent=False):
     if not body.text.strip() and not body.images:
         raise HTTPException(400, "请输入消息或上传图片")
     config = ai_config_db.get()
@@ -216,6 +224,9 @@ reply 用简短中文陈述本轮，不要提问，不要宣称已填表或保�
         if not body.images:
             from weixin_agent import PROMPT
             prompt += PROMPT
+            if agent:
+                from weixin_brain import PROMPT as AGENT_PROMPT
+                prompt += AGENT_PROMPT
     message = {"context": body.context, "text": body.text}
     if not body.images:
         return await _extract(config, prompt, json.dumps(message, ensure_ascii=False), body, weixin)
@@ -273,13 +284,15 @@ async def _extract(config, prompt, content, body, weixin):
     return review_result(value, body.text, len(body.images), weixin=weixin)
 
 
-async def weixin_chat(question: str):
-    """Only the explicit question after 'AI:'; no draft, messages, attachments or ERP tools."""
+async def weixin_chat(question: str, turns=()):
+    """Read-only consultation, isolated from order context and tools."""
     messages = [
-        {"role": "system", "content": "你是门厂 AI 咨询助手。直接用简洁中文回答本次问题。你无法查看历史消息或 ERP 数据，"
+        {"role": "system", "content": "你是门厂 AI 咨询助手。结合所附近期咨询，用简洁中文回答本次问题。你无法查看 ERP 数据，"
          "不能执行操作、生成图纸或代表公司报价，不能声称已经做过任何操作。"},
-        {"role": "user", "content": question},
     ]
+    for pair in turns:
+        messages.extend([{"role": "user", "content": pair["question"]}, {"role": "assistant", "content": pair["answer"]}])
+    messages.append({"role": "user", "content": question})
     value = await _complete(ai_config_db.get(), messages, "对话", structured=False, weixin=True)
     return "AI 咨询（只读）\n" + value.strip()[:1500]
 

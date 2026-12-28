@@ -22,6 +22,7 @@ from auth import ENTRY_ROLES, require_roles, user_db
 from config import DATA_DIR
 from door_intake import CLARIFICATIONS, FIELDS, Intake, extract_fields, validated_jpeg, weixin_chat
 import weixin_agent
+import weixin_brain as brain
 import weixin_design
 import weixin_effect
 import weixin_orders
@@ -71,6 +72,11 @@ def db():
                 CREATE INDEX IF NOT EXISTS inbox ON drafts(uid,updated);
                 CREATE TABLE IF NOT EXISTS retired_drafts AS SELECT * FROM drafts WHERE 0;
                 CREATE TABLE IF NOT EXISTS focus (draft_id TEXT PRIMARY KEY, action TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS agent_turns (generation TEXT, scope TEXT, created INTEGER,
+                    question TEXT, answer TEXT);
+                CREATE INDEX IF NOT EXISTS turn_scope ON agent_turns(generation,scope);
+                CREATE TABLE IF NOT EXISTS agent_jobs (generation TEXT, code TEXT, draft_id TEXT, turn INTEGER,
+                    kind TEXT, payload TEXT, expires INTEGER, PRIMARY KEY(generation,code));
                 CREATE TABLE IF NOT EXISTS swatches (draft_id TEXT PRIMARY KEY, mode TEXT NOT NULL,
                     image BLOB, expires INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS design_refs (draft_id TEXT PRIMARY KEY, payload TEXT NOT NULL,
@@ -99,10 +105,13 @@ def db():
                 con.execute("ALTER TABLE effects ADD COLUMN display TEXT NOT NULL DEFAULT 'preview'")
             if "needs_edit" not in {row["name"] for row in con.execute("PRAGMA table_info(quote_offers)")}:
                 con.execute("ALTER TABLE quote_offers ADD COLUMN needs_edit INTEGER NOT NULL DEFAULT 0")
+            if "numbered" not in {row["name"] for row in con.execute("PRAGMA table_info(deliveries)")}:
+                con.execute("ALTER TABLE deliveries ADD COLUMN numbered INTEGER NOT NULL DEFAULT 0")
             cutoff = int(time.time()) - RETENTION
             con.execute("DELETE FROM drafts WHERE updated < ?", (cutoff,))
             con.execute("DELETE FROM retired_drafts WHERE updated < ?", (cutoff,))
             weixin_tasks.reconcile(con)
+            brain.cleanup(con)
             con.execute("DELETE FROM paired_renders WHERE expires<=? OR generation NOT IN (SELECT generation FROM bindings) "
                         "OR source_id NOT IN (SELECT id FROM drafts WHERE active=1) OR NOT EXISTS "
                         "(SELECT 1 FROM drafts WHERE id=target_id AND json_extract(content,'$.turn')=paired_renders.turn)",
@@ -125,7 +134,7 @@ def db():
             con.execute("DELETE FROM quote_offers WHERE draft_id NOT IN (SELECT id FROM drafts) OR "
                         "(quote_id IS NULL AND draft_id IN (SELECT id FROM drafts WHERE active=0))")
             con.execute("DELETE FROM deliveries WHERE expires <= ? OR draft_id NOT IN "
-                        "(SELECT id FROM drafts JOIN effects ON id=draft_id WHERE active=1)",
+                        "(SELECT id FROM drafts JOIN effects ON id=draft_id WHERE active=1 OR deliveries.numbered=1)",
                         (int(time.time()),))
             con.execute("DELETE FROM receipts WHERE created < ?", (cutoff,))
             con.execute("DELETE FROM codes WHERE expires <= ?", (int(time.time()),))
@@ -223,6 +232,7 @@ def unbind(user=Depends(entry)):
     with db() as con:
         con.execute("DELETE FROM codes WHERE uid=?", (user["uid"],))
         con.execute("DELETE FROM bindings WHERE uid=?", (user["uid"],))
+        brain.cleanup(con)
     return {"ok": True}
 
 
@@ -480,18 +490,30 @@ def drawing_request(text, draft=None):
     return None
 
 
-async def understand(body, draft, recent=(), render=None, quote=None):
+async def understand(body, draft, recent=(), render=None, quote=None, agent=None):
     context = {"known": {f["key"]: f["value"] for f in draft["fields"]},
                "question": draft.get("last_prompt", draft["question"]),
-               "history": "" if draft.get("erpVersion") else draft["text"][-1500:]}
+               "history": "" if draft.get("erpVersion") or brain.enabled() else draft["text"][-1500:]}
+    if agent is not None:
+        context["agent"] = agent
+        context["known"] = {k: str(v)[:100] if isinstance(v, str) else v for k, v in context["known"].items()
+                            if k in {"dhdw", "door_type", "dw", "dh", "ys", "zmks", "fmks", "sl"}}
+        context["question"] = context["question"][:800]
     if recent:
         context["recent"] = recent
     if render:
         context["render"] = render
     if quote:
         context["quote"] = quote
-    return await extract_fields(
-        Intake(text=body.text, images=body.images, context=json.dumps(context, ensure_ascii=False)), weixin=True)
+    def encode():
+        return json.dumps(context, ensure_ascii=False, separators=(",", ":"))
+    if agent is not None:
+        while len(encode()) > 12000 and agent["turns"]:
+            agent["turns"] = agent["turns"][1:]
+        if len(encode()) > 12000:
+            raise ValueError("微信业务上下文过长")
+    return await extract_fields(Intake(text=body.text, images=body.images, context=encode()),
+                                weixin=True, agent=agent is not None)
 
 
 def empty_draft():
@@ -596,7 +618,7 @@ def delivery_for(con, body):
     return con.execute(
         "SELECT j.*, d.content, b.uid FROM deliveries j JOIN drafts d ON d.id=j.draft_id "
         "JOIN bindings b ON b.generation=d.generation AND b.uid=d.uid JOIN effects e ON e.draft_id=d.id "
-        "WHERE j.ticket=? AND b.peer=? AND d.active=1 AND (j.task_id='' OR j.task_id=e.task_id) "
+        "WHERE j.ticket=? AND b.peer=? AND (d.active=1 OR j.numbered=1) AND (j.task_id='' OR j.task_id=e.task_id) "
         "AND (j.back_id='' OR j.back_id=e.back_id)", (body.delivery, body.peer)).fetchone()
 
 
@@ -659,6 +681,51 @@ def recap(current, state, pending, quote):
     return subject + "这是我当前跟进的订单。还没确定你要调整哪一项，暂时没有改动。"
 
 
+async def batch_request(binding, body, steps, app, *, rate_job=None, chosen=None):
+    uid = binding["uid"]
+    with db() as con:
+        brain.stale(con, binding)
+        if rate_job:
+            plans = [(None, weixin_agent.Plan(chosen.row, quote=weixin_quote.intent(chosen.command)))]
+            error = ""
+        else:
+            plans, error = brain.prepare_plans(con, binding, steps)
+        if error:
+            return brain.save_batch(con, binding, body.mid, [], error)
+        work = [(step, plan, *order_state(con, plan.row)) for step, plan in plans]
+    jobs, replies = [], []
+    for step, plan, draft, state, previous in work:
+        row = plan.row
+        if plan.quote == "ask" and not re.search(r"\d", step.text.replace(step.tool.target.customer, "")):
+            reply = brain.propose(jobs, row, "单价", None, "")
+        elif plan.quote:
+            quote = await weixin_quote.prepare(plan.quote, previous, draft, review_order, app, task_source(uid, row["id"]))
+            reply = brain.propose(jobs, row, "报价", quote.offer, quote.reply) if quote.offer else quote.reply
+        elif plan.drawing:
+            report = await run_in_threadpool(review_order, draft)
+            if report.required:
+                reply = report.required
+            elif plan.drawing == "sheet":
+                reply = brain.propose(jobs, row, "线稿", None, "可按这份图纸生成线稿。")
+            else:
+                effect = await weixin_effect.prepare(plan.drawing, state, report.form, app)
+                reply = (brain.propose(jobs, row, "出图", effect.offer, effect.reply) if effect.offer else
+                         "已有可用结果，请切换到这单查看效果图。" if effect.image else effect.reply)
+        elif plan.view:
+            reply = summary(draft)
+        else:
+            _, reply, _ = await advance(body, draft, {"fields": [], "questions": [], "lookup": step.lookup})
+        replies.append(weixin_orders.label(row) + "\n" + reply)
+    check_user(uid)
+    with db() as con:
+        if rate_job and jobs:
+            brain.claim(con, binding["generation"], rate_job, int(time.time()))
+        for (step, plan, *_), reply in zip(work, replies):
+            brain.remember(con, binding["generation"], plan.row["id"], step.text if step else chosen.command,
+                           reply.partition("回复「")[0])
+        return brain.save_batch(con, binding, body.mid, jobs, "\n\n".join(replies))
+
+
 @router.post("/message", dependencies=[Depends(gateway)])
 async def receive(body: Message, request: Request):
     started = time.monotonic()
@@ -692,6 +759,15 @@ async def receive(body: Message, request: Request):
             receipt = con.execute("SELECT reply FROM receipts WHERE generation=? AND mid=?", (generation, body.mid)).fetchone()
             if receipt:
                 return {"reply": receipt["reply"]}
+            utterance = body.text
+            job, chosen, notice = brain.pending_action(con, binding, body)
+            if not body.images and body.text == "清空对话记忆":
+                con.execute("DELETE FROM agent_turns WHERE generation=?", (generation,))
+                notice = "已清空本次绑定的短期对话记忆，订单、报价和待办不变。"
+            if notice:
+                con.execute("UPDATE bindings SET revision=revision+1 WHERE generation=?", (generation,))
+                con.execute("INSERT INTO receipts VALUES (?,?,?,?)", (generation, body.mid, int(time.time()), notice))
+                return {"reply": notice}
             active = con.execute("SELECT * FROM drafts WHERE generation=? AND active=1", (generation,)).fetchone()
             paired = con.execute("SELECT * FROM paired_renders WHERE generation=?", (generation,)).fetchone()
             approving_pair = paired and not body.images and body.text.strip("。！! ") in {"确认生成效果图", "确认渲染"}
@@ -716,8 +792,22 @@ async def receive(body: Message, request: Request):
             direct = re.fullmatch(r"(?:问问?|咨询)?\s*AI\s*[:：]\s*(.*)", body.text, re.I | re.S)
             if direct and (body.images or not direct[1]):
                 return {"reply": "只读咨询只接收本条文字。请在“AI：”后写下问题，不附带图片。"}
-            mixed = not direct and not body.images and weixin_agent.paired_request(body.text)
-            model_first = bool(direct or mixed)
+            # Identity, explicit confirmations, stable navigation and pending uploads stay local.
+            # Everything else goes to the model before any keyword-based business dispatch.
+            control = (menu or direct or job or resume or body.images or not body.text
+                       or body.text.strip("。！! ") in {"新单", "查看草稿", "最近订单", "查看参考图", "参考图进度", "按图录入",
+                                                     "确认", "取消", "不用了", "先不生成", "查看报价单", "查看效果图"}
+                       or re.match(r"^(?:新单|开新单|另开一单|新订单)[\s:：,，、]|^(?:切换到|ERP\s*#|#|同步到\s*ERP)", body.text, re.I)
+                       or re.fullmatch(r"(?:最近订单|最近草稿|ERP绘图任务|ERP任务|绘图任务)(?:第?\d{1,4}页?)?",
+                                       compact_request(body.text), re.I)
+                       or re.match(r"^(?:参考图|(?:造型)?要求)\s*[:：]", body.text)
+                       or drawing_request(body.text) in {"confirm", "cancel"}
+                       or weixin_quote.intent(body.text, True) in {"confirm", "cancel"} and len(body.text) <= 7)
+            if brain.enabled() and active and not control:
+                control = weixin_quote.follow_up(con, active["id"], order_state(con, active)[2], body.text)
+            agent_turn = brain.enabled() and not control
+            mixed = not agent_turn and not direct and not body.images and not job and weixin_agent.paired_request(body.text)
+            model_first = bool(direct or mixed or agent_turn)
             specified = not model_first and not body.images and weixin_quote_edit.specified_hint(body.text)
             if specified:
                 body.text = re.sub(r"^(?:\[语音(?:消息|转文字)?\]|【语音(?:消息|转文字)?】|语音转文字[:：])\s*[:：]?\s*", "", body.text)
@@ -731,14 +821,14 @@ async def receive(body: Message, request: Request):
                 progress = (staged.summary() + "\n已收齐，请核对上一条出图确认。"
                             if staged.ready and staged.mode != "unassigned" else staged.waiting())
                 return {"reply": weixin_orders.label(active) + "\n" + progress}
-            if not body.images and re.fullmatch(
+            if not model_first and not body.images and re.fullmatch(
                     r"(?:你|您)?(?:能|可以)?(?:理解|明白|听懂|懂|知道)(?:了)?(?:我的?意思|我说的|我想要什么)?(?:了)?(?:吗|没|了吗|没有)",
                     compact_request(body.text)):
                 _, state, quote = order_state(con, active)
                 return {"reply": recap(active, state, pending, quote)}
             # Select the active order before accepting reference photos. Never infer a different
             # customer from the filenames or the design note.
-            design_request, target = weixin_design.reference_request(body.text, len(body.images))
+            design_request, target = (None, "") if model_first else weixin_design.reference_request(body.text, len(body.images))
             if (not design_request and (body.images or (pending and pending["image"]))
                     and compact_request(body.text) in {"门扇", "门扇款式", "门板", "门框", "门套", "拉手", "纹理", "圆盘", "花枝", "线条"}):
                 part = compact_request(body.text).removesuffix("款式")
@@ -747,7 +837,11 @@ async def receive(body: Message, request: Request):
                          weixin_quote_edit.likely(body.text, active and weixin_quote.previous_for(
                              con, active, json.loads(active["content"]))))
             design_message = bool(design_request or re.match(r"^(?:请|帮我)?(?:按|用)?(?:这单|本单)?参考图\s*[:：]", body.text))
-            if approving_pair:
+            if job:
+                sample_mode, selection = "", chosen
+                design_message, edit_hint, specified = False, False, False
+                design_row, pending = None, None
+            elif approving_pair:
                 row = con.execute("SELECT * FROM drafts WHERE uid=? AND generation=? AND id=?",
                                   (uid, generation, paired["target_id"])).fetchone()
                 if not row:
@@ -781,6 +875,18 @@ async def receive(body: Message, request: Request):
             else:
                 current = active
             draft, state, previous_quote = order_state(con, current)
+            if job and job["kind"] == "出图":
+                if state and state["offer"] and state["expires"] > time.time():
+                    return {"reply": "这单另有出图要求待确认，请先核对或取消单独的出图请求。"}
+                state = dict(state) if state else {"display": "preview", "task_id": "", "back_id": "", "started": 0}
+                state.update(offer=json.loads(job["payload"]), expires=job["expires"])
+            if job and job["kind"] == "报价":
+                if previous_quote and not previous_quote["quote_id"] and previous_quote["expires"] > time.time():
+                    return {"reply": "这单另有报价待确认，请先核对或取消单独的试算。"}
+                price = json.loads(job["payload"])
+                previous_quote = {"request_key": ("erp:" if draft.get("erpVersion") else "") + price["key"],
+                                  "expires": job["expires"], "quote_id": None, "needs_edit": 0,
+                                  "payload": json.dumps(price["payload"]), "summary": ""}
             row_reply = None
             if active and not selection and not body.images and not model_first:
                 row_reply = weixin_quote.follow_up(con, active["id"], previous_quote, body.text)
@@ -791,6 +897,10 @@ async def receive(body: Message, request: Request):
                 state = dict(state) if state else {"display": "preview", "task_id": "", "back_id": "", "started": 0}
                 state.update(offer=paired["offer"], expires=paired["expires"])
             history = weixin_agent.recent(con, uid, generation)
+            scope = "consult" if direct else (active["id"] if active else "")
+            turns = brain.history(con, generation, scope) if agent_turn or direct else []
+        if job and job["kind"] == "单价":
+            return await batch_request(binding, body, [], request.app.state, rate_job=job, chosen=chosen)
         new = body.text == "新单" and not body.images
         # An explicit new order must never send the previous customer's context to the model.
         inline = re.fullmatch(r"(?:新单|开新单|另开一单|新订单)[\s:：,，、]+(.+)", body.text, re.S)
@@ -838,7 +948,7 @@ async def receive(body: Message, request: Request):
             body.images = ["data:image/jpeg;base64," + base64.b64encode(pending["image"]).decode("ascii")]
             body.text = ""
         drawing = sample_mode or drawing_request(body.text, draft)
-        if (not design and not navigation_reply and same_order and not sample_mode and drawing in {"front","back","effect"}
+        if (not model_first and not design and not navigation_reply and same_order and not sample_mode and drawing in {"front","back","effect"}
                 and (body.images or (not state and pending and pending["image"]))):
             design, drawing, navigation_reply = await run_in_threadpool(
                 weixin_design.collect, body.text, body.images, None, drawing, offer,
@@ -893,7 +1003,7 @@ async def receive(body: Message, request: Request):
         tool_action = ""
         chat = bool(direct)
         if direct:
-            navigation_reply = await weixin_chat(direct[1])
+            navigation_reply = await weixin_chat(direct[1], turns)
         second = None
         second_effect = None
         if not (menu or new or publish or view or drawing or quote_action or navigation_reply):
@@ -911,15 +1021,33 @@ async def receive(body: Message, request: Request):
                     "confirm", "edit", "view", "effect", "front", "back", "both"})
                 render = {**(render or {}), "previousMode": state["display"], "followingImage": following}
             quote_context = None
-            if previous_quote and not inline and not body.images:
+            if previous_quote and not inline and not body.images and not agent_turn:
                 quote_context = await run_in_threadpool(weixin_quote.context, previous_quote)
             caption = bool(same_order and body.images and re.search(
                 r"参考|照着|照这|就按|仿照|造型|风格|样子|渲染|效果图|出图|款式", body.text)
                 and not re.search(r"录入|新单|订单资料|尺寸|门宽|门高|报价", body.text))
             if caption:
                 render = {"mode": last_mode, "attached": len(body.images)}
-            result = await understand(body.model_copy(update={"images":[]}) if caption else body, draft,
-                                      () if inline or body.images else history, render, quote_context)
+            if agent_turn:
+                if design_row:
+                    staged = weixin_design.Design(**json.loads(design_row["payload"]))
+                    render = {**(render or {}), "attached": len(staged.images), "parts": staged.parts}
+                if current and weixin_agent.mentioned_customers(body.text) - {weixin_agent.fields(current).get("dhdw")}:
+                    turns, render = [], None
+                    context_draft = empty_draft()
+                else:
+                    context_draft = draft
+                result = await brain.decide(
+                    db, binding, body, turns,
+                    lambda context: understand(body, context_draft, history, render, agent=context),
+                    has_quote=bool(previous_quote and context_draft is draft))
+                if "steps" in result:
+                    return await batch_request(binding, body, result["steps"], request.app.state)
+                if (context_draft is not draft and result["fields"] and not independent_order(body, result)):
+                    result = brain.clarify("这条提到了另一位客户。要查那一单，还是另开一单？")
+            else:
+                result = await understand(body.model_copy(update={"images":[]}) if caption else body, draft,
+                                          () if inline or body.images else history, render, quote_context)
             if not body.images and not inline and not unresolved and not mixed and not specified:
                 result = weixin_agent.image_followup(result, body.text, render)
             # Older models sometimes return a current-order drawing/lookup despite an explicit customer.
@@ -941,6 +1069,7 @@ async def receive(body: Message, request: Request):
                 design, drawing, navigation_reply = await run_in_threadpool(weixin_design.stage, body.images)
             elif "tool" in result and not inline and (not body.images or caption):
                 with db() as con:
+                    brain.stale(con, binding)
                     plan = weixin_agent.plan(con, uid, generation, body.text, result, FIELDS,
                                              unresolved=bool(unresolved), render=render)
                     chat = plan.chat
@@ -956,6 +1085,13 @@ async def receive(body: Message, request: Request):
                 navigation_reply, drawing, quote_action, view = plan.reply, plan.drawing, plan.quote, plan.view
                 if caption and plan.row and plan.drawing and not sample_mode:
                     plan = plan._replace(design=weixin_design.Design(["自动匹配"] * len(body.images), plan.drawing, body.text[:500]))
+                if (agent_turn and plan.row and current["active"] and plan.drawing in {"effect", "front", "back"}
+                        and not sample_mode and not plan.design):
+                    if design_row:
+                        design, drawing, navigation_reply = await run_in_threadpool(
+                            weixin_design.collect, body.text, [], design_row["payload"], plan.drawing, offer)
+                    elif pending and pending["image"] and not offer:
+                        plan = plan._replace(design=weixin_design.Design(["自动匹配"], plan.drawing, body.text[:500]))
                 if plan.design:
                     design, drawing, navigation_reply = await run_in_threadpool(
                         weixin_design.collect, body.text, body.images, design_row["payload"] if design_row and current["active"] else None,
@@ -1001,7 +1137,7 @@ async def receive(body: Message, request: Request):
                     drawing, edit_text = "edit", offer.split(":", 2)[2]
         elif same_order and sample_mode:
             tone = weixin_effect.offer_tone(offer)
-        activate = current is not None and not current["active"]
+        activate = current is not None and not current["active"] and not job
         sample = None
         wait_for_sample = False
         if sample_mode and not navigation_reply:
@@ -1057,7 +1193,7 @@ async def receive(body: Message, request: Request):
                         reply += "\n要两项都做，请先完成报价，再确认出图。直接确认出图会切单并放弃未保存的试算。"
         elif menu:
             reply = (MENU + f"\n\n已绑定 ERP 账号：{account}\n接单指令：查询绑定、新单、查看草稿、生成线稿、生成效果图、查看效果图"
-                     "\n只读咨询：AI：拉丝铜配什么拉手？只向对话模型发送冒号后的文字。"
+                     "\n只读咨询：AI：拉丝铜配什么拉手？咨询和订单对话分开。发“清空对话记忆”清除短期记忆。"
                      "\n跨单：给张三报价每平1500，再给李四出效果图。"
                      "\n出图：发参考图后说“按这张图生成效果图”，也可以先说用途再发图。"
                      "\n改图示例：修改效果图：铜色再深一点"
@@ -1133,18 +1269,22 @@ async def receive(body: Message, request: Request):
                                   (generation, binding["revision"]))
             if not changed.rowcount:
                 raise HTTPException(409, "绑定或草稿已变化，请重试")
-            if chat:
+            if job:
+                brain.claim(con, generation, job, now)
+            if chat or (agent_turn and navigation_reply and not tool_action):
+                if chat:
+                    brain.remember(con, generation, scope, direct[1] if direct else utterance, reply)
                 con.execute("INSERT INTO receipts VALUES (?,?,?,?)", (generation, body.mid, now, reply))
                 return {"reply": reply}
-            if active and not (quote and quote.row_options):
+            if active and not job and not (quote and quote.row_options):
                 con.execute("DELETE FROM quote_questions WHERE draft_id=?", (active["id"],))
             if second_effect and second_effect.offer:
                 con.execute("INSERT OR REPLACE INTO paired_renders VALUES (?,?,?,?,?,?)", (
                     generation, current["id"], second[0]["id"], second[1]["turn"], second_effect.offer, now + 300))
-            elif paired and (not quote or activate or quote_action == "cancel" or second):
+            elif not job and paired and (not quote or activate or quote_action == "cancel" or second):
                 con.execute("DELETE FROM paired_renders WHERE generation=?", (generation,))
             # One follow-up can resolve a name, never approve a price or replay another binding's request.
-            if not (view and not activate and not selection):
+            if not job and not (view and not activate and not selection):
                 con.execute("DELETE FROM quote_choices WHERE generation=?", (generation,))
             if specified and navigation_reply and selection and not selection.row and selection.command:
                 offer_parts = weixin_quote_edit.specified_quote(selection.command)
@@ -1195,7 +1335,7 @@ async def receive(body: Message, request: Request):
                     con.execute("UPDATE drafts SET content=? WHERE id=?", (json.dumps(draft), draft_id))
                 if quote.quote_id:
                     sheet_headers["X-Door-Quote"] = str(quote.quote_id)
-            elif draft_id and previous_quote:
+            elif draft_id and previous_quote and not job:
                 # Confirmation belongs to one draft revision and one action, never a prior render offer.
                 if data or not previous_quote["quote_id"]:
                     con.execute("DELETE FROM quote_offers WHERE draft_id=?", (draft_id,))
@@ -1215,12 +1355,12 @@ async def receive(body: Message, request: Request):
                 if effect.jobs and body.auto_delivery:
                     ticket = secrets.token_hex(16)
                     sides = weixin_effect.SIDES[display]
-                    con.execute("INSERT OR REPLACE INTO deliveries VALUES (?,?,?,?,?,?)", (
+                    con.execute("INSERT OR REPLACE INTO deliveries VALUES (?,?,?,?,?,?,?)", (
                         ticket, draft_id, display, ids["front"] if "front" in sides else "",
-                        ids["back"] if "back" in sides else "", now + 1800))
+                        ids["back"] if "back" in sides else "", now + 1800, int(bool(job))))
                 elif effect.image:
                     con.execute("DELETE FROM deliveries WHERE draft_id=? AND display=?", (draft_id, display))
-            elif state and state["offer"]:
+            elif state and state["offer"] and not job:
                 con.execute("UPDATE effects SET offer='', expires=0 WHERE draft_id=?", (draft_id,))
             if effect and effect.reply == weixin_effect.PENDING and con.execute(
                 "SELECT 1 FROM deliveries WHERE draft_id=? AND display=?", (draft_id, state["display"])
@@ -1254,6 +1394,8 @@ async def receive(body: Message, request: Request):
                 reply += "\n" + drawing_status(data or draft)
             elif view and current and not draft["question"]:
                 reply += "\n旧草稿尚未同步。核对后可发“同步到ERP”。"
+            if not menu and not new and not job and not second and (data or drawing or quote or view or tool_action):
+                brain.remember(con, generation, draft_id or "", utterance, reply)
             if not menu and sheet is None and needs_entry(con, generation, now):
                 reply = f"西州 ERP（发“菜单”查看快捷入口）\n{ERP_HOME}\n\n" + reply
             if draft_id and not (data or draft).get("erpVersion") and (view or menu or (data and not data["question"])):
@@ -1269,9 +1411,9 @@ async def receive(body: Message, request: Request):
         with db() as con:
             if not con.execute(
                 "SELECT 1 FROM bindings b JOIN drafts d ON d.generation=b.generation "
-                "JOIN effects e ON e.draft_id=d.id WHERE b.generation=? AND d.active=1 AND d.id=? "
+                "JOIN effects e ON e.draft_id=d.id WHERE b.generation=? AND (d.active=1 OR ?=1) AND d.id=? "
                 "AND e.task_id=? AND e.back_id=? AND e.display=?",
-                (generation, draft_id, ids["front"], ids["back"], effect.mode),
+                (generation, int(bool(job)), draft_id, ids["front"], ids["back"], effect.mode),
             ).fetchone():
                 raise HTTPException(409, "绑定或当前订单已变化，未发送旧订单图片。")
         reply, sheet = result.reply, result.image

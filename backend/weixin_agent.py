@@ -287,6 +287,9 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
     except ValidationError:
         return Plan(reply=UNCLEAR)
     name, target = tool.name, tool.target
+    if (name == "clarify" and tool.answer.strip().endswith(("?", "？")) and len(tool.answer) <= 140
+            and not re.search(r"https?://|确认|已|[0-9]\s*元|验证码|绑定码|密码|密钥", tool.answer, re.I)):
+        return Plan(reply=tool.answer.strip(), chat=True)
     if (name == "clarify" and render and render.get("previousMode") and not unresolved
             and target == Reference() and not tool.other and not re.search(r"报价|单价|线稿|查单", text)
             and (re.search("这张|刚才那张|效果图|渲染图", text)
@@ -329,7 +332,7 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
                        "WHERE d.uid=? AND d.generation=? ORDER BY f.rowid DESC, d.updated DESC",
                        (uid, generation)).fetchall()
     shared = name in {"open", "lookup", "sheet", "front", "back", "both", "effect",
-                      "price", "quote_items", "quote_info", "quote_image"}
+                      "price", "quote_items", "quote_info", "quote_image", "quote_edit"}
     names = mentioned_customers(text, rows)
     active_name = next((fields(r).get("dhdw") for r in rows if r["active"]), None)
     if active_name in names and len(names) > 1 and re.search(

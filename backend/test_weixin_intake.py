@@ -2,6 +2,7 @@
 import base64
 import io
 import json
+import re
 import sqlite3
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -38,6 +39,9 @@ def setup(tmp_path, monkeypatch):
     monkeypatch.setattr(wx, "DATABASE", tmp_path / "drafts.db")
     monkeypatch.setattr(wx.weixin_tasks, "TASKS_DB_FILE", tasks.file_path)
     monkeypatch.setenv("WEIXIN_INTAKE_TOKEN", TOKEN)
+    # Existing command-dispatch cases are the fallback contract. The dialogue cases below
+    # use the production default, including the configured model and real ERP tool handlers.
+    monkeypatch.setenv("WEIXIN_AGENT_MODE", "legacy")
     monkeypatch.setattr(wx.user_db, "load_all_users", lambda: {"A": {"role": "录入员", "name": "测试销售"}, "B": {"role": "绘图员"}})
     monkeypatch.setattr(door_intake.ai_config_db, "get", lambda: dict(baseUrl="https://example.invalid", apiKey="test", model="mock"))
     model = AsyncMock()
@@ -500,7 +504,8 @@ def test_edit_uses_previous_result_once_and_preserves_order(preview):
     ("把中间做得更通透，四周保持原样", {"tool": {"name": "edit"}}),
     ("中间的装饰再收敛一些", {"drawing": "edit"}),
 ])
-def test_visual_followup_after_delivery_reuses_order_image(preview, setup, text, decision):
+@pytest.mark.parametrize("agent_mode", [False, True])
+def test_visual_followup_after_delivery_reuses_order_image(preview, setup, text, decision, agent_mode, monkeypatch):
     import main
     send, render, line, model = preview
     before = main.task_db.load_all_tasks()
@@ -508,6 +513,8 @@ def test_visual_followup_after_delivery_reuses_order_image(preview, setup, text,
     ticket = send("confirm", "确认", auto_delivery=True).json()["delivery"]
     assert send("delivered", "", delivery=ticket).content == b"composite"
     first = render.call_args.args[0]
+    if agent_mode:
+        monkeypatch.delenv("WEIXIN_AGENT_MODE")
     payload = {"fields": {}, "questions": [], **decision}
     model.return_value = {"choices": [{"message": {"content": json.dumps(payload)}}]}
     reply = send("request", text).json()["reply"]
@@ -652,6 +659,231 @@ def test_history_scoped_to_binding_and_stale_forms_cannot_be_quoted(preview, quo
 def tool_reply(model, name, **args):
     payload = {"fields": {}, "questions": [], "tool": {"name": name, **args}}
     model.return_value = {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+
+def decision(**values):
+    return {"choices": [{"message": {"content": json.dumps({"fields": {}, **values})}}]}
+
+
+def dialogue_context(model):
+    payload = model.call_args.kwargs["json"]["messages"][1]["content"]
+    return json.loads(json.loads(payload)["context"])
+
+
+def test_brain_turn_memory_is_bounded_private_and_clearable(preview, setup, monkeypatch):
+    send, render, _, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    tool_reply(model, "chat", answer="门板用乱纹铜，五金保持原样。")
+    for n in range(6):
+        assert "乱纹铜" in send(f"m{n}", f"第{n}版怎么配？").json()["reply"]
+    context = dialogue_context(model)
+    turns = context["agent"]["turns"]
+    assert len(turns) == 4 and "第1版" in turns[0]["question"] and "五金" in turns[-1]["answer"]
+    assert not context["history"] and "base64" not in str(context)
+    assert model.await_count == 6
+    bind_colleague(setup, monkeypatch)
+    send("ask-b", "接着说", peer="b")
+    assert dialogue_context(model)["agent"]["turns"] == [] and "杭州" not in str(dialogue_context(model))
+    send("read", "AI：哪部分要改？")
+    assert len(model.call_args.kwargs["json"]["messages"]) == 2
+    send("second-read", "AI：继续呢？")
+    messages = model.call_args.kwargs["json"]["messages"]
+    assert len(messages) == 4 and "哪部分" in messages[1]["content"] and "杭州" not in str(messages)
+    assert "清空" in send("forget", "清空对话记忆").json()["reply"]
+    send("next", "你还记得吗？")
+    assert not dialogue_context(model)["agent"]["turns"]
+    render.assert_not_called()
+
+
+def test_brain_model_reads_then_decides_without_sending_directory(preview, setup, quotes, monkeypatch):
+    send, render, _, model = preview
+    web_drawing(setup)
+    web_drawing(setup, "无关客户甲")
+    monkeypatch.setattr(effect.render_db, "list_assets", Mock(return_value=[
+        {"name": "乱纹铜", "category": "纹理", "src": "private-path", "remark": "secret"}]))
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    target = {"customer": "台州林虹"}
+    model.reset_mock()
+    model.side_effect = [
+        decision(inspect=[{"kind": "order", "keys": ["dh"], "target": target}, {"kind": "assets", "q": "乱纹"}]),
+        decision(tool={"name": "lookup", "target": target}, lookup=["dh"]),
+    ]
+    text = "台州林虹那扇要做乱纹，先告诉我它有多高？"
+    reply = send("lookup", text).json()["reply"]
+    assert "2980" in reply and "台州林虹" in reply
+    context = dialogue_context(model)
+    info = context["agent"]["observations"]
+    assert info[0]["values"] == {"dh": "2980"} and info[1]["matches"] == [["乱纹铜", "纹理"]]
+    assert not any(k in str(context) for k in ("无关客户甲", "私人备注", "raw-only", "private-path", "secret"))
+    assert send("lookup", text).json()["reply"] == reply and model.await_count == 2
+    assert not quotes.get_all()
+    render.assert_not_called()
+
+
+def batch_response():
+    return decision(steps=[
+        {"text": "给台州林虹每平1500报价", "tool": {"name": "price", "unitPrice": 1500, "target": {"customer": "台州林虹"}}},
+        {"text": "再给钱国军出效果图", "tool": {"name": "effect", "target": {"customer": "钱国军"}}},
+        {"text": "杭州张老板要线稿", "tool": {"name": "sheet", "target": {"customer": "杭州张老板"}}},
+    ])
+
+
+BATCH_TEXT = "给台州林虹每平1500报价，再给钱国军出效果图，杭州张老板要线稿"
+
+
+def test_brain_batch_independent_confirmations_reversed_and_retries(preview, setup, quotes, monkeypatch):
+    send, render, side, model = preview
+    pricing_task = web_drawing(setup)
+    web_drawing(setup, "钱国军", 2200)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    model.return_value = batch_response()
+    reply = send("plan", BATCH_TEXT).json()["reply"]
+    assert "8046 元" in reply and "2200" in reply and "线稿" in reply, reply
+    price, art, sheet = re.findall(r"「([^」]+ \d{6})」", reply)
+    assert send("plan", BATCH_TEXT).json()["reply"] == reply
+    assert "分别" in send("bare", "确认").json()["reply"]
+    assert "单独发送" in send("quoted", art, quoted=True).json()["reply"]
+    assert not quotes.get_all() and not render.called
+    assert send("art", art).content.startswith(b"\xff\xd8")
+    assert side.call_args.args[0]["dhdw"] == "钱国军"
+    send("art", art)
+    assert "失效" in send("art-again", art).json()["reply"]
+    render.assert_called_once()
+    assert send("save", price).headers["x-door-quote"] == "1"
+    assert quotes.get_by_id(1)["doorGroups"][0]["taskId"] == pricing_task["id"]
+    assert send("sheet", sheet).content == b"jpg"
+    assert setup[0].app.state.render_weixin_sheet.call_args.args[0]["dhdw"] == "杭州张老板"
+    assert "杭州张老板" in send("original", "查看草稿").json()["reply"]
+    model.assert_awaited_once()
+
+
+def test_brain_batch_never_crosses_binding_or_deleted_order(preview, setup, quotes, monkeypatch):
+    import main
+    send, render, _, model = preview
+    web_drawing(setup)
+    art_task = web_drawing(setup, "钱国军", 2200)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.return_value = batch_response()
+    reply = send("batch", BATCH_TEXT).json()["reply"]
+    price, art, _ = re.findall(r"「([^」]+ \d{6})」", reply)
+    main.delete_task(art_task["id"], setup[1])
+    assert "失效" in send("stale", art).json()["reply"]
+    bind_colleague(setup, monkeypatch)
+    assert "失效" in send("other", price, peer="b").json()["reply"]
+    assert "已取消" in send("cancel", "取消批量").json()["reply"]
+    assert "失效" in send("after", price).json()["reply"]
+    assert not render.called and not quotes.get_all()
+
+
+def test_brain_batch_missing_price_keeps_target_and_existing_offer(preview, setup, quotes, monkeypatch):
+    send, render, _, model = preview
+    task = web_drawing(setup)
+    web_drawing(setup, "钱国军", 2200)
+    assert "4320 元" in send("standalone", "单价1000/平方").json()["reply"]
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    model.return_value = decision(steps=[
+        {"text": "给台州林虹报价", "tool": {"name": "price", "target": {"customer": "台州林虹"}}},
+        {"text": "钱国军要效果图", "tool": {"name": "effect", "target": {"customer": "钱国军"}}},
+    ])
+    reply = send("group", "给台州林虹报价，钱国军要效果图").json()["reply"]
+    assert "补单价" in reply and "确认生成效果图" in reply, reply
+    preview_b = send("rate-b", "1500元/平").json()["reply"]
+    assert "8046 元" in preview_b and "台州林虹" in preview_b, preview_b
+    price = re.search("确认报价 [0-9]{6}", preview_b)[0]
+    assert "分别" in send("unsafe", "确认报价").json()["reply"] and not quotes.get_all()
+    assert send("save-b", price).headers["x-door-quote"] == "1"
+    assert quotes.get_by_id(1)["doorGroups"][0]["taskId"] == task["id"]
+    assert "已取消" in send("stop", "取消批量").json()["reply"]
+    assert send("save-a", "确认报价").headers["x-door-quote"] == "2"
+    assert quotes.get_by_id(2)["customerName"] == "杭州张老板"
+    model.assert_awaited_once()
+    render.assert_not_called()
+
+
+def test_brain_quote_reads_rows_and_resolves_only_missing_detail(numbered_quote, quotes, monkeypatch):
+    send, model = numbered_quote
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.side_effect = [
+        decision(inspect=[{"kind": "quote"}]),
+        decision(tool={"name": "quote_edit", "edits": [
+            {"op": "remove", "target": "04拉手"}, {"op": "set", "target": "06", "price": 1680, "unit": "套"}]}),
+    ]
+    reply = send("edit", "04拉手去掉 06价格改为1680/套").json()["reply"]
+    assert "没有找到 06" in reply and "04 拉手" in reply and "1680 元/套" in reply, reply
+    rows = dialogue_context(model)["agent"]["observations"][0]["rows"]
+    assert rows[-1][1] == "拉手" and len(rows) == 4
+    assert "还未核对" in send("too-soon", "确认报价").json()["reply"]
+    assert "8840 元" in send("resolve", "是第3项").json()["reply"]
+    assert not quotes.get_all() and model.await_count == 2
+
+
+def test_brain_staged_images_use_metadata_only_and_need_user_confirmation(preview, monkeypatch):
+    send, render, _, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    assert "收到 2 张" in send("images", "", images=[sample_image(), sample_image()]).json()["reply"]
+    tool_reply(model, "effect")
+    reply = send("design", "成品就按刚才那两张来").json()["reply"]
+    assert "2.自动匹配" in reply and "确认" in reply, reply
+    assert dialogue_context(model)["render"]["attached"] == 2
+    assert "base64" not in str(model.call_args.kwargs["json"])
+    assert not render.called
+    send("approve", "确认")
+    assert len(render.call_args.args[0].all_references) == 2
+    model.assert_awaited_once()
+
+
+def test_brain_explicit_navigation_and_reference_collection_stay_local(preview, monkeypatch):
+    send, render, _, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    assert "杭州张老板" in send("tasks", "ERP绘图任务").json()["reply"]
+    assert "杭州张老板" in send("drafts", "最近草稿").json()["reply"]
+    send("page", "最近订单2")
+    reply = send("refs", "参考图：门扇、圆盘、门套").json()["reply"]
+    assert "0/3" in reply and "门扇" in reply, reply
+    model.assert_not_awaited()
+    render.assert_not_called()
+
+
+def test_brain_switch_and_read_only_after_web_deletion(preview, setup, quotes, monkeypatch):
+    import main
+    send, render, _, model = preview
+    task = web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "chat", answer="这版选竖向拉丝。")
+    send("consult", "喜欢细纹")
+    tool_reply(model, "price", target={"customer": "台州林虹"}, unitPrice=1500)
+    assert "8046 元" in send("change", "给台州林虹报价每平1500").json()["reply"]
+    assert "细纹" not in str(dialogue_context(model)) and "杭州" not in str(dialogue_context(model))
+    tool_reply(model, "chat", answer="我会先核对规格。")
+    send("now", "接下来呢")
+    assert "台州林虹" in str(dialogue_context(model)) and "杭州" not in str(dialogue_context(model))
+    main.delete_task(task["id"], setup[1])
+    send("after", "刚才那单呢")
+    assert "台州林虹" not in str(dialogue_context(model))
+    assert not quotes.get_all() and not render.called
+
+
+def test_brain_rejects_untrusted_actions_and_repeated_reads(preview, setup, quotes, monkeypatch):
+    send, render, _, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    model.return_value = decision(inspect=[{"kind": "order", "keys": ["dh"]}])
+    reply = send("loop", "想听听你的想法").json()["reply"]
+    assert model.await_count == 2 and "未执行" in reply
+    model.return_value = batch_response()
+    assert "未执行" in send("forged", "没让你报价").json()["reply"]
+    tool_reply(model, "confirm")
+    send("bad", "你看着办")
+    model.side_effect = TimeoutError()
+    assert "超时" in send("error", "帮我报个价").json()["reply"]
+    with wx.db() as con:
+        assert not con.execute("SELECT * FROM agent_jobs").fetchall()
+    assert not render.called and not quotes.get_all()
 
 
 def test_agent_switch_reprice_recall_and_count(preview, quotes, setup):

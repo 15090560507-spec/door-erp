@@ -350,8 +350,11 @@ def commit(con, draft_id, previous, action, result, now, app, source):
         except (ValueError, OSError):
             logging.getLogger(__name__).exception("Weixin quote save failed")
             return Result("保存未完成，请核对 ERP 中的任务和报价历史。若图纸已在网页修改，请用网页报价。")
-        con.execute("UPDATE quote_offers SET quote_id=?, saved_at=? WHERE draft_id=?",
-                    (saved["id"], saved["updatedAt"], draft_id))
+        # Numbered batch approvals carry their own snapshot instead of a current-draft offer.
+        con.execute("INSERT OR REPLACE INTO quote_offers "
+                    "(draft_id,request_key,expires,payload,summary,quote_id,saved_at) VALUES (?,?,?,?,?,?,?)",
+                    (draft_id, previous["request_key"], previous["expires"], previous["payload"],
+                     previous["summary"], saved["id"], saved["updatedAt"]))
         con.execute("INSERT OR IGNORE INTO quote_log SELECT ?, id, json_extract(content,'$.turn'), ?, ? "
                     "FROM drafts WHERE id=?", (previous["request_key"], saved["id"], saved["updatedAt"], draft_id))
         result.reply = f"报价单 {saved['id']} 已保存。可发“查看报价单”取回图片。"
