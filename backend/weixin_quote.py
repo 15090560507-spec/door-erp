@@ -18,7 +18,7 @@ from starlette.concurrency import run_in_threadpool
 from quote_models import QuoteCreate
 from quote_routes import accessory_db, quote_db
 from quote_template_renderer import render_quote_template_artifacts
-from weixin_quote_edit import Edit, Revision, NeedDetail, HINT, apply_changes, check
+from weixin_quote_edit import Edit, Revision, SpecifiedQuote, NeedDetail, HINT, apply_changes, check
 
 RULES = Path(__file__).with_name("weixin_quote.cjs")
 UNIT = r"(?:平方米|平方|平米|m2|[平方](?!板|开|移|管|格|钢|柱|形|面|门))"
@@ -120,6 +120,10 @@ def context(previous):
 def preview(app, form, task_id, price, previous=None):
     update = {}
     quote = None
+    specified = isinstance(price, SpecifiedQuote)
+    if specified:
+        update["billableItems"] = price.items
+        price = price.rate
     if isinstance(price, Revision) or (previous and (previous["quote_id"] or previous["expires"] > time.time())):
         quote = snapshot(previous)
         group, = quote["doorGroups"]
@@ -139,7 +143,8 @@ def preview(app, form, task_id, price, previous=None):
         "has_outer", "has_outer_portal", "has_outer_portal2", "has_outer_landscape"
     ))):
         metrics = app.weixin_trim_metrics(form)
-    request = {"form": form, "accessories": [] if quote else accessory_db.get_all(), "metrics": metrics, "price": price, **update}
+    request = {"form": form, "accessories": [] if quote or specified else accessory_db.get_all(),
+               "metrics": metrics, "price": price, **update}
     raw = subprocess.run(["node", str(RULES)], input=json.dumps(request), capture_output=True,
                          encoding="utf8", check=True, timeout=10)
     calculated = json.loads(raw.stdout)
@@ -148,7 +153,8 @@ def preview(app, form, task_id, price, previous=None):
     quote = QuoteCreate(customerName=form["dhdw"], projectName=form.get("gdmc", ""),
                         quoteDate=datetime.now(timezone(timedelta(hours=8))).date().isoformat(),
                         noticeText=quote["noticeText"] if quote else calculated["notice"], doorGroups=[group]).model_dump()
-    calculated["revised"] = bool(update)
+    calculated["revised"] = "edited" in update
+    calculated["specified"] = specified
     return Result(format_preview(form, quote, calculated), {"payload": quote, "key": secrets.token_hex(16)})
 
 
@@ -178,6 +184,9 @@ def format_preview(form, quote, calculated):
         "",
         "【单樘明细】",
     ])
+    if calculated.get("specified"):
+        lines.append("只报门体和下列配件，每行配件按一套合计，不另收其他费用。" if len(group["items"]) > 1
+                     else "只计门体，不另收其他费用。")
     for index, (row, detail) in enumerate(zip(group["items"], calculated["lines"], strict=True), 1):
         unit = "㎡" if row["unit"] in {"m2", "m²", "㎡"} else row["unit"]
         name = ("门体（门框面积）" if group["pricingMode"] == "framePlusTrim" else "门体（外围面积）") if row is door else row["productName"]
@@ -243,6 +252,8 @@ def saved_result(saved, action):
 
 
 async def prepare(action, previous, draft, review, app, source):
+    if isinstance(action, SpecifiedQuote) and action.question:
+        return Result(action.question + "\n尚未生成新报价，原报价未改动。")
     if action == "cancel":
         return Result("已取消待确认的报价，未新增报价单。")
     if not draft:
@@ -312,7 +323,7 @@ def commit(con, draft_id, previous, action, result, now, app, source):
                     "FROM drafts WHERE id=?", (previous["request_key"], saved["id"], saved["updatedAt"], draft_id))
         result.reply = f"报价单 {saved['id']} 已保存。可发“查看报价单”取回图片。"
         result.quote_id = saved["id"]
-    elif isinstance(action, Revision):
+    elif isinstance(action, (Revision, SpecifiedQuote)):
         # Keep the editable snapshot, but do not let a subsequent 'confirm' approve stale amounts.
         con.execute("UPDATE quote_offers SET needs_edit=1 WHERE draft_id=? AND quote_id IS NULL", (draft_id,))
     elif action not in {"view", "confirm", "info"}:

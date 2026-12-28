@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 import weixin_orders
 import weixin_quote
+import weixin_quote_edit
 import weixin_design
 
 
@@ -27,6 +28,10 @@ quote_count 统计本人微信保存的报价份数，target.day 指统计日，
 quote_info 问以前报多少钱、单价或合计；quote_image 取已保存的报价图片；price 重新按每平单价试算，
 单价用 unitPrice 数字，只能抄本轮明示的每平价格，没说就省略，不能把尺寸当单价；
 紧接价格查询或报价的“那按1200呢”是当前单 price，unitPrice 为 1200。单独数字不要推测为报价。
+quote_items 只计列明的门体和配件，可首次报价或重报。“其余不报”只排除其它费用，不是取消整单。
+只输出 target 和 itemNames，按原文摘录每套配件的完整名称，组合价只列一项，不输出数字或计算结果。
+例如“上一单门体每平1500，拉手和指纹锁合计2000一套，其他不需要报价”用
+{"name":"quote_items","target":{"previous":true},"itemNames":["拉手和指纹锁"]}。不同单价分别列名。不能省略配件或编造名称。
 quote_edit 修改当前或指定订单的报价明细，绝不能用 price 代替配件单价，也不改生产参数。
 context.quote.rows 是当前报价的 [行号,品名,单位,指定数量,单价]，只能帮助理解，所有修改值必须来自本轮文字。
 tool.edits 是修改列表。target 原样摘录本轮项目简称或“第2项”，不要替用户猜行号；每项仅填对应字段。
@@ -68,7 +73,7 @@ class Reference(BaseModel):
 class Tool(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     name: Literal["orders", "open", "lookup", "compare", "quote_count", "quote_info", "quote_image",
-                  "price", "quote_edit", "sheet", "effect", "front", "back", "both", "view", "resize", "darken", "lighten", "clarify"]
+                  "price", "quote_edit", "quote_items", "sheet", "effect", "front", "back", "both", "view", "resize", "darken", "lighten", "clarify"]
     target: Reference = Field(default_factory=Reference)
     other: Reference | None = None
     unitPrice: float | None = Field(default=None, gt=0, le=9999999.99, allow_inf_nan=False)
@@ -76,6 +81,7 @@ class Tool(BaseModel):
     delta: int | None = Field(default=None, ge=-99999, le=99999)
     colorSample: bool = False
     edits: list[weixin_quote.Edit] = Field(default_factory=list, max_length=12)
+    itemNames: list[str] = Field(default_factory=list, max_length=12)
     referenceParts: list[str] = Field(default_factory=list, max_length=8)
 
 
@@ -83,7 +89,7 @@ class Plan(NamedTuple):
     row: sqlite3.Row | None = None
     reply: str = ""
     drawing: str = ""
-    quote: str | float | weixin_quote.Revision | None = None
+    quote: str | float | weixin_quote.Revision | weixin_quote.SpecifiedQuote | None = None
     view: bool = False
     change: dict | None = None
     design: weixin_design.Design | None = None
@@ -184,6 +190,7 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False):
             or (tool.colorSample and name not in {"effect", "front", "back", "both"})
             or (tool.referenceParts and (tool.colorSample or name not in {"effect", "front", "back"}))
             or (tool.edits and name != "quote_edit")
+            or (tool.itemNames and name != "quote_items")
             or result.get("orderIntent") in ("new", "clarify")
             or (tool.other and name != "compare") or (tool.unitPrice is not None and name != "price")
             or ((tool.axis or tool.delta is not None) and name != "resize")):
@@ -233,6 +240,17 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False):
         return resize(tool, text, row, labels)
     if name == "quote_edit":
         return Plan(row, quote=weixin_quote.Revision(text, tool.edits))
+    if name == "quote_items":
+        # Strip only verified references, keeping every number and negation for validation.
+        value = text
+        for token in (target.customer, target.door, target.day):
+            if token:
+                value = value.replace(token, "", 1)
+        if target.previous:
+            value = re.sub(r"上(?:一)?(?:个客户|张订单|份订单|单)|刚才那单", "", value, count=1)
+        value = re.sub(r"^(?:请|麻烦)?(?:帮我)?(?:给|为|把)?(?:刚才|之前)?(?:那|这)?(?:个|张|份)?(?:订单|单子|单)?的?[,，:： ]*", "", value)
+        action = weixin_quote_edit.specified_quote(value, names=tool.itemNames)
+        return Plan(row, quote=action or weixin_quote.SpecifiedQuote(question=weixin_quote_edit.ITEM_QUESTION))
     if NEGATION.search(text):
         return Plan(reply=UNCLEAR)
     if tool.referenceParts:

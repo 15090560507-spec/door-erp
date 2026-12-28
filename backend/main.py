@@ -297,6 +297,7 @@ def _task_matches_query(task: Dict, query: str) -> bool:
     params = task.get("params") or {}
     haystack = " ".join(str(value) for value in (
         task.get("customer"), task.get("project"), task.get("date"), task.get("id"), task.get("door_type"),
+        task.get("weixin_account"),
         params.get("dhdw"), params.get("gdmc"), params.get("ddh"), params.get("order_title"),
     ) if value)
     return text in haystack.lower()
@@ -1302,19 +1303,22 @@ def reset_password(uid: str, req: ResetPasswordRequest, current_user: Dict = Dep
 @app.get("/api/tasks", response_model=TaskListResponse)
 def list_tasks(date: Optional[str] = Query(None, description="按日期筛选 YYYY.MM.DD"),
                status: Optional[str] = Query(None, description="按状态筛选"),
-               q: Optional[str] = Query(None, description="搜索关键词：客户/项目/订单号/编号"),
+               q: Optional[str] = Query(None, description="搜索关键词：客户/项目/订单号/编号/微信接单人"),
                limit: int = Query(50, ge=1, le=200, description="每页条数"),
                offset: int = Query(0, ge=0, description="偏移量"),
                compact: bool = False,
                current_user: Dict = Depends(get_current_user)):
     """获取任务列表，支持按日期/状态筛选 + 关键词搜索 + 分页（不返回 Base64 图片数据以优化性能）"""
     all_tasks = task_db.load_all_tasks()
+    accounts = weixin_intake.legacy_task_accounts(all_tasks)
     filtered = []
     counts = dict.fromkeys(("待绘制", "待初审", "待终审", "待修改", "已通过"), 0)
     status_set = set(s.strip() for s in status.split(",")) if status else None
     normalized_date = normalize_task_date(date)
     for t in all_tasks:
         t = dict(t)
+        if t["id"] in accounts:
+            t["weixin_account"] = accounts[t["id"]]
         t.update(_task_summary_from_params(t.get("params") or {}))
         if normalized_date and normalize_task_date(t.get("date")) != normalized_date:
             continue
@@ -1400,6 +1404,8 @@ def get_task(task_id: str, current_user: Dict = Depends(get_current_user)):
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
     task = dict(task)
+    if account := weixin_intake.legacy_task_accounts([task]).get(task_id):
+        task["weixin_account"] = account
     task.update(_task_summary_from_params(task.get("params") or {}))
     return task
 
@@ -1489,6 +1495,7 @@ def _build_history(old_params: Dict, new_params: Dict, user_name: str) -> Dict:
 
 def _sync_weixin_task(form, source, task_id, account, *, explicit_date=True):
     task = _new_drawing_task(TaskCreateRequest(params=form))
+    task["weixin_account"] = account
     return task_db.save_weixin_task(task, source, task_id,
                                     lambda old, new: _build_history(old, new, "微信接单 · " + account),
                                     explicit_date=explicit_date)

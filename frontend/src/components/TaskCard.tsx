@@ -73,8 +73,12 @@ export default function TaskCard({
         <div className="flex flex-wrap items-center gap-2 text-[12px] text-[#8E8E93] mt-1.5">
           <span className="bg-[#F2F2F7] px-2 py-0.5 rounded font-medium">{productType}</span>
           {productSize && <span>{productSize}</span>}
-          {task.from_weixin && <span className="inline-flex items-center gap-1 whitespace-nowrap text-emerald-700">
-            <MessageCircle size={13}/>微信接单 · {task.id}
+          {task.from_weixin && <span
+            title={['微信接单', task.weixin_account, '任务 ' + task.id].filter(Boolean).join(' · ')}
+            className="inline-flex max-w-full items-center gap-1 text-emerald-700"
+          >
+            <MessageCircle size={13} className="shrink-0" />
+            <span className="truncate">微信接单 · {task.weixin_account || task.id}</span>
           </span>}
           <span className="ml-auto">{task.date}</span>
         </div>

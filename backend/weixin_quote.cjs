@@ -7,7 +7,7 @@ const {
   DEFAULT_QUOTE_NOTICE_TEXT,
 } = require("./dist/quoteTypes.js");
 
-const { form, accessories, metrics, price, savedGroup, edited, basis, before } = JSON.parse(readFileSync(0, "utf8"));
+const { form, accessories, metrics, price, savedGroup, edited, basis, before, billableItems } = JSON.parse(readFileSync(0, "utf8"));
 if (savedGroup) {
   const total = quoteGroupTotal(savedGroup);
   if (!Number.isSafeInteger(total) || total <= 0) throw Error("Invalid saved quote total");
@@ -37,6 +37,10 @@ if (!edited || basis) {
   } else if (price !== before.items.find(r=>r.pricingRole === "mainDoor").unitPrice) {
     group.items = linkExtraTrimPrices(group.items, group.extraTrimFactor);
   }
+}
+if (billableItems) {
+  // Keep the ERP-calculated door geometry (including any reviewed overrides), not auto-priced extras.
+  group.items = [group.items.find(row => row.pricingRole === "mainDoor"), ...billableItems];
 }
 const lines = group.items.map(item => {
   const qty = quoteItemQuantityText(item);

@@ -332,6 +332,7 @@ class TaskResponse(BaseModel):
     """任务响应"""
     id: str
     from_weixin: bool = False
+    weixin_account: str = ""
     date: str
     created_at: Optional[str] = None
     approved_at: Optional[str] = None

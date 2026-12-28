@@ -64,13 +64,14 @@ def label(row):
     return f"#{row['id'][:8]} " + " · ".join(str(s) for s in details if s) + ("（当前）" if row["active"] else "")
 
 
-def select(con, uid, generation, text):
+def select(con, uid, generation, text, *, specified=False):
     # Keep prices intact: never turn separate numbers or a comma into a new unit price.
     compact = re.sub(r"\s+", "", text).strip("。！!？?.")
     recent = re.fullmatch(r"(?:查看)?(?:最近订单|历史订单|订单列表|草稿列表|最近草稿)(\d{1,4})?", compact)
     switch = re.fullmatch(r"(?:切换到|切换至|切换|切到|选单|选择)(.+)", compact)
     code = re.fullmatch(r"#([0-9a-fA-F]{8})(.*)", compact)
-    action = ACTION.search(compact)
+    action = (re.search(r"报价|单价|报个价|(?:只|仅)(?:需要)?[报算计]|门体|整门|主门|每平|\d+(?:\.\d+)?元?(?:每|/|一)?(?:平|㎡)", compact)
+              if specified else ACTION.search(compact))
     if not (recent or switch or code or action) or compact.startswith(("新单", "另开一单", "新订单", "开新单")):
         return None
 
@@ -90,6 +91,10 @@ def select(con, uid, generation, text):
         target = re.sub(r"^(?:麻烦|请)?(?:帮我|给我|给|把|为)?(?:" + VERB + r")?(?:之前输入的|之前的)?", "", prefix)
         target = re.sub(r"(?:订货单|订单)$", "", target)
         target = re.sub(VERB + r"$", "", target)
+        if specified:
+            target = re.sub(r"^(?:给|为)", "", target)
+            target = re.sub(r"(?<=.)(?:这|那)(?:一)?(?:张单子?|份订单|个订单|单)的?$", "", target)
+            target = target.removesuffix("的")
         command = compact[action.start():]
         if action[0] in ("效果图", "渲染图"):
             side = re.search(r"(?:带上?|附带|带有)?(?:正反面|正面|反面|背面|双面)?$", target)[0]
@@ -129,7 +134,16 @@ def select(con, uid, generation, text):
                 keys.update({name + kind, name + "的" + kind})
         if target in keys:
             matches.append(row)
+    if specified and not matches and not code and len(target) >= 2:
+        matches = [row for row in rows if any(f["key"] == "dhdw" and str(f["value"]).endswith(target)
+                                              for f in json.loads(row["content"])["fields"])]
     if not matches:
+        if specified:
+            current = next((row for row in rows if row["active"]), None)
+            hint = "\n当前是 " + label(current) if current else ""
+            relative = re.search("上一|刚才|之前|前面|昨天|今天|前天|那个|那单|这份|这个|上一?单", target)
+            return Selection(command=command, reply=f"未找到“{target}”对应的订单，尚未报价。{hint}",
+                             unresolved=not code and bool(relative))
         # Leave ordinary requests such as “重新生成线稿图” and field edits to intake.
         if not (switch or code or "的" in target or re.search(VERB, prefix)
                 or action[0] in {"报价", "单价", "报个价", "订单图"}):
@@ -138,6 +152,8 @@ def select(con, uid, generation, text):
                          unresolved=not (switch or code))
     if len(matches) > 1:
         lines = ["找到多份订单，请核对客户和门型，未切换："] + [label(row) for row in matches[:PAGE_SIZE]]
+        if specified:
+            return Selection(command=command, reply="\n".join(lines))
         lines.append(f"请指定编号，例如：#{matches[0]['id'][:8]} {command}")
         return Selection(reply="\n".join(lines))
     if re.fullmatch(r"报价单?(?:的?图(?:片)?)?", command):

@@ -29,6 +29,80 @@ class NeedDetail(ValueError):
     pass
 
 
+@dataclass(eq=False)
+class SpecifiedQuote:
+    """An explicit list replaces billable extras, not the production order."""
+    rate: float = 0
+    items: tuple = ()
+    question: str = ""
+
+
+OTHERS = re.compile(r"(?:其他|其它|其余|别的|剩下)(?:的)?(?:项目|配件|费用|明细)?(?:一律|都|就|全部)?"
+                    r"(?:不需要|不用|不要|不再|不必|无需|不|别)(?:再|单独|另外)?(?:报价|计价|收费|收钱|计算|报|算|计)(?:了)?")
+ONLY = re.compile(r"(?:只|仅)(?:需要)?(?:报价|计算|收取|报|算|计)(?:以下|这几项|这两项)?")
+SQM = r"(?:平方米|平米|平方|平|m2)"
+AMOUNT = r"([0-9]{1,7}(?:\.[0-9]{1,2})?)"
+PRICE_WORD = r"(?:的?单价|的?价格|报价)?(?:改成|改为|调整为|按|算|收|为|是|:)?"
+DOOR_RATE = re.compile(
+    rf"(?:门体|整门|主门|门价|门板|门)?{PRICE_WORD}(?:每{SQM}{PRICE_WORD}[¥￥]?{AMOUNT}元?|"
+    rf"[¥￥]?{AMOUNT}元?(?:/|每|一)?{SQM})")
+SET_RATE = re.compile(
+    rf"(?<![\d.])(?:一起|打包|组合|合起来|合并)?(?:合计|总共|一共|共)?{PRICE_WORD}"
+    rf"(?:(?:每套|一套){PRICE_WORD}[¥￥]?{AMOUNT}元?|[¥￥]?{AMOUNT}元?(?:/|每|一)套)$")
+ITEM_QUESTION = "门体每平方米多少钱？配件是合计一套还是分别计价？可说“门体每平1500，拉手和锁合计2000元一套，其他不报”。"
+
+
+def quote_text(text):
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text)).replace("M2", "m2").strip("。,!;.")
+
+
+def specified_hint(text):
+    value = quote_text(text)
+    return bool(len(value) <= 600 and (OTHERS.search(value) or ONLY.search(value))
+                and re.search(r"\d", value) and re.search(r"单价|每平|元/平|\d元?(?:每|/|一)?" + SQM, value)
+                and not re.search(r"新单|新订单|效果图|线稿|取消报价|确认报价", value))
+
+
+def specified_quote(text, *, names=None):
+    """Match complete clauses, including spoken units. AI may identify names, never prices."""
+    value = quote_text(text)
+    if not specified_hint(value):
+        return None
+    value = ONLY.sub("", OTHERS.sub("", value)).strip(",;:。")
+    if re.search(r"分别|各自|各按|各算|各收|各每|每样|各\d", value):
+        return SpecifiedQuote(question="配件是合计一套，还是分别计价？分别计价请逐项写，例如“拉手每套800，锁每套1200，其他不报”，并带上门体单价。")
+    if BAD.search(value) or re.search(r"不|别|无须|是否|先别|差价|折扣|优惠|门框面积|分开算|另算|含税|总价", value):
+        return SpecifiedQuote(question="还没试算。请核对本次需要计价的项目、单价和单位。")
+    value = re.sub(r"^(?:请|麻烦)?(?:帮我|给我|给|为)?(?:这单|本单|当前订单|这个单子)?的?"
+                   r"(?:生成|出|做)?(?:报价单(?!价)|报价|报个价)?[,;:]?", "", value)
+    rate, items = None, []
+    # A missing pause after the square-metre rate is common in speech transcripts.
+    first = DOOR_RATE.match(value)
+    if first and first.end() < len(value) and value[first.end()] not in ",;。":
+        value = value[:first.end()] + "," + value[first.end():]
+    for part in filter(None, re.split(r"[,;。]+", value)):
+        door = DOOR_RATE.fullmatch(part)
+        if door and rate is None:
+            rate = float(door[1] or door[2])
+            continue
+        fee = SET_RATE.search(part)
+        if not fee:
+            return None
+        label = re.sub(r"^(?:另外|再加|加上|另加|再把|把|和)", "", part[:fee.start()]).rstrip("的")
+        # Never shorten a bundle to its last component, even if the model suggests it.
+        if names is not None and (len(names) <= len(items) or label != names[len(items)]):
+            return None
+        if (not re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9、+（）()]{1,80}", label)
+                or re.search(r"报价|门体|单价|每平|一套|[两二三四五六七八九0-9]套|\d元|\d{4}|客户|订单|老板|先生|女士|每樘|[+]$", label)
+                or any(item["productName"] == label for item in items)):
+            return None
+        items.append(dict(productName=label, quantity=1, unit="套", unitPrice=float(fee[1] or fee[2]),
+                          pricingRole="", category="配件"))
+    if not rate or len(items) > 12 or (names is not None and len(names) != len(items)):
+        return None
+    return SpecifiedQuote(rate, tuple(items))
+
+
 HINT = "可说“第2项单价改为100，数量改为2套”“加安装费200元”“去掉第3项”“计价尺寸改为1800×2300”或“按门框面积，门套另算每平500”。"
 NUM = r"\d+(?:\.\d+)?"
 CHANGE = r"(?:改成|改为|调至|调到|改到|调整为|换成|设为|按|算|改|为|是|:)?"

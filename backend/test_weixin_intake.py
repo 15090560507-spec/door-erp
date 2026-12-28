@@ -276,12 +276,13 @@ def test_legacy_draft_print_visible_in_drawing_list_and_overview(setup, monkeypa
     sheet = send("print", "生成线稿")
     assert sheet.content.startswith(b"\xff\xd8")
     task_id = sheet.headers["x-door-task"]
-    for query in (task_id, "测试客户"):
+    for query in (task_id, "测试客户", "测试销售"):
         page = erp.get("/api/tasks", params={"status": "待绘制,待修改", "compact": True, "q": query}).json()
         assert page["total"] == page["status_counts"]["待绘制"] == 1
         task, = page["tasks"]
         assert task["id"] == task_id and task["from_weixin"] and task["size"] == "870 x 2120 (门框)"
         assert task["door_type"] == "单门" and "weixin_source" not in task
+        assert task["weixin_account"] == "测试销售（A）"
     # Lost SQLite commit after the task was already saved: retry via the same draft.
     with wx.db() as con:
         con.execute("UPDATE drafts SET content=? WHERE id=?", (json.dumps(original), item["id"]))
@@ -293,6 +294,24 @@ def test_legacy_draft_print_visible_in_drawing_list_and_overview(setup, monkeypa
     assert client.get(PATH + "/drafts").json()["items"][0]["taskId"] == task_id
     client.delete(PATH + "/drafts/" + item["id"])
     assert erp.get("/api/tasks/" + task_id).json()["params"]["ys"] == "3号色"
+    assert erp.get("/api/tasks/" + task_id).json()["weixin_account"] == "测试销售（A）"
+
+
+def test_old_weixin_task_account_requires_matching_link(preview, setup, monkeypatch):
+    import main
+    client, user, _, send = setup
+    task_id = send("sheet", "生成线稿").headers["x-door-task"]
+    task = dict(main.task_db.get_task(task_id))
+    task.pop("weixin_account")
+    monkeypatch.setattr(main.task_db, "load_all_tasks", lambda: [task])
+    monkeypatch.setattr(main.task_db, "get_task", lambda _: task)
+    monkeypatch.setitem(main.app.dependency_overrides, auth.get_current_user, lambda: user)
+    erp = TestClient(main.app)
+    result = erp.get("/api/tasks?compact=true").json()["tasks"][0]
+    assert result["weixin_account"] == "测试销售（A）" and "weixin_source" not in result
+    assert erp.get("/api/tasks/" + task_id).json()["weixin_account"] == "测试销售（A）"
+    task["weixin_source"] = "unrelated"
+    assert not erp.get("/api/tasks/" + task_id).json()["weixin_account"]
 
 
 def test_failed_or_stale_sheet_and_effect_do_not_create_task(preview, setup):
@@ -342,6 +361,7 @@ def test_manual_import_shares_link_and_rejects_other_users_or_stale_forms(previe
         main.create_task(req.model_copy(update={"weixin": req.weixin.model_copy(update={"turn": 1})}), user)
     assert error.value.status_code == 409
     saved = main.create_task(req, user)
+    assert saved["weixin_account"] == "测试销售（A）"
     assert send("sheet", "生成线稿").headers["x-door-task"] == saved["id"]
     with pytest.raises(HTTPException) as error:
         main.create_task(req, user)
@@ -697,6 +717,105 @@ def test_quote_preview_labels_different_styles_and_project(preview, quotes):
     assert "正反面款式" not in info
     assert "尚未保存" in info and "5 分钟内" in info and "“取消”" in info
     assert not quotes.get_all()
+
+
+BUNDLE = "报价单价按1500每平，铝胶滑盖拉手和安智杰指纹锁按2000元一套，其他的不需要报价。"
+
+
+def test_wx_bundle_named_voice_after_drawing_and_switch(preview, quotes, monkeypatch):
+    send, render, _, model = preview
+    text = "台州林虹，对开门1800×2980，右外开，3号色"
+    answer(model, text, dhdw="台州林虹", door_type="对开门", dw=1800, dh=2980, sl="1", product_name="不锈钢镀铜门",
+           sel_kx="右开", sel_nk="外开", has_outer=False, has_inner=False, mshd=80, ys="3号色",
+           zmks="平板", fmks="平板", zmls="标配", fmls="标配", st_val="标准锁体",
+           sel_hys="三维可调合页", fingerprint_lock="无")
+    assert "必填项已齐" in send("lin", "新单：" + text).json()["reply"]
+    task_id = send("line", "生成线稿").headers["x-door-task"]
+    monkeypatch.setattr(pricing.accessory_db, "get_all", lambda: [
+        {"id": 1, "name": "三维可调合页 对开", "unit": "套", "unitPrice": 80, "category": "合页"}])
+    model.reset_mock()
+    info = send("bundle", "台州林虹的" + BUNDLE).json()["reply"]
+    assert "台州林虹" in info and "10046 元" in info and "确认报价" in info, info
+    assert "铝胶滑盖拉手和安智杰指纹锁" in info and "1 套 × 2000 元/套" in info and "合页" not in info
+    assert not quotes.get_all()
+    assert send("save-bundle", "确认报价").headers["x-door-quote"] == "1"
+    group, = quotes.get_by_id(1)["doorGroups"]
+    assert group["taskId"] == task_id and [r["unitPrice"] for r in group["items"]] == [1500, 2000]
+    send("other", "切换到杭州张老板")
+    again = send("changed", "给台州林虹" + BUNDLE.replace("2000", "1800")).json()["reply"]
+    assert "台州林虹" in again and "9846 元" in again and "杭州" not in again
+    assert "9746 元" in send("reprice", "第2项单价改为1700元").json()["reply"]
+    assert len(quotes.get_all()) == 1
+    model.assert_not_awaited()
+    render.assert_not_called()
+
+
+def test_wx_bundle_ambiguous_customer_and_price(preview, quotes):
+    send, _, _, model = preview
+    add_single_door(send, model, "台州林虹")
+    add_single_door(send, model, "台州林虹", width=900)
+    reply = send("ambiguous", "台州林虹的" + BUNDLE).json()["reply"]
+    assert "多份" in reply and "870" in reply and "900" in reply
+    assert "#编号 试算" in reply
+    target = next(line.split()[0] for line in reply.splitlines() if "870×2120" in line)
+    assert "870 × 2120" in send("choose", target + " 试算").json()["reply"]
+    unknown = send("unknown", "苏州李女士的" + BUNDLE).json()["reply"]
+    assert "未找到" in unknown and "按当前单试算" in unknown and "2000 元/套" in unknown
+    assert "5000 元" in send("current", "按当前单试算").json()["reply"]
+    assert "没有可继续" in send("repeat-choice", "按当前单试算").json()["reply"]
+    send("pending", "单价1200元/平")
+    unclear = send("unclear", BUNDLE.replace("按2000", "分别按2000")).json()["reply"]
+    assert "分别" in unclear and "合计" in unclear
+    assert "未核对" in send("stale", "确认报价").json()["reply"]
+    assert not quotes.get_all()
+
+
+def test_wx_bundle_voice_prefix_separate_rows_and_scope(preview, quotes):
+    send, _, _, model = preview
+    model.reset_mock()
+    reply = send("rates", "[语音] 请帮我给张老板这单，门体每平方米1500元，拉手每套800，指纹锁1200元/套，其余都不报。").json()["reply"]
+    assert "报价合计：8480 元" in reply and "02　拉手" in reply and "03　指纹锁" in reply, reply
+    assert send("save", "确认报价").content == b"quote-jpeg"
+    assert [r["unitPrice"] for r in quotes.get_by_id(1)["doorGroups"][0]["items"]] == [1500, 800, 1200]
+    door_only = send("just", "只报门体1500元/㎡").json()["reply"]
+    assert "6480 元" in door_only and "拉手" not in door_only and "指纹锁" not in door_only
+    model.assert_not_awaited()
+
+
+def test_wx_bundle_no_replay_after_switch_expiry_or_confirmation(preview, quotes):
+    send, _, _, model = preview
+    add_single_door(send, model)
+    for step in ("switch", "expire", "confirm"):
+        assert "未找到" in send("miss-"+step, "错名字的" + BUNDLE).json()["reply"]
+        if step == "switch":
+            send("switch", "切换到杭州张老板")
+        elif step == "expire":
+            with wx.db() as con:
+                con.execute("UPDATE quote_choices SET expires=0")
+        else:
+            assert "没有有效" in send("confirm", "确认报价").json()["reply"]
+        assert "没有可继续" in send("again-"+step, "按当前单试算").json()["reply"]
+    assert not quotes.get_all()
+
+
+def test_wx_bundle_ai_resolves_previous_without_inventing_prices(preview, quotes):
+    send, _, _, model = preview
+    add_single_door(send, model)
+    model.reset_mock()
+    tool_reply(model, "quote_items", target={"previous": True}, itemNames=["铝胶滑盖拉手和安智杰指纹锁"])
+    info = send("ai", "上一单的" + BUNDLE).json()["reply"]
+    model.assert_awaited_once()
+    assert "杭州张老板" in info and "8480 元" in info, info
+    tool_reply(model, "quote_items", target={"previous": True}, itemNames=["指纹锁"])
+    wrong = send("bad", "上一单的" + BUNDLE).json()["reply"]
+    assert "确认报价" not in wrong and "原报价未改动" in wrong
+    assert not quotes.get_all()
+
+
+@pytest.mark.parametrize("value", ["20000000元一套", "2000.005元一套", "2套2000元一套", "2000元一套，另收运费300"])
+def test_wx_bundle_no_partial_amounts(value):
+    parsed = wx.weixin_quote_edit.specified_quote(BUNDLE.replace("2000元一套", value))
+    assert not parsed or parsed.question
 
 
 def test_wx_revision_multiple_edits_follow_up_and_version(preview, quotes, monkeypatch):

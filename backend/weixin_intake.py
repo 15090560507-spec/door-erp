@@ -10,7 +10,7 @@ import secrets
 import sqlite3
 import subprocess
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import NamedTuple
 
@@ -77,6 +77,8 @@ def db():
                     task_id TEXT, started INTEGER);
                 CREATE TABLE IF NOT EXISTS quote_offers (draft_id TEXT PRIMARY KEY, request_key TEXT,
                     expires INTEGER, payload TEXT, summary TEXT, quote_id INTEGER, saved_at TEXT);
+                CREATE TABLE IF NOT EXISTS quote_choices (generation TEXT PRIMARY KEY, command TEXT,
+                    current_id TEXT, expires INTEGER);
                 CREATE TABLE IF NOT EXISTS deliveries (ticket TEXT PRIMARY KEY, draft_id TEXT, display TEXT,
                     task_id TEXT, back_id TEXT, expires INTEGER, UNIQUE(draft_id, display));
                 CREATE TABLE IF NOT EXISTS receipts (generation TEXT, mid TEXT, created INTEGER, reply TEXT,
@@ -99,6 +101,8 @@ def db():
             con.execute("DELETE FROM design_refs WHERE expires<=? OR draft_id NOT IN (SELECT id FROM drafts WHERE active=1)",
                         (int(time.time()),))
             weixin_quote.init_log(con)
+            con.execute("DELETE FROM quote_choices WHERE expires<=? OR generation NOT IN (SELECT generation FROM bindings)",
+                        (int(time.time()),))
             # Keep completed work when switching customers, never an approval or a pending delivery.
             con.execute("DELETE FROM effects WHERE draft_id NOT IN (SELECT id FROM drafts)")
             con.execute("UPDATE effects SET offer='', expires=0 WHERE offer<>'' AND draft_id IN "
@@ -136,6 +140,25 @@ def task_source(uid, draft_id):
     return digest(f"{uid}:{draft_id}")
 
 
+def legacy_task_accounts(tasks):
+    """Resolve old links in one read, without opening an intake write transaction."""
+    missing = {t["id"]: t["weixin_source"] for t in tasks
+               if t.get("from_weixin") and t.get("weixin_source") and not t.get("weixin_account")}
+    if not missing or not DATABASE.is_file():
+        return {}
+    try:
+        with closing(sqlite3.connect(DATABASE.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.5)) as con:
+            rows = con.execute("SELECT id,uid,json_extract(content,'$.taskId') FROM drafts WHERE updated>=?",
+                               (int(time.time()) - RETENTION,)).fetchall()
+    except sqlite3.Error:
+        logging.getLogger(__name__).warning("微信草稿暂不可用，旧任务仅显示编号")
+        return {}
+    owners = {tid: uid for draft_id, uid, tid in rows
+              if tid in missing and missing[tid] == task_source(uid, draft_id)}
+    users = user_db.load_all_users() if owners else {}
+    return {tid: account_label(uid, users.get(uid, {})) for tid, uid in owners.items()}
+
+
 def save_from_web(uid, source, task, tasks):
     # Serialize manual imports with printing, including a form left open in a second tab.
     with db() as con:
@@ -147,6 +170,7 @@ def save_from_web(uid, source, task, tasks):
             raise HTTPException(409, f"这份微信草稿已关联任务 {draft['taskId']}，请打开原任务核对。")
         if draft["turn"] != source.turn:
             raise HTTPException(409, "微信草稿已有新修改，请重新载入核对。")
+        task["weixin_account"] = check_user(uid)
         task_id, warning = tasks.save_weixin_task(task, task_source(uid, source.id), "")
         if warning:
             raise HTTPException(409, f"{warning}（{task_id}）")
@@ -621,8 +645,18 @@ async def receive(body: Message, request: Request):
             receipt = con.execute("SELECT reply FROM receipts WHERE generation=? AND mid=?", (generation, body.mid)).fetchone()
             if receipt:
                 return {"reply": receipt["reply"]}
-            original = body.text
             active = con.execute("SELECT * FROM drafts WHERE generation=? AND active=1", (generation,)).fetchone()
+            resume = not body.images and re.fullmatch(
+                r"(?:就?按当前单|就这单|#([0-9a-fA-F]{8})\s*)试算[。！! ]*", body.text)
+            if resume:
+                choice = con.execute("SELECT * FROM quote_choices WHERE generation=?", (generation,)).fetchone()
+                if not choice or (not resume[1] and (not active or choice["current_id"] != active["id"])):
+                    return {"reply": "没有可继续的试算，或当前订单已变化。请重新发送报价要求。"}
+                body.text = (f"#{resume[1]} " if resume[1] else "") + choice["command"]
+            specified = not body.images and weixin_quote_edit.specified_hint(body.text)
+            if specified:
+                body.text = re.sub(r"^(?:\[语音(?:消息|转文字)?\]|【语音(?:消息|转文字)?】|语音转文字[:：])\s*[:：]?\s*", "", body.text)
+            original = body.text
             pending = active and con.execute("SELECT * FROM swatches WHERE draft_id=?", (active["id"],)).fetchone()
             design_row = active and con.execute("SELECT payload FROM design_refs WHERE draft_id=?", (active["id"],)).fetchone()
             if design_row and not body.images and compact_request(body.text) in {"查看参考图", "参考图进度"}:
@@ -659,9 +693,9 @@ async def receive(body: Message, request: Request):
                 "报价单" in body.text and not re.match(
                     r"^(?:请|麻烦)?(?:帮我|我要|我想|给我)?(?:把|将|改|调整|修改|改一下)?(?:这份|这单|当前|这个|原来的)?的?报价单", body.text)))
             if (not design_message and not sample_mode and not selection and not body.images and not menu
-                    and (not edit_hint or directed_edit)
+                    and (specified or not edit_hint or directed_edit)
                     and drawing_request(body.text) in (None, "check_order")):
-                selection = weixin_orders.select(con, uid, generation, body.text)
+                selection = weixin_orders.select(con, uid, generation, body.text, specified=specified)
             unresolved = selection.reply if selection and selection.unresolved else ""
             navigation_reply = selection.reply if selection and not unresolved else ""
             if selection and selection.row:
@@ -755,7 +789,9 @@ async def receive(body: Message, request: Request):
             view, drawing = False, None
         quote_action = None
         if not design and not inline and not body.images and not navigation_reply and not unresolved and not sample_mode:
-            if edit_hint:
+            if specified:
+                quote_action = weixin_quote_edit.specified_quote(body.text)
+            elif edit_hint:
                 edits = weixin_quote_edit.direct(body.text)
                 if edits or not previous_quote or re.fullmatch(r"(?:请|帮我)?(?:修改|调整|改|改下|改一下)?(?:报价单的?)?单樘明细[。！! ]*", body.text):
                     quote_action = weixin_quote.Revision(body.text, edits)
@@ -788,7 +824,9 @@ async def receive(body: Message, request: Request):
                 render = {"mode": last_mode, "attached": len(body.images)}
             result = await understand(body.model_copy(update={"images":[]}) if caption else body, draft,
                                       () if inline or body.images else history, render, quote_context)
-            if edit_hint and not inline and not unresolved and (not isinstance(result.get("tool"), dict)
+            if specified and (not isinstance(result.get("tool"), dict) or result["tool"].get("name") != "quote_items"):
+                result = {"fields": [], "questions": [], "tool": {"name": "clarify"}}
+            elif not specified and edit_hint and not inline and not unresolved and (not isinstance(result.get("tool"), dict)
                     or result["tool"].get("name") != "quote_edit"):
                 result = {"fields": [], "questions": [], "tool": {"name": "quote_edit"}}
             # Let the model decide intent, but require fresh customer evidence and order details.
@@ -814,7 +852,9 @@ async def receive(body: Message, request: Request):
                         pending["image"] if pending and current["active"] else None)
                     if navigation_reply:
                         navigation_reply = weixin_orders.label(current) + "\n" + navigation_reply
-                if edit_hint and plan.reply == weixin_agent.UNCLEAR and not unresolved and not directed_edit:
+                if specified and not plan.row:
+                    navigation_reply = unresolved or (plan.reply if plan.reply != weixin_agent.UNCLEAR else weixin_quote_edit.ITEM_QUESTION)
+                elif edit_hint and plan.reply == weixin_agent.UNCLEAR and not unresolved and not directed_edit:
                     navigation_reply = ""
                     quote_action = weixin_quote.Revision(body.text, [])
                 if plan.change:
@@ -903,6 +943,7 @@ async def receive(body: Message, request: Request):
                      "\n改图示例：修改效果图：铜色再深一点"
                      "\n切单：最近订单、切换到客户名。可直接发“生成客户名的报价单，单价1500”。"
                      "\n报价示例：给这单报价，单价1000元/平方。核对后发“确认报价”，取图发“查看报价单”。"
+                     "\n指定明细：门体每平1500，拉手和锁合计2000元一套，其他不报。"
                      "\n改报价：第2项单价改为100，数量改为2套。也可发“修改单樘明细”查看可改项目。"
                      "\n\n效果图订单：\n生成正面效果图订单\n生成反面效果图订单\n生成正面、反面效果图订单")
         elif new:
@@ -958,6 +999,22 @@ async def receive(body: Message, request: Request):
                                   (generation, binding["revision"]))
             if not changed.rowcount:
                 raise HTTPException(409, "绑定或草稿已变化，请重试")
+            # One follow-up can resolve a name, never approve a price or replay another binding's request.
+            con.execute("DELETE FROM quote_choices WHERE generation=?", (generation,))
+            if specified and navigation_reply and selection and not selection.row and selection.command:
+                offer_parts = weixin_quote_edit.specified_quote(selection.command)
+                if offer_parts and not offer_parts.question:
+                    current_id = active["id"] if active and active["id"][:8] in navigation_reply else ""
+                    con.execute("INSERT INTO quote_choices VALUES (?,?,?,?)",
+                                (generation, selection.command, current_id, now + 300))
+                    rates = [f"门体 {offer_parts.rate:.9g} 元/㎡"] + [
+                        f"{item['productName']} {item['unitPrice']:.9g} 元/套" for item in offer_parts.items]
+                    reply += "\n仅计：" + "，".join(rates) + "。\n5 分钟内回复“#编号 试算”"
+                    if current_id:
+                        reply += "，或回复“按当前单试算”"
+                    reply += "。"
+                else:
+                    reply += "\n" + weixin_quote_edit.ITEM_QUESTION
             # A sample belongs to one short-lived approval on this customer's draft.
             if active and pending:
                 con.execute("DELETE FROM swatches WHERE draft_id=?", (active["id"],))
