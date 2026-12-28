@@ -574,7 +574,9 @@ def test_history_scoped_to_binding_and_stale_forms_cannot_be_quoted(preview, quo
     wx.unbind(user)
     send("rebind", client.post(PATH + "/code").json()["command"])
     assert "杭州张老板" not in send("recent", "最近订单").json()["reply"]
-    assert "未找到" in send("other", "查看杭州张老板的报价单").json()["reply"]
+    other = send("other", "查看杭州张老板的报价单")
+    assert "没有可直接取回" in other.json()["reply"] and "x-door-quote" not in other.headers
+    assert "1000 元" not in other.json()["reply"] and "4320 元" not in other.json()["reply"]
     assert len(quotes.get_all()) == 1
 
 
@@ -859,15 +861,139 @@ def test_erp_lookup_ai_customer_and_follow_after_web_edit(preview, setup):
     assert setup[0].app.state.render_weixin_sheet.call_args.args[0]["dh"] == 2500
 
 
+def bind_colleague(setup, monkeypatch):
+    client, user, _, send = setup
+    users = wx.user_db.load_all_users()
+    users["B"] = {"name": "销售乙", "role": "录入员"}
+    monkeypatch.setattr(wx.user_db, "load_all_users", lambda: users)
+    user.update(uid="B", name="销售乙")
+    assert "已绑定" in send("bind-b", client.post(PATH + "/code").json()["command"], peer="b").json()["reply"]
+
+
+def test_colleague_can_only_find_published_order(preview, setup, quotes, monkeypatch):
+    import main
+    send, render, _, model = preview
+    add_single_door(send, model, "台州林虹")
+    bind_colleague(setup, monkeypatch)
+    model.reset_mock()
+    assert "未找到" in send("private", "查看台州林虹的订单", peer="b").json()["reply"]
+    assert "没有当前草稿" in send("empty", "同步到ERP", peer="b").json()["reply"]
+    assert not main.task_db.load_all_tasks()
+    shared = send("share", "同步到 ERP").json()["reply"]
+    task, = main.task_db.load_all_tasks()
+    assert task["id"] in shared and "同事可发" in shared and "已同步" in shared, shared
+    assert "未重复" in send("share-again", "同步到ERP").json()["reply"]
+    info = send("read-b", "查看客户台州林虹的订单信息", peer="b").json()["reply"]
+    assert task["id"] in info and "2120" in info and "?wx=" not in info
+    assert "未重复" in send("share-b", "同步到ERP", peer="b").json()["reply"]
+    assert "3000 元" in send("rate-b", "帮我给台州林虹报价，单价1500元/平", peer="b").json()["reply"]
+    assert not quotes.get_all() and main.task_db.load_all_tasks() == [task]
+    model.assert_not_awaited()
+    render.assert_not_called()
+    setup[0].app.state.render_weixin_sheet.assert_not_called()
+
+
+def test_incomplete_draft_stays_private_on_sync(preview):
+    import main
+    send, _, _, model = preview
+    answer(model, "李老板", dhdw="李老板")
+    send("new", "新单：李老板")
+    reply = send("sync", "同步到ERP").json()["reply"]
+    assert "尚未同步" in reply and "门型" in reply
+    assert not main.task_db.load_all_tasks()
+
+
+def test_colleague_conflicting_partial_draft_requires_selection(preview, setup, quotes, monkeypatch):
+    send, _, _, model = preview
+    task = web_drawing(setup)
+    bind_colleague(setup, monkeypatch)
+    answer(model, "台州林虹，门宽900", dhdw="台州林虹", dw=900)
+    send("partial", "台州林虹，门宽900", peer="b")
+    model.reset_mock()
+    reply = send("ask", "生成台州林虹的报价！", peer="b").json()["reply"]
+    assert "多份" in reply and task["id"] in reply and "900" in reply
+    assert "900" in send("still", "查看草稿", peer="b").json()["reply"]
+    selected = send("choose", f"ERP #{task['id']} 报价 单价1500", peer="b").json()["reply"]
+    assert "8046 元" in selected and "确认报价" in selected, selected
+    assert not quotes.get_all()
+    model.assert_not_awaited()
+
+
+@pytest.mark.parametrize("unfinished", [False, True])
+def test_colleague_quote_by_name_first_message(preview, setup, quotes, monkeypatch, unfinished):
+    import main
+    send, _, _, model = preview
+    add_single_door(send, model, "台州林虹")
+    task_id = send("line-a", "生成线稿").headers["x-door-task"]
+    send("offer-a", "单价1200元/平")
+    assert send("save-a", "确认报价").headers["x-door-quote"] == "1"
+    before = main.task_db.get_task(task_id)
+    bind_colleague(setup, monkeypatch)
+    if unfinished:
+        answer(model, "台州林虹", dhdw="台州林虹")
+        assert "请补充" in send("draft-b", "台州林虹", peer="b").json()["reply"]
+    tool_reply(model, "quote_image", target={"customer": "台州林虹"})
+    model.reset_mock()
+    for mid in ("first", "repeat"):
+        reply = send(mid, "生成台州林虹的报价！", peer="b").json()["reply"]
+        assert "台州林虹" in reply and "870" in reply and "2120" in reply and "每平" in reply, reply
+        assert not any(s in reply for s in ("最近订单", "未找到", "1200 元", "2400 元"))
+    assert "3000 元" in send("rate-b", "1500元/平", peer="b").json()["reply"]
+    assert send("save-b", "确认报价", peer="b").headers["x-door-quote"] == "2"
+    assert send("again-b", "查看台州林虹的报价单", peer="b").headers["x-door-quote"] == "2"
+    assert quotes.get_by_id(2)["doorGroups"][0]["taskId"] == task_id
+    assert main.task_db.get_task(task_id) == before
+    assert len(setup[0].get(PATH + "/drafts").json()["items"]) == int(unfinished)
+    model.assert_not_awaited()
+
+
+@pytest.mark.parametrize("first", ["查看台州林虹的信息", "生成台州林虹的线稿图", "生成台州林虹的效果图"])
+def test_colleague_named_drawing_first_message(preview, setup, monkeypatch, first):
+    import main
+    send, render, _, model = preview
+    add_single_door(send, model, "台州林虹")
+    task_id = send("line-a", "生成线稿").headers["x-door-task"]
+    before = main.task_db.get_task(task_id)
+    bind_colleague(setup, monkeypatch)
+    model.reset_mock()
+    result = send("first", first, peer="b")
+    if "线稿" in first:
+        assert result.headers["x-door-task"] == task_id
+    elif "效果图" in first:
+        assert "台州林虹" in result.json()["reply"] and "确认" in result.json()["reply"]
+        render.assert_not_called()
+        assert send("approve-b", "确认", peer="b").content.startswith(b"\xff\xd8")
+        render.assert_called_once()
+    else:
+        assert task_id in result.json()["reply"] and "2120" in result.json()["reply"]
+    assert "2120" in send("again", "查一下台州林虹的订单", peer="b").json()["reply"]
+    assert not setup[0].get(PATH + "/drafts").json()["items"]
+    assert main.task_db.get_task(task_id) == before
+    model.assert_not_awaited()
+
+
+def test_colleague_quote_ai_and_multiple_drawings(preview, setup, quotes, monkeypatch):
+    send, _, _, model = preview
+    first = web_drawing(setup)
+    bind_colleague(setup, monkeypatch)
+    tool_reply(model, "quote_image", target={"customer": "台州林虹"})
+    reply = send("ai", "台州林虹那份价格表发我一下", peer="b").json()["reply"]
+    assert first["id"] in reply and "每平" in reply, reply
+    setup[1].update(uid="A", name="测试销售")
+    second = web_drawing(setup, width=2000)
+    for mid, text in (("named", "生成台州林虹的报价！"), ("ai-again", "把台州林虹的价格表发给我")):
+        reply = send(mid, text, peer="b").json()["reply"]
+        assert first["id"] in reply and second["id"] in reply and "多份" in reply, reply
+    assert not quotes.get_all()
+
+
 def test_shared_erp_cannot_read_colleague_draft_or_offer(preview, setup, quotes, monkeypatch):
     client, user, _, send = setup
     task_id = send("sheet", "生成线稿").headers["x-door-task"]
     send("price", "单价1200元/平")
     send("save", "确认报价")
     private_id = client.get(PATH + "/drafts").json()["items"][0]["id"]
-    monkeypatch.setattr(wx.user_db, "load_all_users", lambda: {"B":{"name":"销售乙", "role":"录入员"}})
-    user.update(uid="B", name="销售乙")
-    send("bind-b", client.post(PATH + "/code").json()["command"], peer="b")
+    bind_colleague(setup, monkeypatch)
     reply = send("find", "ERP #" + task_id, peer="b").json()["reply"]
     assert "杭州张老板" in reply and private_id not in reply and "2400" in reply
     assert not client.get(PATH + "/drafts").json()["items"]

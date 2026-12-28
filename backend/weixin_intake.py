@@ -1,4 +1,4 @@
-"""Private Weixin drafts. Printing a sheet can create a drawing, never submit it for review."""
+"""Private Weixin drafts. Explicit sync or printing can create a drawing, never submit for review."""
 import asyncio
 import base64
 import hashlib
@@ -368,7 +368,7 @@ def describe(fields):
 def print_hint(draft):
     if draft.get("taskId"):
         return "可发“生成线稿”、“生成正面效果图订单”，或发单价报价。"
-    return "尚未正式提交。发“生成线稿”同步到待绘制，发“生成效果图”看单图，或发“生成正面效果图订单”看整单。"
+    return "尚未正式提交。发“同步到ERP”共享给同事，或发“生成线稿”出图并同步。发“生成效果图”看单图，或发“生成正面效果图订单”看整单。"
 
 
 def summary(draft):
@@ -701,6 +701,8 @@ async def receive(body: Message, request: Request):
             if specified:
                 body.text = re.sub(r"^(?:\[语音(?:消息|转文字)?\]|【语音(?:消息|转文字)?】|语音转文字[:：])\s*[:：]?\s*", "", body.text)
             original = body.text
+            # Only an explicit, standalone message can publish the current private draft.
+            publish = not body.images and bool(re.fullmatch(r"同步到\s*ERP[。！! ]*", body.text, re.I))
             pending = active and con.execute("SELECT * FROM swatches WHERE draft_id=?", (active["id"],)).fetchone()
             design_row = active and con.execute("SELECT payload FROM design_refs WHERE draft_id=?", (active["id"],)).fetchone()
             if design_row and not body.images and compact_request(body.text) in {"查看参考图", "参考图进度"}:
@@ -736,7 +738,7 @@ async def receive(body: Message, request: Request):
             directed_edit = edit_hint and (body.text.startswith("#") or (
                 "报价单" in body.text and not re.match(
                     r"^(?:请|麻烦)?(?:帮我|我要|我想|给我)?(?:把|将|改|调整|修改|改一下)?(?:这份|这单|当前|这个|原来的)?的?报价单", body.text)))
-            if (not design_message and not sample_mode and not selection and not body.images and not menu
+            if (not publish and not design_message and not sample_mode and not selection and not body.images and not menu
                     and (specified or not edit_hint or directed_edit or "ERP" in body.text.upper())
                     and drawing_request(body.text) in (None, "check_order")):
                 selection = weixin_orders.select(con, uid, generation, body.text, specified=specified)
@@ -773,7 +775,7 @@ async def receive(body: Message, request: Request):
             if stored.mode == "unassigned":
                 body.images = ["data:image/jpeg;base64," + image for image in stored.images]
                 body.text = ""
-        elif not navigation_reply and not inline and not menu and (design_message or (design_row and not selection)):
+        elif not publish and not navigation_reply and not inline and not menu and (design_message or (design_row and not selection)):
             same_draft = current and current["active"]
             staged = pending["image"] if same_draft and pending else None
             design, design_action, notice = await run_in_threadpool(
@@ -848,7 +850,7 @@ async def receive(body: Message, request: Request):
         if ask:
             quote_action = None
         tool_action = ""
-        if not (menu or new or view or drawing or quote_action or navigation_reply):
+        if not (menu or new or publish or view or drawing or quote_action or navigation_reply):
             if selection and selection.row and not original.startswith("#"):
                 body.text = original
                 current = active
@@ -986,13 +988,26 @@ async def receive(body: Message, request: Request):
                      "\n出图：发参考图后说“按这张图生成效果图”，也可以先说用途再发图。"
                      "\n改图示例：修改效果图：铜色再深一点"
                      "\n切单：最近订单、切换到客户名。可直接发“生成客户名的报价单，单价1500”。"
-                     "\n共享绘图：ERP任务、ERP 客户名、ERP #任务编号 生成线稿。"
+                     "\n共享绘图：资料填齐后发“同步到ERP”。同事可发“查看客户名的订单”“生成客户名的报价”或“ERP #任务编号 生成线稿”。"
                      "\n报价示例：给这单报价，单价1000元/平方。核对后发“确认报价”，取图发“查看报价单”。"
                      "\n指定明细：门体每平1500，拉手和锁合计2000元一套，其他不报。"
                      "\n改报价：第2项单价改为100，数量改为2套。也可发“修改单樘明细”查看可改项目。"
                      "\n\n效果图订单：\n生成正面效果图订单\n生成反面效果图订单\n生成正面、反面效果图订单")
         elif new:
             reply = "已切换到新单。请发客户、门型和尺寸。"
+        elif publish:
+            if not current:
+                reply = "没有当前草稿，请先发客户和门的要求。"
+            elif draft.get("taskId"):
+                reply = f"当前单已关联 ERP 任务 #{draft['taskId']}，未重复创建或修改。"
+            elif draft["question"]:
+                reply = "草稿尚未同步。\n" + draft["question"]
+            else:
+                report = await run_in_threadpool(review_order, draft)
+                reply = report.required
+                if not reply:
+                    sync_form = report.form
+                    reply = f"{sync_form['dhdw']} · {sync_form['door_type']}"
         elif drawing == "cancel" and not body.images:
             reply = "已取消本次确认，未开始渲染。" if pending or design_row or (state and state["offer"]) else "没有待确认的效果图请求，已提交的任务不会取消。"
         elif drawing:
@@ -1125,16 +1140,20 @@ async def receive(body: Message, request: Request):
                 "SELECT 1 FROM deliveries WHERE draft_id=? AND display=?", (draft_id, state["display"])
             ).fetchone():
                 reply = AUTO_PENDING
-            # Link only a finished line sheet, never an effect preview, failed plot or stale request.
-            if drawing == "sheet" and sheet is not None:
+            # Link only an explicitly shared form or a finished line sheet after the revision check.
+            if publish and sync_form is not None:
+                data = draft
+            elif drawing == "sheet" and sheet is not None:
                 if draft.get("erpVersion"):
                     sheet_headers.update({"X-Door-Task": draft["taskId"], "X-Door-Sync": "ok"})
                 else:
                     data = draft
             if data:
                 draft_id = secrets.token_hex(12) if switch or not draft_id else draft_id
-                if sheet is not None or data.get("taskId"):
+                if publish or sheet is not None or data.get("taskId"):
                     sync_drawing(request.app.state, uid, account, draft_id, data, sync_form)
+                    if publish and data.get("taskId") and not data["syncNote"]:
+                        reply += f"\n同事可发“查看{sync_form['dhdw']}的订单”或“ERP #{data['taskId']}”。"
                     if sheet is not None:
                         sheet_headers["X-Door-Task"] = data.get("taskId", "")
                         sheet_headers["X-Door-Sync"] = "check" if data["syncNote"] else "ok"
@@ -1149,7 +1168,7 @@ async def receive(body: Message, request: Request):
                 reply += "\n" + drawing_status(data or draft)
             if not menu and sheet is None and needs_entry(con, generation, now):
                 reply = f"西州 ERP（发“菜单”查看快捷入口）\n{ERP_HOME}\n\n" + reply
-            if draft_id and (view or menu or (data and not data["question"])):
+            if draft_id and not (data or draft).get("erpVersion") and (view or menu or (data and not data["question"])):
                 reply += f"\n\n核对本单\n{ERP_HOME}?wx={draft_id}"
             con.execute("INSERT INTO receipts VALUES (?,?,?,?)", (generation, body.mid, now, reply))
     if effect and effect.jobs:

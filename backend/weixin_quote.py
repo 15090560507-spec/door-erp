@@ -261,7 +261,7 @@ async def prepare(action, previous, draft, review, app, source):
         return Result("请先发当前单的客户、门型和尺寸，核对后再报价。")
     if action == "custom":
         return Result("微信目前按外围面积单价和 ERP 配件明细报价。其他计价方式请在 ERP 报价系统核对，未保存报价。")
-    if action == "ask":
+    if action == "ask" and not draft.get("erpVersion"):
         return Result("请单独发一个明确的每平方单价，例如“单价1000元/平方”。修改尺寸和报价请分开发送。")
     try:
         if action == "confirm" and not previous:
@@ -284,6 +284,12 @@ async def prepare(action, previous, draft, review, app, source):
         if report.required:
             return Result("报价前还需要核对：\n" + report.required)
         task_id = draft.get("taskId", "")
+        if draft.get("erpVersion") and action in {"ask", "view", "info"}:
+            # The ERP form supplies the dimensions, not the original salesperson's price.
+            form = report.form
+            note = "" if action == "ask" else "本微信还没有可直接取回的报价单。"
+            return Result(f"{form['dhdw']} · {form['door_type']} · {form['dw']} × {form['dh']} mm\n"
+                          f"{note}门体每平方米报多少钱？可直接回复“1500元/平”这样的单价，我先给你试算。")
         if task_id and not draft.get("erpVersion"):
             explicit_date = any(f["key"] == "dhrq" for f in draft["fields"])
             if not await run_in_threadpool(app.weixin_task_matches, task_id, source, report.form, explicit_date):

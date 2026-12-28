@@ -1,4 +1,4 @@
-"""Resolve a Weixin command to one draft in the current binding, before pricing or drawing."""
+"""Resolve Weixin commands against this binding's drafts and shared ERP drawings."""
 import json
 import re
 import sqlite3
@@ -18,6 +18,8 @@ class Selection(NamedTuple):
 PAGE_SIZE = 8
 ACTION = re.compile(r"报价|报个价|单价|线稿|订单图|订货单|效果图|渲染图|草稿")
 VERB = r"(?:直接|重新|再)?(?:生成|出|打印|查看|重发|发我|发|做|来|改|该|看)(?:一?[个张份])?"
+LOOKUP = r"(?:请|麻烦)?(?:帮我)?(?:查一下|查询|查看|看看|看一下|查|打开|调出)"
+DETAIL = r"(?:订单|单子|参数|任务|图纸|信息|资料|订单信息|订单详情|订单资料)"
 
 
 def color_request(con, uid, generation, text, with_image, pending):
@@ -70,6 +72,41 @@ def label(row):
     return f"#{row['id'][:8]} " + " · ".join(str(s) for s in details if s) + ("（当前）" if row["active"] else "")
 
 
+def match_drawings(con, uid, generation, target, matches, *, explicit=False, partial=False, door=""):
+    """Combine only this binding's matches with ERP forms, never another user's drafts."""
+    if not explicit and matches and target.startswith("#"):
+        return matches, ""
+    tasks = weixin_tasks.find(target, partial=partial and (explicit or not matches))
+    if not tasks and not matches and target.startswith("客户"):
+        tasks = weixin_tasks.find(target[2:].lstrip("：:"), partial=partial)
+    if door:
+        tasks = [t for t in tasks if t["door_type"] == door]
+    if not tasks:
+        return ([] if explicit else matches), ""
+    if len(tasks) > 1:
+        return [], weixin_tasks.listing(tasks, heading="找到多份 ERP 绘图任务，请选编号")
+
+    task = tasks[0]
+    if not explicit:
+        linked, others = [], []
+        for row in matches:
+            data = json.loads(row["content"])
+            if data.get("taskId") == task["id"]:
+                linked.append(row)
+            elif data.get("taskId") or not data.get("question") or any(f["key"] != "dhdw" for f in data["fields"]):
+                others.append(row)
+        # A name-only draft should not block the finished order. A different identifiable
+        # order must be disambiguated before pricing, rendering or changing focus.
+        if others:
+            lines = ["找到多份订单，请按编号选择：", weixin_tasks.label(task)]
+            lines.extend(label(row) for row in others[:PAGE_SIZE])
+            lines.append(f"例如“ERP #{task['id']}”或“切换到 #{others[0]['id'][:8]}”。")
+            return [], "\n".join(lines)
+        if linked:
+            return linked, ""
+    return [weixin_tasks.open_task(con, uid, generation, task)], ""
+
+
 def select(con, uid, generation, text, *, specified=False):
     # Keep prices intact: never turn separate numbers or a comma into a new unit price.
     compact = re.sub(r"\s+", "", text).strip("。！!？?.")
@@ -78,15 +115,15 @@ def select(con, uid, generation, text, *, specified=False):
     if page:
         return Selection(reply=weixin_tasks.listing(list(weixin_tasks.catalog().values()), max(1, int(page[1] or 1))))
     explicit = bool(re.search("ERP|绘图任务|图纸任务", compact, re.I))
-    lookup = re.fullmatch(r"(?:请|麻烦)?(?:帮我)?(?:查一下|查询|查|查看|看看|打开|调出)(.+?)的?(?:订单|单子|参数|任务|图纸)", compact)
+    lookup = re.fullmatch(LOOKUP + r"(.+?)的?" + DETAIL, compact)
     if explicit or lookup:
         if compact.startswith(("新单", "另开一单", "新订单", "开新单")):
             return None
         compact = re.sub(r"(?:在|从)?ERP(?:系统)?(?:里面?的?|中的?|的)?(?:绘图任务|图纸任务|任务|订单)?|绘图任务|图纸任务",
                          "", compact, count=1, flags=re.I).strip("，,:：")
-        compact = re.sub(r"^(?:请|麻烦)?(?:帮我)?(?:查一下|查询|查看|看看|查|打开|调出)", "", compact)
+        compact = re.sub("^" + LOOKUP, "", compact)
         if not ACTION.search(compact):
-            compact = re.sub(r"(?:的)?(?:订单|单子|参数|任务|图纸)$", "", compact)
+            compact = re.sub(r"的?" + DETAIL + "$", "", compact)
         if not compact:
             return Selection(reply=weixin_tasks.listing(list(weixin_tasks.catalog().values())))
         if not specified and not ACTION.search(compact) and not compact.startswith(("#", "切换", "切到", "选单", "选择")):
@@ -112,7 +149,7 @@ def select(con, uid, generation, text, *, specified=False):
         prefix = re.sub(r"[，,。！!？?：:]+", "", compact[:action.start()])
         if re.search(r"这张|这幅|上张|上一张|刚才|做成|放在|换成|修改|改成|调整|取消|先别|不要", prefix):
             return None
-        target = re.sub(r"^(?:麻烦|请)?(?:帮我|给我|给|把|为)?(?:" + VERB + r")?(?:之前输入的|之前的)?", "", prefix)
+        target = re.sub(r"^(?:麻烦|请)?(?:帮我|给我)?(?:给|把|为)?(?:" + VERB + r")?(?:之前输入的|之前的)?", "", prefix)
         target = re.sub(r"(?:订货单|订单)$", "", target)
         target = re.sub(VERB + r"$", "", target)
         if specified:
@@ -163,21 +200,12 @@ def select(con, uid, generation, text, *, specified=False):
     if specified and not matches and not code and len(target) >= 2:
         matches = [row for row in rows if any(f["key"] == "dhdw" and str(f["value"]).endswith(target)
                                               for f in json.loads(row["content"])["fields"])]
-    shared = any(json.loads(row["content"]).get("erpVersion") for row in matches)
-    if explicit or not matches or shared:
-        # A shared task may supply geometry, never another user's chat or saved quote.
-        retrieve = re.fullmatch(r"(?:查看)?报价单?(?:的?图(?:片)?)?", command)
-        partial = (explicit or bool(lookup)) and command == "查看草稿"
-        tasks = weixin_tasks.find(target, partial=partial) if explicit or not retrieve else []
-        if len(tasks) > 1:
-            return Selection(command=command, reply=weixin_tasks.listing(tasks, heading="找到多份 ERP 绘图任务，请选编号"))
-        if tasks and (explicit or not matches):
-            if retrieve:
-                command = "查看报价单"
-            elif command in ("订单图", "订货单", "订货单图"):
-                command = "生成线稿"
-            return Selection(weixin_tasks.open_task(con, uid, generation, tasks[0]), command)
-        if explicit or lookup:
+    if explicit or not matches or command != "草稿":
+        matches, error = match_drawings(con, uid, generation, target, matches, explicit=explicit,
+                                       partial=(explicit or bool(lookup)) and command == "查看草稿")
+        if error:
+            return Selection(command=command, reply=error)
+        if not matches and (explicit or lookup):
             return Selection(command=command, reply=f"ERP 未找到“{target}”的绘图任务。请核对客户、订单号或任务编号。")
     if not matches:
         if specified:
@@ -190,7 +218,8 @@ def select(con, uid, generation, text, *, specified=False):
         if not (switch or code or "的" in target or re.search(VERB, prefix)
                 or action[0] in {"报价", "单价", "报个价", "订单图"}):
             return None
-        return Selection(reply="近 30 天本次绑定未找到匹配的订单，未出图、未报价。请发“最近订单”核对当前客户和门型。",
+        return Selection(reply="在你的微信订单和 ERP 绘图任务中未找到匹配的单子。请核对客户名或发送 ERP 任务编号。"
+                         "如果是同事的微信草稿，请对方先发“同步到ERP”。",
                          unresolved=not (switch or code))
     if len(matches) > 1:
         lines = ["找到多份订单，请核对客户和门型，未切换："] + [label(row) for row in matches[:PAGE_SIZE]]
@@ -199,7 +228,9 @@ def select(con, uid, generation, text, *, specified=False):
         lines.append(f"请指定编号，例如：#{matches[0]['id'][:8]} {command}")
         return Selection(reply="\n".join(lines))
     if re.fullmatch(r"报价单?(?:的?图(?:片)?)?", command):
-        command = "查看报价单"
+        generate = (command in {"报价", "报价单"} and re.search(r"生成|出一份|做一份", compact)
+                    and json.loads(matches[0]["content"]).get("erpVersion"))
+        command = "报价" if generate else "查看报价单"
     elif re.fullmatch(r"(?:订单|订货单)图?", command):
         command = "生成线稿"
     elif command == "草稿":

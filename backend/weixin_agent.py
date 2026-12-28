@@ -23,6 +23,7 @@ day（今天/昨天/前天，指草稿更新日）或单独 previous:true（刚�
 只填用户本轮指明的条件。“那个单门”用 door，不把“那个”当客户名。context.recent 仅是操作记录，不能抄作本轮指令。
 即使客户不是当前客户也应按本轮指定对象调用工具，由系统查找，不能把指代客户写入 fields。
 客户可能仅存在 ERP 绘图任务中。查询这类订单也使用 open、lookup、sheet、effect、price 等工具并给出 target。
+例如“给台州林虹报个价”用 {"name":"price","target":{"customer":"台州林虹"}}，即使没说单价也要保留客户名。
 例如“台州林虹那张门有多高”用 {"fields":{},"questions":[],"lookup":["dh"],"tool":{"name":"lookup","target":{"customer":"台州林虹"}}}。
 可用 name：
 orders 列最近订单；open 查看/切换草稿；lookup 查参数（另在顶层 lookup 给字段数组）；
@@ -119,7 +120,7 @@ def recent(con, uid, generation):
     return [{"current": bool(row["active"]), "action": row["action"]} for row in rows]
 
 
-def resolve(rows, ref, text):
+def resolve(rows, ref, text, *, shared=None):
     customer = ref.customer.strip()
     if (customer and customer not in text) or ref.door not in text or ref.day not in text:
         return None, UNCLEAR
@@ -143,6 +144,12 @@ def resolve(rows, ref, text):
         if day and datetime.fromtimestamp(row["updated"], CHINA).date() != day:
             continue
         matches.append(row)
+    if shared and customer and not day:
+        matches, error = weixin_orders.match_drawings(*shared, customer, matches, door=ref.door)
+        if error:
+            return None, error
+        if not matches:
+            return None, f"在你的微信订单和 ERP 绘图任务中未找到“{customer}”。请核对客户名或发送 ERP 任务编号。"
     if not matches:
         return None, "近 30 天本次绑定未找到匹配的订单，未切换。请发“最近订单”核对。"
     if len(matches) > 1:
@@ -183,7 +190,7 @@ def resize(tool, text, row, labels):
 
 
 def plan(con, uid, generation, text, result, labels, *, unresolved=False):
-    """Resolve a single declarative tool call inside the user's own binding, without writing anything."""
+    """Resolve one tool call without modifying any ERP order."""
     try:
         tool = Tool.model_validate(result["tool"])
     except ValidationError:
@@ -228,16 +235,9 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False):
                 ref and ref.customer and customer.endswith(ref.customer) for ref in refs):
             return Plan(reply=UNCLEAR)
     rows = weixin_tasks.unique(rows)
-    row, error = resolve(rows, target, text)
-    if (error and "未找到" in error and target.customer and not target.day and not target.previous
-            and name in {"open", "lookup", "sheet", "front", "back", "both", "effect", "price", "quote_items"}):
-        tasks = weixin_tasks.find(target.customer)
-        if target.door:
-            tasks = [t for t in tasks if t["door_type"] == target.door]
-        if len(tasks) > 1:
-            return Plan(reply=weixin_tasks.listing(tasks, heading="找到多份 ERP 绘图任务，请选编号"))
-        if tasks:
-            row, error = weixin_tasks.open_task(con, uid, generation, tasks[0]), ""
+    shared = name in {"open", "lookup", "sheet", "front", "back", "both", "effect",
+                      "price", "quote_items", "quote_info", "quote_image"}
+    row, error = resolve(rows, target, text, shared=(con, uid, generation) if shared else None)
     if error:
         return Plan(reply=error)
     if name == "compare":
@@ -292,7 +292,7 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False):
         return Plan(row, quote="custom" if price == "custom" else "ask")
     # Colloquial "按1500重新算" still needs one unambiguous price from this turn, never a guessed dimension.
     if price != tool.unitPrice:
-        follow_up = (row["active"] and row["action"] in {"price", "quote_info", "quote_image"}
+        follow_up = (row["active"] and "action" in row.keys() and row["action"] in {"price", "quote_info", "quote_image"}
                      and re.fullmatch(r"(?:那|改成|换成)?按\s*\d+(?:\.\d+)?(?:元)?(?:呢|吧)?[?？。]?", text))
         if not follow_up and not re.search(r"按\s*[¥￥]?\d+(?:\.\d+)?(?:元)?\s*(?:重新|再)?(?:算|报|计价)", text):
             return Plan(row, quote="ask")
