@@ -47,6 +47,8 @@ quote_items 只计列明的门体和配件，可首次报价或重报。“其�
 quote_edit 修改当前或指定订单的报价明细，绝不能用 price 代替配件单价，也不改生产参数。
 context.quote.rows 是当前报价的 [行号,品名,单位,指定数量,单价]，只能帮助理解，所有修改值必须来自本轮文字。
 tool.edits 是修改列表。target 原样摘录本轮项目简称或“第2项”，不要替用户猜行号；每项仅填对应字段。
+同一句中的删除和调价要分开。即便行号超出明细也保留原号，由系统追问，不自行纠错或漏掉另一项。
+例如“04拉手去掉 06价格改为1680/套”用 {"name":"quote_edit","edits":[{"op":"remove","target":"04拉手"},{"op":"set","target":"06","price":1680,"unit":"套"}]}。
 例如“合页算两套，每套120元，另加安装费300元”，
 则 {"name":"quote_edit","edits":[{"op":"set","target":"合页","price":120,"quantity":2},{"op":"add","label":"安装费","price":300}]}。
 set 可只改 price 或 quantity；add 可加 unit 和 quantity；remove 只给 target，删除报价行，不删除订单；

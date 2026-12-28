@@ -18,7 +18,7 @@ from starlette.concurrency import run_in_threadpool
 from quote_models import QuoteCreate
 from quote_routes import accessory_db, quote_db
 from quote_template_renderer import render_quote_template_artifacts
-from weixin_quote_edit import Edit, Revision, SpecifiedQuote, NeedDetail, HINT, apply_changes, check
+from weixin_quote_edit import Edit, Revision, SpecifiedQuote, NeedDetail, NeedRow, HINT, apply_changes, resolve_edits, row_answer
 
 RULES = Path(__file__).with_name("weixin_quote.cjs")
 UNIT = r"(?:平方米|平方|平米|m2|[平方](?!板|开|移|管|格|钢|柱|形|面|门))"
@@ -32,6 +32,7 @@ class Result:
     offer: dict | None = None
     image: bytes | None = None
     quote_id: int | None = None
+    row_options: dict | None = None
 
 
 def init_log(con):
@@ -54,11 +55,31 @@ def previous_for(con, row, draft):
                            (row["id"], draft["turn"])).fetchone())
 
 
+def follow_up(con, draft_id, previous, text):
+    if not previous:
+        return None
+    question = con.execute("SELECT * FROM quote_questions WHERE draft_id=? AND request_key=? AND expires>?",
+                           (draft_id, previous["request_key"], int(time.time()))).fetchone()
+    if not question:
+        return None
+    decision = intent(text, pending=True)
+    if decision == "confirm":
+        return "还未核对要修改的行号。\n" + question["reply"]
+    if decision == "cancel":
+        return "cancel"
+    details = json.loads(question["details"])
+    number = row_answer(text, details["options"])
+    if number is not None:
+        edits = [Edit.model_validate(e) for e in details["edits"]]
+        return Revision(question["command"], edits, answer=number)
+    return None
+
+
 def direct_price(text):
     """Only a standalone price command can skip semantic customer resolution."""
     value = re.sub(r"[\s,，]", "", unicodedata.normalize("NFKC", text).lower()).strip("。!.")
     return bool(re.fullmatch(
-        rf"(?:给这单|这个|这单|本单)?(?:报价单?|报个价)?(?:生成一个)?(?:单价|每{UNIT})?"
+        rf"(?:给这单|这个|这单|本单)?(?:报价单?|报个价)?(?:生成一个)?(?:门体)?(?:单价|每{UNIT})?"
         rf"(?:改成|换成|改为|按|是|为|:)?[¥￥]?{NUMBER}元?(?:(?:/|一|每)?{UNIT})?(?:帮我算一下)?", value))
 
 
@@ -130,8 +151,7 @@ def preview(app, form, task_id, price, previous=None):
         if quote["customerName"] != form["dhdw"] or group["taskId"] != task_id:
             raise NeedDetail("报价与当前图纸不一致，请先核对客户和任务。")
         if isinstance(price, Revision):
-            check(price)
-            edits = price.edits
+            edits = resolve_edits(price, group["items"])
         else:
             edits = [Edit(op="set", target="门体", price=price)]
         update["before"] = deepcopy(group)
@@ -301,6 +321,8 @@ async def prepare(action, previous, draft, review, app, source):
                 return Result("这单没有可直接取回的微信报价单。请发每平方单价，例如“单价1000元/平方”。")
             return await run_in_threadpool(saved_result, saved, action)
         return await run_in_threadpool(preview, app, report.form, task_id, action, previous)
+    except NeedRow as exc:
+        return Result(str(exc), row_options=exc.options)
     except NeedDetail as exc:
         rows = await run_in_threadpool(context, previous) if previous else None
         details = "\n".join(f"{i:02d}　{name}　{rate:g}元/{unit}" for i, name, unit, _, rate in rows["rows"]) if rows else ""
@@ -337,6 +359,11 @@ def commit(con, draft_id, previous, action, result, now, app, source):
     elif isinstance(action, (Revision, SpecifiedQuote)):
         # Keep the editable snapshot, but do not let a subsequent 'confirm' approve stale amounts.
         con.execute("UPDATE quote_offers SET needs_edit=1 WHERE draft_id=? AND quote_id IS NULL", (draft_id,))
+        if result.row_options and action.answer is None:
+            deadline = now + 300 if previous["quote_id"] else min(now + 300, previous["expires"])
+            details = {"edits": [e.model_dump(exclude_defaults=True) for e in action.edits], "options": result.row_options}
+            con.execute("INSERT OR REPLACE INTO quote_questions VALUES (?,?,?,?,?,?)",
+                        (draft_id, previous["request_key"], deadline, action.text, json.dumps(details), result.reply))
     elif action not in {"view", "confirm", "info"}:
         con.execute("DELETE FROM quote_offers WHERE draft_id=? AND quote_id IS NULL", (draft_id,))
     return result

@@ -81,6 +81,8 @@ def db():
                     expires INTEGER, payload TEXT, summary TEXT, quote_id INTEGER, saved_at TEXT);
                 CREATE TABLE IF NOT EXISTS quote_choices (generation TEXT PRIMARY KEY, command TEXT,
                     current_id TEXT, expires INTEGER);
+                CREATE TABLE IF NOT EXISTS quote_questions (draft_id TEXT PRIMARY KEY, request_key TEXT,
+                    expires INTEGER, command TEXT, details TEXT, reply TEXT);
                 CREATE TABLE IF NOT EXISTS paired_renders (generation TEXT PRIMARY KEY, source_id TEXT,
                     target_id TEXT, turn INTEGER, offer TEXT, expires INTEGER);
                 CREATE TABLE IF NOT EXISTS deliveries (ticket TEXT PRIMARY KEY, draft_id TEXT, display TEXT,
@@ -111,6 +113,9 @@ def db():
             con.execute("DELETE FROM design_refs WHERE expires<=? OR draft_id NOT IN (SELECT id FROM drafts WHERE active=1)",
                         (int(time.time()),))
             weixin_quote.init_log(con)
+            con.execute("DELETE FROM quote_questions WHERE expires<=? OR draft_id NOT IN "
+                        "(SELECT id FROM drafts WHERE active=1 AND generation IN (SELECT generation FROM bindings))",
+                        (int(time.time()),))
             con.execute("DELETE FROM quote_choices WHERE expires<=? OR generation NOT IN (SELECT generation FROM bindings)",
                         (int(time.time()),))
             # Keep completed work when switching customers, never an approval or a pending delivery.
@@ -776,6 +781,12 @@ async def receive(body: Message, request: Request):
             else:
                 current = active
             draft, state, previous_quote = order_state(con, current)
+            row_reply = None
+            if active and not selection and not body.images and not model_first:
+                row_reply = weixin_quote.follow_up(con, active["id"], previous_quote, body.text)
+                if isinstance(row_reply, str) and row_reply != "cancel":
+                    con.execute("INSERT INTO receipts VALUES (?,?,?,?)", (generation, body.mid, int(time.time()), row_reply))
+                    return {"reply": row_reply}
             if approving_pair:
                 state = dict(state) if state else {"display": "preview", "task_id": "", "back_id": "", "started": 0}
                 state.update(offer=paired["offer"], expires=paired["expires"])
@@ -863,7 +874,9 @@ async def receive(body: Message, request: Request):
             view, drawing = False, None
         quote_action = None
         if not model_first and not design and not inline and not body.images and not navigation_reply and not unresolved and not sample_mode:
-            if specified:
+            if row_reply:
+                quote_action, drawing = row_reply, None
+            elif specified:
                 quote_action = weixin_quote_edit.specified_quote(body.text)
             elif edit_hint:
                 edits = weixin_quote_edit.direct(body.text)
@@ -1120,6 +1133,8 @@ async def receive(body: Message, request: Request):
             if chat:
                 con.execute("INSERT INTO receipts VALUES (?,?,?,?)", (generation, body.mid, now, reply))
                 return {"reply": reply}
+            if active and not (quote and quote.row_options):
+                con.execute("DELETE FROM quote_questions WHERE draft_id=?", (active["id"],))
             if second_effect and second_effect.offer:
                 con.execute("INSERT OR REPLACE INTO paired_renders VALUES (?,?,?,?,?,?)", (
                     generation, current["id"], second[0]["id"], second[1]["turn"], second_effect.offer, now + 300))

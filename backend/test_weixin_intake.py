@@ -1284,6 +1284,79 @@ def test_wx_bundle_no_partial_amounts(value):
     assert not parsed or parsed.question
 
 
+@pytest.fixture
+def numbered_quote(preview, quotes):
+    send, _, _, model = preview
+    assert "6480 元" in send("rate", "门体每平1500元").json()["reply"]
+    reply = send("extras", "新增指纹锁680元/套，新增铝雕滑盖拉手1000元/套，新增拉手600元/付").json()["reply"]
+    assert "04　拉手" in reply and "8760 元" in reply, reply
+    model.reset_mock()
+    return send, model
+
+
+@pytest.mark.parametrize(("saved", "answer", "amount"), [
+    (False, "02", "9160"), (True, "是第3项", "8840"), (False, "是指纹锁", "9160"), (True, "滑盖拉手那个", "8840")])
+def test_wx_revision_numbered_clarification(numbered_quote, quotes, saved, answer, amount):
+    send, model = numbered_quote
+    if saved:
+        assert send("save", "确认报价").headers["x-door-quote"] == "1"
+    text = "04拉手去掉 06价格改为1680/套"
+    reply = send("edit", text).json()["reply"]
+    assert "04 拉手" in reply and "去掉" in reply and "没有找到 06" in reply and "1680 元/套" in reply, reply
+    assert "02 指纹锁" in reply and "03 铝雕滑盖拉手" in reply and "01 门体" not in reply
+    assert "04拉手去掉06" not in reply and "安装费" not in reply
+    assert "还未核对" in send("premature", "确认报价").json()["reply"]
+    assert "不是可选项" in send("bad-unit", "01").json()["reply"]
+    assert "不是可选项" in send("deleted", "04").json()["reply"]
+    revised = send("answer", answer).json()["reply"]
+    assert amount + " 元" in revised and "04　拉手" not in revised and "1680 元/套" in revised, revised
+    assert send("answer", answer).json()["reply"] == revised
+    assert len(quotes.get_all()) == int(saved)
+    assert send("confirmed", "确认报价").headers["x-door-quote"] == str(1 + saved)
+    items = quotes.get_by_id(1 + saved)["doorGroups"][0]["items"]
+    assert [r["unitPrice"] for r in items] == ([1500, 680, 1680] if amount == "8840" else [1500, 1680, 1000])
+    if saved:
+        assert len(quotes.get_by_id(1)["doorGroups"][0]["items"]) == 4
+    model.assert_not_awaited()
+
+
+@pytest.mark.parametrize("text", ["04拉手去掉03价格改为1680/套", "去掉04拉手 03价格改为1680/套",
+                                 "03单价改为1680元/套，再把04拉手去掉", "04 拉手 去掉 03 价格 改为 1680/套"])
+def test_wx_revision_numbered_edits_without_followup(numbered_quote, quotes, text):
+    send, model = numbered_quote
+    reply = send("edit", text).json()["reply"]
+    assert "8840 元" in reply and "04　拉手" not in reply and "铝雕滑盖拉手" in reply, reply
+    assert not quotes.get_all()
+    model.assert_not_awaited()
+
+
+def test_wx_revision_six_rows_resolve_before_delete(numbered_quote, quotes):
+    send, model = numbered_quote
+    send("more", "增加安装费100元，新增合页200元/套")
+    reply = send("edit", "04拉手去掉 06价格改为1680/套").json()["reply"]
+    assert "04　安装费" in reply and "05　合页" in reply and "9940 元" in reply, reply
+    assert "1680 元/套" in reply and "06　" not in reply and not quotes.get_all()
+    assert not wx.weixin_quote_edit.direct("04拉手不要去掉 06价格改为1680/套")
+    model.assert_not_awaited()
+
+
+def test_wx_revision_mismatched_name_cancel_and_switch(numbered_quote, quotes):
+    send, model = numbered_quote
+    reply = send("wrong", "02拉手去掉 03价格改为1680/套").json()["reply"]
+    assert "不符" in reply and "报价合计" not in reply, reply
+    assert "取消" in send("cancel", "取消").json()["reply"]
+    with wx.db() as con:
+        assert not con.execute("SELECT * FROM quote_questions").fetchall()
+    send("again", "单价1500/平方")
+    send("extra", "新增指纹锁680元/套，新增拉手600元/付")
+    assert "没有找到 06" in send("question", "03拉手去掉 06改为1680元/套").json()["reply"]
+    add_single_door(send, model)
+    with wx.db() as con:
+        assert not con.execute("SELECT * FROM quote_questions").fetchall()
+    assert "3000 元" in send("other", "单价1500/平方").json()["reply"]
+    assert not quotes.get_all()
+
+
 def test_wx_revision_multiple_edits_follow_up_and_version(preview, quotes, monkeypatch):
     send, render, _, model = preview
     send("line", "生成线稿")

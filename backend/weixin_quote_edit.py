@@ -23,10 +23,19 @@ class Edit(BaseModel):
 class Revision:
     text: str
     edits: list[Edit]
+    answer: int | None = None
 
 
 class NeedDetail(ValueError):
     pass
+
+
+class NeedRow(NeedDetail):
+    """Only one operation still needs a row from the same quotation."""
+
+    def __init__(self, message, options):
+        super().__init__(message)
+        self.options = options
 
 
 @dataclass(eq=False)
@@ -107,8 +116,10 @@ HINT = "可说“第2项单价改为100，数量改为2套”“加安装费200�
 NUM = r"\d+(?:\.\d+)?"
 CHANGE = r"(?:改成|改为|调至|调到|改到|调整为|换成|设为|按|算|改|为|是|:)?"
 ROW = r"第?\d{1,3}(?:项|行|条)"
-UNIT = r"套|个|只|对|把|副|件|项|米|樘|扇|支|根|次|组|块|平米|平方米|平方|平|m2"
-BAD = re.compile(r"不改|不用改|不要改|别改|不要删|别删|不删除|不加|别加|如果|假如|暂不|取消|确认|怎么|如何|是否|[?？]|负|[-−~%]|万|千元")
+UNIT = r"套|个|只|对|把|副|付|件|项|米|樘|扇|支|根|次|组|块|平米|平方米|平方|平|m2"
+REMOVE = r"去掉|删除|删掉|移除|不计价|不算了|拿掉"
+ROW_START = rf"(?:然后|再|另外)?(?:把|将)?(?:{REMOVE})?(?:{ROW}|\d{{2}}(?!\d))"
+BAD = re.compile(r"不改|不用改|不要改|别改|(?:不要|不用|别|不)(?:删|去掉|移除|拿掉)|不加|别加|如果|假如|暂不|取消|确认|怎么|如何|是否|[?？]|负|[-−~%]|万|千元")
 
 
 def compact(text):
@@ -124,7 +135,7 @@ def likely(text, has_quote):
         return False
     if re.search(rf"单樘明细|报价明细|{ROW}|计价(?:宽|高|面积|尺寸)|(?:门套|包套).{{0,8}}(?:单价|另算|分开)|门框面积|按外围面积", s):
         return True
-    if has_quote and re.search(r"^(?:把|将)?\d{2}(?:单价|数量|改|删)|^(?:去掉|删除|删掉)\d{2}$", s):
+    if has_quote and re.search(rf"^(?:把|将)?\d{{2}}(?:单价|价格|数量|改|{REMOVE})|^(?:{REMOVE})\d{{2}}", s):
         return True
     if re.search(r"门套宽|包套宽|门框宽|门框高|门扇厚|生产尺寸|开向|图纸|订单参数|款式改", s):
         return False
@@ -137,7 +148,11 @@ def likely(text, has_quote):
 
 def parse(text):
     """Fast path for unambiguous commands. Leave the entire sentence to AI on any mismatch."""
-    s = compact(text)
+    # Keep a pause before a new numbered edit, but not between a row, its name and its price.
+    normalized = unicodedata.normalize("NFKC", text)
+    normalized = re.sub(rf"(?<![把将第])\s+(?={ROW_START}[^,;、。\n]*?(?:单价|价格|数量|改|{REMOVE}))",
+                        ",", normalized.strip())
+    s = compact(normalized)
     if BAD.search(s) or len(s) > 600:
         return []
     note = re.fullmatch(r"(?:请|帮我)?(?:把|将)?(?:这单的?)?(?:报价单?的?)?(?:备注|说明|须知)\s*(?:改成|改为|换成|写上|写成|[:：])\s*(.+)", text)
@@ -149,9 +164,10 @@ def parse(text):
     basis = re.fullmatch(rf"(?:改按|改为按?|按)?门框面积(?:算|计价)?[,]?(?:门套|包套)(?:另算|分开算|单价)?(?:每平(?:方)?)?{CHANGE}({NUM})(?:元)?(?:/平(?:方)?)?", s)
     if basis:
         return [Edit(op="framePlusTrim", price=float(basis[1]))]
+    s = re.sub(rf"((?:{ROW}|\d{{2}})[^,;、。]*?(?:{REMOVE}))(?={ROW_START})", r"\1,", s)
     result = []
-    for clause in re.split(r"[,;、]", s):
-        clause = re.sub(r"^(?:再|然后)?(?:把|将)?", "", clause)
+    for clause in re.split(r"[,;、。]+", s):
+        clause = re.sub(r"^(?:再|然后|另外)?(?:把|将)?", "", clause)
         same_rate = re.fullmatch(rf"(?:单价|每({UNIT})){CHANGE}({NUM})(?:元|块)?", clause)
         if same_rate and result and result[-1].op == "set" and result[-1].price is None:
             result[-1] = Edit.model_validate({**result[-1].model_dump(), "price": float(same_rate[2]),
@@ -160,7 +176,7 @@ def parse(text):
         size = re.fullmatch(rf"计价尺寸{CHANGE}(\d+)[x×*](\d+)(?:mm|毫米)?", clause)
         area = re.fullmatch(rf"(?:门体)?计价面积{CHANGE}({NUM})(?:平米|平方|平方米|m2|平)?", clause)
         doors = re.fullmatch(rf"(?:订购数量|樘数|报价数量){CHANGE}(\d+)樘?", clause)
-        remove = re.fullmatch(r"(?:去掉|删除|删掉|移除|减掉)(.+)|(.+?)(?:去掉|删除|删掉|移除|不计价|不算了)", clause)
+        remove = re.fullmatch(rf"(?:{REMOVE}|减掉)(.+)|(.+?)(?:{REMOVE})", clause)
         add = re.fullmatch(rf"(?:加收|增加|新增|另加|加上|加)([^\d,]+?)(?:单价)?({NUM})元?(?:/({UNIT}))?", clause)
         qty = re.fullmatch(rf"(.*?)数量{CHANGE}({NUM})({UNIT})?", clause) or re.fullmatch(
             rf"(.+?)(?:改成|改为|调到|换成|算|改)(\d+)(套|个|只|对|把|副|件|支|根|次|组|块)", clause)
@@ -172,6 +188,8 @@ def parse(text):
         elif doors:
             result.append(Edit(op="doors", quantity=int(doors[1])))
         elif remove:
+            if re.search(rf"单价|价格|数量|改为|改成|{REMOVE}", remove[1] or remove[2]):
+                return []
             result.append(Edit(op="remove", target=remove[1] or remove[2]))
         elif add:
             result.append(Edit(op="add", label=add[1], price=float(add[2]), unit=add[3] or "项"))
@@ -184,7 +202,7 @@ def parse(text):
         elif rate and re.search("单价|价格|改|调|元|每平|每套", clause) and rate[1] not in ("单价", "数量"):
             if re.search("加|减|涨|降|优惠|不|不要|从|原来|差价|折扣|多收|少收|合计|小计", clause):
                 return []
-            if re.search("另算|分开|另计|备注|说明|须知|名称|计价|尺寸|面积", rate[1]):
+            if re.search(rf"另算|分开|另计|备注|说明|须知|名称|计价|尺寸|面积|{REMOVE}|单价|价格|改为|改成", rate[1]):
                 return []
             result.append(Edit(op="set", target=rate[1], price=float(rate[2]), unit=rate[3] or ""))
         else:
@@ -200,6 +218,8 @@ def direct(text):
 
 
 def unit(value):
+    if value == "付":
+        return "副"
     return "m2" if compact(value) in ("平", "平方", "平米", "平方米", "m2") else value
 
 
@@ -253,21 +273,108 @@ def check(revision):
 
 def row_index(target, rows):
     key = compact(target).removesuffix("的")
-    if re.fullmatch(ROW + r"|\d{2}", key):
-        n = int(re.search(r"\d+", key)[0])
-        if 1 <= n <= len(rows):
-            return n-1
-    elif key:
-        def matches(row):
-            if key in ("门体", "门", "门价", "主门", "门板"):
-                return row["pricingRole"] == "mainDoor"
-            return key.replace("包套", "门套") in compact(row["productName"]).replace("包套", "门套")
+    number = re.fullmatch(rf"({ROW}|\d{{2}}(?!\d))[:号]?(.*)", key)
+    if number:
+        key = number[2]
+
+    def matches(row):
+        if key in ("门体", "门", "门价", "主门", "门板"):
+            return row.get("pricingRole") == "mainDoor"
+        return key.replace("包套", "门套") in compact(row["productName"]).replace("包套", "门套")
+
+    if number:
+        n = int(re.search(r"\d+", number[1])[0])
+        if not 1 <= n <= len(rows):
+            raise NeedDetail(f"这份报价只有 {len(rows)} 项，没有找到 {n:02d}。")
+        if key and not matches(rows[n-1]):
+            raise NeedDetail(f"{n:02d} 是“{rows[n-1]['productName']}”，与“{key}”不符。")
+        return n-1
+    if key:
         found = [i for i, r in enumerate(rows) if matches(r)]
         if len(found) == 1:
             return found[0]
         if found:
             raise NeedDetail("“" + target + "”匹配多项：" + "、".join(f"第{i+1}项" for i in found) + "。请指定行号。")
     raise NeedDetail(f"没有找到“{target}”。请核对行号，新增项目请说名称和单价。")
+
+
+def row_answer(text, options):
+    value = re.sub(r"^(?:我说的是|说的是|应该是|改的是|改成|改为|改|选|就是|是)", "", compact(text))
+    match = re.fullmatch(r"第?(\d{1,2})(?:项|行|条|号|个)?(?:的)?", value)
+    if match:
+        return int(match[1])
+    value = re.sub(r"(?:那项|那行|那个|的单价|的价格)$", "", value)
+    if len(value) >= 2 and not value.isdigit():
+        found = [int(n) for n, label in options.items() if value in compact(label)]
+        if len(found) == 1:
+            return found[0]
+        if found:
+            return 0
+    return None
+
+
+def resolve_edits(revision, rows):
+    """Validate the original numbers first. A follow-up may only select a compatible row."""
+    check(revision)
+    edits = revision.edits
+    if any(e.op not in {"set", "remove"} for e in edits):
+        return edits
+    known, missing = {}, []
+    for index, edit in enumerate(edits):
+        try:
+            i = row_index(edit.target, rows)
+            if edit.unit and unit(edit.unit) != unit(rows[i]["unit"]):
+                raise NeedDetail(f"{i+1:02d} 的单位是{rows[i]['unit']}，不是{edit.unit}。")
+            known[index] = i
+        except NeedDetail as exc:
+            missing.append((index, str(exc)))
+    if not missing:
+        return edits
+    if len(missing) > 1:
+        raise NeedDetail("\n".join(reason for _, reason in missing))
+    index, reason = missing[0]
+    edit = edits[index]
+    choices = {i+1: r for i, r in enumerate(rows) if i not in known.values()
+               and (not edit.unit or unit(r["unit"]) == unit(edit.unit))
+               and not (r.get("pricingRole") == "mainDoor" and (edit.op == "remove" or edit.quantity is not None))}
+    if not re.match(rf"(?:{ROW}|\d{{2}})", compact(edit.target)):
+        name = compact(edit.target).removesuffix("的").replace("包套", "门套")
+        choices = {n: r for n, r in choices.items() if name in compact(r["productName"]).replace("包套", "门套")}
+    if not choices:
+        raise NeedDetail(reason + "请核对项目和单位。")
+    if revision.answer in choices:
+        fixed = edits.copy()
+        fixed[index] = edit.model_copy(update={"target": f"第{revision.answer}项"})
+        return fixed
+
+    def action(e):
+        if e.op == "remove":
+            return "去掉"
+        suffix = f"/{e.unit}" if e.unit else ""
+        fields = []
+        if e.price is not None:
+            fields.append(f"单价改为 {e.price:.12g} 元{suffix}")
+        if e.quantity is not None:
+            fields.append(f"数量改为 {e.quantity:.12g}{e.unit}")
+        return "，".join(fields)
+
+    lines = []
+    for j, i in known.items():
+        label = f"{i+1:02d} {rows[i]['productName']}"
+        lines.append(f"记下了：去掉 {label}。" if edits[j].op == "remove" else f"记下了：{label} {action(edits[j])}。")
+    if revision.answer is not None:
+        reason = f"{revision.answer:02d} 不是可选项。" if revision.answer else "还不能确定是哪一项。"
+    if edit.op == "remove":
+        lines.append(reason + "要去掉哪一项？")
+    elif edit.price is not None and edit.quantity is None:
+        suffix = f"/{edit.unit}" if edit.unit else ""
+        lines.append(reason + f"哪一项改为 {edit.price:.12g} 元{suffix}？")
+    else:
+        lines.append(reason + f"哪一项要把{action(edit)}？")
+    lines.extend(f"{n:02d} {r['productName']}（原价 {r['unitPrice']:.12g} 元/{r['unit']}）"
+                 for n, r in list(choices.items())[:10])
+    lines.append("回复行号或品名，我再一起试算。原报价未改动。" if known else "回复行号或品名即可试算。原报价未改动。")
+    raise NeedRow("\n".join(lines), {n: r["productName"] for n, r in choices.items()})
 
 
 def apply_changes(quote, edits):
