@@ -25,6 +25,7 @@ import weixin_agent
 import weixin_design
 import weixin_effect
 import weixin_orders
+import weixin_tasks
 import weixin_quote
 import weixin_quote_edit
 
@@ -68,6 +69,7 @@ def db():
                 CREATE TABLE IF NOT EXISTS drafts (id TEXT PRIMARY KEY, uid TEXT, generation TEXT, active INTEGER,
                     updated INTEGER, content TEXT);
                 CREATE INDEX IF NOT EXISTS inbox ON drafts(uid,updated);
+                CREATE TABLE IF NOT EXISTS retired_drafts AS SELECT * FROM drafts WHERE 0;
                 CREATE TABLE IF NOT EXISTS focus (draft_id TEXT PRIMARY KEY, action TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS swatches (draft_id TEXT PRIMARY KEY, mode TEXT NOT NULL,
                     image BLOB, expires INTEGER NOT NULL);
@@ -95,6 +97,8 @@ def db():
                 con.execute("ALTER TABLE quote_offers ADD COLUMN needs_edit INTEGER NOT NULL DEFAULT 0")
             cutoff = int(time.time()) - RETENTION
             con.execute("DELETE FROM drafts WHERE updated < ?", (cutoff,))
+            con.execute("DELETE FROM retired_drafts WHERE updated < ?", (cutoff,))
+            weixin_tasks.reconcile(con)
             con.execute("DELETE FROM focus WHERE draft_id NOT IN (SELECT id FROM drafts)")
             con.execute("DELETE FROM swatches WHERE expires<=? OR draft_id NOT IN (SELECT id FROM drafts WHERE active=1)",
                         (int(time.time()),))
@@ -174,11 +178,21 @@ def save_from_web(uid, source, task, tasks):
         task_id, warning = tasks.save_weixin_task(task, task_source(uid, source.id), "")
         if warning:
             raise HTTPException(409, f"{warning}（{task_id}）")
-        draft.update(taskId=task_id, syncNote="已在网页保存，后续修改请在 ERP 核对。")
+        draft.update(taskId=task_id, linkedVersion=weixin_tasks.version(task),
+                     syncNote="已在网页保存，后续修改请在 ERP 核对。")
         con.execute("DELETE FROM quote_offers WHERE draft_id=? AND quote_id IS NULL", (source.id,))
         con.execute("UPDATE drafts SET content=?, updated=? WHERE id=?",
                     (json.dumps(draft, ensure_ascii=False), int(time.time()), source.id))
         con.execute("UPDATE bindings SET revision=revision+1 WHERE generation=?", (row["generation"],))
+
+
+def delete_linked_task(tasks, task_id, source):
+    # Same lock order as printing: acquire the inbox transaction before the drawing lock.
+    with db() as con:
+        for row in con.execute("SELECT id,uid,generation,json_extract(content,'$.taskId') AS task_id FROM drafts").fetchall():
+            if row["task_id"] == task_id or (source and task_source(row["uid"], row["id"]) == source):
+                weixin_tasks.retire(con, row)
+        tasks.delete_task(task_id)
 
 
 @router.post("/code")
@@ -205,7 +219,9 @@ def unbind(user=Depends(entry)):
 def inbox(user=Depends(entry)):
     with db() as con:
         bound = con.execute("SELECT 1 FROM bindings WHERE uid=?", (user["uid"],)).fetchone()
-        rows = con.execute("SELECT * FROM drafts WHERE uid=? ORDER BY updated DESC, rowid DESC", (user["uid"],))
+        rows = con.execute("SELECT * FROM drafts WHERE uid=? AND (json_extract(content,'$.erpVersion') IS NULL "
+                           "OR json_extract(content,'$.linkedVersion') IS NOT NULL) "
+                           "ORDER BY updated DESC, rowid DESC", (user["uid"],))
         items = []
         for row in rows:
             content = json.loads(row["content"])
@@ -333,6 +349,16 @@ def review(fields, questions, asked=()):
     return Review(required, "\n".join(prompts), list(optional), form)
 
 
+def review_order(draft):
+    if not draft.get("erpVersion"):
+        return review(draft["fields"], draft.get("questions", []))
+    form = weixin_tasks.live_form(draft)
+    missing = [FIELDS[key] for key in ("dhdw", "dw", "dh", "door_type", "ys", "zmks", "fmks", "zmls", "fmls", "sl")
+               if not form.get(key)]
+    required = "请在 ERP 核对原单：" + "、".join(missing) if missing else ""
+    return Review(required, "", [], form)
+
+
 def describe(fields):
     def show(value):
         return ("是" if value else "否") if isinstance(value, bool) else str(value)
@@ -346,6 +372,8 @@ def print_hint(draft):
 
 
 def summary(draft):
+    if draft.get("erpVersion"):
+        return "【ERP 绘图任务】\n" + describe(draft["fields"])
     return (describe(draft["fields"]) or "尚未识别到明确参数。") + "\n" + (
         draft["question"] or "必填项已齐。" + print_hint(draft))
 
@@ -359,6 +387,8 @@ def sync_drawing(app, uid, account, draft_id, data, form):
         task_id, warning = app.sync_weixin_task(form, task_source(uid, draft_id), data.get("taskId", ""), account,
                                                explicit_date=explicit_date)
         data.update(taskId=task_id, syncNote=warning)
+        if not warning:
+            data["linkedVersion"] = weixin_tasks.version(weixin_tasks.catalog()[task_id])
     except (ValueError, OSError, HTTPException):
         logging.getLogger(__name__).exception("Failed to sync Weixin drawing")
         data["syncNote"] = "任务同步失败，草稿已保留。请核对后重发“生成线稿”。"
@@ -443,7 +473,8 @@ def drawing_request(text, draft=None):
 
 async def understand(body, draft, recent=(), render=None, quote=None):
     context = {"known": {f["key"]: f["value"] for f in draft["fields"]},
-               "question": draft.get("last_prompt", draft["question"]), "history": draft["text"][-1500:]}
+               "question": draft.get("last_prompt", draft["question"]),
+               "history": "" if draft.get("erpVersion") else draft["text"][-1500:]}
     if recent:
         context["recent"] = recent
     if render:
@@ -485,7 +516,10 @@ async def advance(body, draft, result):
     fields = {f["key"]: f for f in draft["fields"]}
     if result.get("lookup") and not result["fields"] and not result["questions"]:
         answers = [describe([fields[k]]) if k in fields else f"{FIELDS[k]}：未填写" for k in result["lookup"]]
-        return None, "当前草稿：" + "，".join(answers) + "。", None
+        prefix = f"ERP 任务 {draft['taskId']}：" if draft.get("erpVersion") else "当前草稿："
+        return None, prefix + "，".join(answers) + "。", None
+    if draft.get("erpVersion"):
+        return None, "当前查看的是 ERP 原单，未修改图纸。可出线稿、生成效果图或报价。另开请发“新单：客户和参数”。", None
     updates = {f["key"]: f for f in result["fields"]}
     old = fields.get("dhdw", {}).get("value")
     name = updates.get("dhdw", {}).get("value")
@@ -535,6 +569,8 @@ async def advance(body, draft, result):
             "text": text, "turn": turn, "question": question}
     if draft.get("taskId"):
         data["taskId"] = draft["taskId"]
+        if draft.get("linkedVersion"):
+            data["linkedVersion"] = draft["linkedVersion"]
     if not question:
         if draft["turn"] and not draft["question"] and updates:
             return data, "\n\n".join(filter(None, (
@@ -566,7 +602,7 @@ async def poll_delivery(body, app):
         if task and task["status"] in ("pending", "running"):
             return {"status": "pending"}
     draft = json.loads(job["content"])
-    report = await run_in_threadpool(review, draft["fields"], draft.get("questions", []))
+    report = await run_in_threadpool(review_order, draft)
     if report.required:
         result = weixin_effect.Effect("订单参数需要核对，请发“查看草稿”。")
     else:
@@ -638,7 +674,9 @@ async def receive(body: Message, request: Request):
             uid, generation = binding["uid"], binding["generation"]
             account = check_user(uid)
             if not body.images and body.text.strip("。！! ") in {"查询绑定", "绑定状态", "查看绑定"}:
-                count = con.execute("SELECT COUNT(*) FROM drafts WHERE uid=?", (uid,)).fetchone()[0]
+                count = con.execute("SELECT COUNT(*) FROM drafts WHERE uid=? AND (json_extract(content,'$.erpVersion') IS NULL "
+                                    "OR json_extract(content,'$.linkedVersion') IS NOT NULL)",
+                                    (uid,)).fetchone()[0]
                 return {"reply": f"已绑定 ERP 账号：{account}\n近 30 天微信草稿：{count} 份\n{ERP_HOME}?wx=drafts"}
             if body.text.startswith("绑定"):
                 return {"reply": f"此微信已有绑定：{account}。更换账号前请先在原 ERP 账号解除绑定。"}
@@ -646,8 +684,14 @@ async def receive(body: Message, request: Request):
             if receipt:
                 return {"reply": receipt["reply"]}
             active = con.execute("SELECT * FROM drafts WHERE generation=? AND active=1", (generation,)).fetchone()
+            if not active and not body.images and compact_request(body.text) in {
+                    "查看草稿", "确认", "确认报价", "确认生成效果图", "生成线稿", "生成效果图", "查看效果图", "查看报价单"}:
+                removed = con.execute("SELECT 1 FROM retired_drafts WHERE generation=? AND active=1",
+                                      (generation,)).fetchone()
+                if removed:
+                    return {"reply": "上一单已在 ERP 删除，微信已同步移除。请发新单资料，或发“最近订单”选择其他单子。"}
             resume = not body.images and re.fullmatch(
-                r"(?:就?按当前单|就这单|#([0-9a-fA-F]{8})\s*)试算[。！! ]*", body.text)
+                r"(?:就?按当前单|就这单|(?:ERP\s*)?#([0-9a-fA-F]{8})\s*)试算[。！! ]*", body.text, re.I)
             if resume:
                 choice = con.execute("SELECT * FROM quote_choices WHERE generation=?", (generation,)).fetchone()
                 if not choice or (not resume[1] and (not active or choice["current_id"] != active["id"])):
@@ -693,7 +737,7 @@ async def receive(body: Message, request: Request):
                 "报价单" in body.text and not re.match(
                     r"^(?:请|麻烦)?(?:帮我|我要|我想|给我)?(?:把|将|改|调整|修改|改一下)?(?:这份|这单|当前|这个|原来的)?的?报价单", body.text)))
             if (not design_message and not sample_mode and not selection and not body.images and not menu
-                    and (specified or not edit_hint or directed_edit)
+                    and (specified or not edit_hint or directed_edit or "ERP" in body.text.upper())
                     and drawing_request(body.text) in (None, "check_order")):
                 selection = weixin_orders.select(con, uid, generation, body.text, specified=specified)
             unresolved = selection.reply if selection and selection.unresolved else ""
@@ -935,13 +979,14 @@ async def receive(body: Message, request: Request):
             if quote_action in {"confirm", "view"} and "image/jpeg" not in request.headers.get("accept", ""):
                 return {"reply": "请先更新微信接单插件，再获取报价单图片。"}
             quote = await weixin_quote.prepare(quote_action, previous_quote, draft if current else None,
-                                               review, request.app.state, task_source(uid, current["id"]) if current else "")
+                                               review_order, request.app.state, task_source(uid, current["id"]) if current else "")
             reply = quote.reply
         elif menu:
             reply = (MENU + f"\n\n已绑定 ERP 账号：{account}\n接单指令：查询绑定、新单、查看草稿、生成线稿、生成效果图、查看效果图"
                      "\n出图：发参考图后说“按这张图生成效果图”，也可以先说用途再发图。"
                      "\n改图示例：修改效果图：铜色再深一点"
                      "\n切单：最近订单、切换到客户名。可直接发“生成客户名的报价单，单价1500”。"
+                     "\n共享绘图：ERP任务、ERP 客户名、ERP #任务编号 生成线稿。"
                      "\n报价示例：给这单报价，单价1000元/平方。核对后发“确认报价”，取图发“查看报价单”。"
                      "\n指定明细：门体每平1500，拉手和锁合计2000元一套，其他不报。"
                      "\n改报价：第2项单价改为100，数量改为2套。也可发“修改单樘明细”查看可改项目。"
@@ -961,7 +1006,7 @@ async def receive(body: Message, request: Request):
             elif "image/jpeg" not in request.headers.get("accept", ""):
                 reply = "请先更新微信接单插件，再发送出图要求。"
             else:
-                report = await run_in_threadpool(review, draft["fields"], draft.get("questions", []))
+                report = await run_in_threadpool(review_order, draft)
                 reply = report.required
                 if not reply and drawing != "sheet":
                     effect = await weixin_effect.prepare(drawing, state, report.form, request.app.state,
@@ -1000,7 +1045,8 @@ async def receive(body: Message, request: Request):
             if not changed.rowcount:
                 raise HTTPException(409, "绑定或草稿已变化，请重试")
             # One follow-up can resolve a name, never approve a price or replay another binding's request.
-            con.execute("DELETE FROM quote_choices WHERE generation=?", (generation,))
+            if not (view and not activate and not selection):
+                con.execute("DELETE FROM quote_choices WHERE generation=?", (generation,))
             if specified and navigation_reply and selection and not selection.row and selection.command:
                 offer_parts = weixin_quote_edit.specified_quote(selection.command)
                 if offer_parts and not offer_parts.question:
@@ -1029,6 +1075,8 @@ async def receive(body: Message, request: Request):
             leaving = new or (switch and data)
             if leaving or activate:
                 con.execute("UPDATE drafts SET active=0 WHERE generation=?", (generation,))
+            if leaving or activate or data:
+                con.execute("UPDATE retired_drafts SET active=0 WHERE generation=? AND active=1", (generation,))
             draft_id = current["id"] if current and not leaving else None
             if activate:
                 selected = con.execute("UPDATE drafts SET active=1 WHERE id=? AND uid=? AND generation=?",
@@ -1036,10 +1084,11 @@ async def receive(body: Message, request: Request):
                 if not selected.rowcount:
                     raise HTTPException(409, "所选订单已变化，请重新选择")
             if draft_id and quote:
+                source = "erp:" + draft["erpVersion"] if draft.get("erpVersion") else task_source(uid, draft_id)
                 quote = weixin_quote.commit(con, draft_id, previous_quote, quote_action, quote,
-                                            now, request.app.state, task_source(uid, draft_id))
+                                            now, request.app.state, source)
                 reply, sheet = quote.reply, quote.image
-                if quote.offer and draft.get("syncNote"):
+                if quote.offer and draft.get("syncNote") and not draft.get("erpVersion"):
                     # A fresh comparison succeeded, so the old synchronization warning is obsolete.
                     draft.pop("syncNote")
                     con.execute("UPDATE drafts SET content=? WHERE id=?", (json.dumps(draft), draft_id))
@@ -1078,7 +1127,10 @@ async def receive(body: Message, request: Request):
                 reply = AUTO_PENDING
             # Link only a finished line sheet, never an effect preview, failed plot or stale request.
             if drawing == "sheet" and sheet is not None:
-                data = draft
+                if draft.get("erpVersion"):
+                    sheet_headers.update({"X-Door-Task": draft["taskId"], "X-Door-Sync": "ok"})
+                else:
+                    data = draft
             if data:
                 draft_id = secrets.token_hex(12) if switch or not draft_id else draft_id
                 if sheet is not None or data.get("taskId"):

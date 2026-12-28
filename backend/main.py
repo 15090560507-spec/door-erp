@@ -55,6 +55,7 @@ from quote_routes import quote_router, quote_db
 from reference_pattern_routes import router as reference_pattern_router
 from door_intake import router as door_intake_router
 import weixin_intake
+import weixin_tasks
 from render_routes import render_router
 from fulfillment_routes import (
     configure_sales_order_repository as configure_fulfillment_sales_orders,
@@ -1516,6 +1517,9 @@ def _save_weixin_quote(payload, source, key):
         return quote_db.create(payload, weixin_request=key)
 
     task_id = payload["doorGroups"][0]["taskId"]
+    if task_id and source.startswith("erp:"):
+        return task_db.quote_weixin_task(task_id, source, save,
+                                         read_only_match=lambda task: source == "erp:" + weixin_tasks.version(task))
     return task_db.quote_weixin_task(task_id, source, save) if task_id else save()
 
 
@@ -1576,7 +1580,10 @@ def delete_task(task_id: str, current_user: Dict = Depends(require_roles(*TASK_R
     if not existing:
         raise HTTPException(status_code=404, detail="任务不存在")
     try:
-        task_db.delete_task(task_id)
+        if weixin_intake.DATABASE.is_file():
+            weixin_intake.delete_linked_task(task_db, task_id, existing.get("weixin_source"))
+        else:
+            task_db.delete_task(task_id)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {"success": True, "message": f"已删除任务: {task_id}"}

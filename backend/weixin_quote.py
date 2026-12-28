@@ -229,7 +229,8 @@ def linked_quote(task_id, customer):
     """Older versions discarded the chat receipt on switching. Only recover an unchanged, linked Weixin quote."""
     for match in quote_db.find_groups_by_task(task_id):
         saved = quote_db.get_by_id(match["quote_id"])
-        if (saved and saved.get("weixinRequest") and saved["customerName"] == customer
+        if (saved and saved.get("weixinRequest") and not saved["weixinRequest"].startswith("erp:")
+                and saved["customerName"] == customer
                 and len(saved["doorGroups"]) == 1 and saved["doorGroups"][0]["taskId"] == task_id):
             return saved if saved["createdAt"] == saved["updatedAt"] else None
     return None
@@ -279,16 +280,17 @@ async def prepare(action, previous, draft, review, app, source):
                 return Result(previous["summary"])
             # Render exactly the reviewed snapshot. A failed export must not create a quote.
             return Result("", image=await run_in_threadpool(jpeg, json.loads(previous["payload"])))
-        report = await run_in_threadpool(review, draft["fields"], draft.get("questions", []))
+        report = await run_in_threadpool(review, draft)
         if report.required:
             return Result("报价前还需要核对：\n" + report.required)
         task_id = draft.get("taskId", "")
-        if task_id:
+        if task_id and not draft.get("erpVersion"):
             explicit_date = any(f["key"] == "dhrq" for f in draft["fields"])
             if not await run_in_threadpool(app.weixin_task_matches, task_id, source, report.form, explicit_date):
                 return Result(f"任务 {task_id} 已在网页处理、删除或与微信参数不一致，未报价。请在 ERP 核对原图纸。")
         if action in {"view", "info"}:
-            saved = await run_in_threadpool(linked_quote, task_id, report.form["dhdw"]) if task_id else None
+            saved = (await run_in_threadpool(linked_quote, task_id, report.form["dhdw"])
+                     if task_id and not draft.get("erpVersion") else None)
             if not saved:
                 return Result("这单没有可直接取回的微信报价单。请发每平方单价，例如“单价1000元/平方”。")
             return await run_in_threadpool(saved_result, saved, action)
@@ -306,6 +308,9 @@ def commit(con, draft_id, previous, action, result, now, app, source):
     """Called only inside the binding revision check, after slow template rendering."""
     if result.offer:
         offer = result.offer
+        if source.startswith("erp:"):
+            # Shared-task quotes can only be recovered through their own binding's receipt.
+            offer["key"] = "erp:" + offer["key"]
         con.execute("INSERT OR REPLACE INTO quote_offers (draft_id, request_key, expires, payload, summary) "
                     "VALUES (?,?,?,?,?)", (draft_id, offer["key"], now + 300, json.dumps(offer["payload"]), result.reply))
     elif action == "confirm" and result.image and not previous["quote_id"]:

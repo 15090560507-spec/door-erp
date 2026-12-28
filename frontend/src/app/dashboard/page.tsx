@@ -782,7 +782,8 @@ export default function DashboardPage() {
   };
 
   const handleDeleteTask = async (task: TaskItem) => {
-    if (!window.confirm(`确认删除 ${task.customer || task.id} 的表单吗？删除后不可恢复。`)) return;
+    const notice = task.from_weixin ? "\n微信助手也会移除关联草稿和待确认操作。已保存的报价和效果图保留。" : "";
+    if (!window.confirm(`确认删除 ${task.customer || task.id} 的表单吗？删除后不可恢复。${notice}`)) return;
     try {
       await deleteTask(task.id);
       flash("表单已删除", "success");

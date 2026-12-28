@@ -36,6 +36,7 @@ def setup(tmp_path, monkeypatch):
     user = {"uid": "A", "name": "测试销售", "role": "录入员"}
     app.dependency_overrides[auth.get_current_user] = lambda: user
     monkeypatch.setattr(wx, "DATABASE", tmp_path / "drafts.db")
+    monkeypatch.setattr(wx.weixin_tasks, "TASKS_DB_FILE", tasks.file_path)
     monkeypatch.setenv("WEIXIN_INTAKE_TOKEN", TOKEN)
     monkeypatch.setattr(wx.user_db, "load_all_users", lambda: {"A": {"role": "录入员", "name": "测试销售"}, "B": {"role": "绘图员"}})
     monkeypatch.setattr(door_intake.ai_config_db, "get", lambda: dict(baseUrl="https://example.invalid", apiKey="test", model="mock"))
@@ -327,23 +328,74 @@ def test_failed_or_stale_sheet_and_effect_do_not_create_task(preview, setup):
     assert not main.task_db.load_all_tasks()
 
 
-@pytest.mark.parametrize("change", [{"status": "待初审"}, {"ref_text": "网页记录"}, {"quote_status": "已报价"}, None])
-def test_never_replace_erp_changes_or_recreate_deleted_task(preview, change):
+@pytest.mark.parametrize("change", [{"status": "待初审"}, {"ref_text": "网页记录"}, {"quote_status": "已报价"}])
+def test_never_replace_erp_changes(preview, change):
     import main
     send, _, _, model = preview
     task_id = send("sheet", "生成线稿").headers["x-door-task"]
-    if change:
-        main.task_db.update_task(task_id, change)
-    else:
-        main.task_db.delete_task(task_id)
+    main.task_db.update_task(task_id, change)
     original = main.task_db.load_all_tasks()
     answer(model, "改成1850", dw=1850)
-    assert ("未覆盖" if change else "未重新建单") in send("edit", "改成1850").json()["reply"]
+    assert "未覆盖" in send("edit", "改成1850").json()["reply"]
     assert send("sheet2", "生成线稿").headers["x-door-sync"] == "check"
     assert main.task_db.load_all_tasks() == original
     send("new", "新单：改成1850")
     assert task_id not in send("view", "查看草稿").json()["reply"]
     assert main.task_db.load_all_tasks() == original
+
+
+@pytest.mark.parametrize("historical", [False, True])
+def test_erp_deletion_closes_active_draft_and_offers(preview, setup, quotes, historical):
+    import main
+    send, render, _, _ = preview
+    task_id = send("sheet", "生成线稿").headers["x-door-task"]
+    send("offer", "单价1200元/平")
+    if historical:
+        main.task_db.delete_task(task_id)
+    else:
+        main.delete_task(task_id, setup[1])
+    assert "ERP 删除" in send("save", "确认报价").json()["reply"]
+    assert "ERP 删除" in send("sheet2", "生成线稿").json()["reply"]
+    assert "杭州张老板" not in send("recent", "最近订单").json()["reply"]
+    assert not setup[0].get(PATH + "/drafts").json()["items"]
+    assert not main.task_db.load_all_tasks() and not quotes.get_all()
+    render.assert_not_called()
+    pricing.jpeg.assert_not_called()
+
+
+def test_delete_one_task_does_not_drop_other_drafts(preview, setup):
+    import main
+    send, _, _, model = preview
+    old = send("sheet", "生成线稿").headers["x-door-task"]
+    add_single_door(send, model, "杭州张老板")
+    main.delete_task(old, setup[1])
+    recent = send("recent", "最近订单").json()["reply"]
+    assert "870×2120" in recent and "1800×2400" not in recent
+    assert "870" in send("view", "查看草稿").json()["reply"]
+    active_id = send("new-sheet", "生成线稿").headers["x-door-task"]
+    send("render", "生成效果图")
+    main.delete_task(active_id, setup[1])
+    assert "ERP 删除" in send("confirm", "确认").json()["reply"]
+    preview[1].assert_not_called()
+
+
+def test_erp_delete_during_print_prevents_stale_reply(preview, setup):
+    import main
+    send, *_ = preview
+    task_id = send("sheet", "生成线稿").headers["x-door-task"]
+    setup[0].app.state.render_weixin_sheet.side_effect = lambda _: main.delete_task(task_id, setup[1]) and b"obsolete"
+    assert send("printing", "重新生成线稿").status_code == 409
+    assert not main.task_db.load_all_tasks()
+    assert not setup[0].get(PATH + "/drafts").json()["items"]
+
+
+def test_missing_erp_store_is_not_a_delete(preview, setup, monkeypatch, tmp_path):
+    send, *_ = preview
+    send("sheet", "生成线稿")
+    with monkeypatch.context() as m:
+        m.setattr(wx.weixin_tasks, "TASKS_DB_FILE", tmp_path / "offline.json")
+        assert send("missing-erp", "查看草稿").status_code == 503
+    assert "杭州张老板" in send("recovered", "查看草稿").json()["reply"]
 
 
 def test_manual_import_shares_link_and_rejects_other_users_or_stale_forms(preview, setup):
@@ -720,6 +772,130 @@ def test_quote_preview_labels_different_styles_and_project(preview, quotes):
 
 
 BUNDLE = "报价单价按1500每平，铝胶滑盖拉手和安智杰指纹锁按2000元一套，其他的不需要报价。"
+
+
+def web_drawing(setup, customer="台州林虹", width=1800):
+    import main
+    draft = setup[0].get(PATH + "/drafts").json()["items"][0]
+    fields = setup[0].get(PATH + "/drafts/" + draft["id"]).json()["fields"]
+    form = wx.review(fields, []).form
+    form.update(dhdw=customer, dw=width, dh=2980, ddh="WX-081", gdmc="东区大门", customCadDetail="raw-only")
+    return main.create_task(main.TaskCreateRequest(params=form, ref_text="私人备注不传微信"), setup[1])
+
+
+def test_shared_erp_select_render_and_quote_read_only(preview, setup, quotes):
+    import main
+    send, render, side, model = preview
+    task = web_drawing(setup)
+    task_id = task["id"]
+    main.task_db.update_task(task_id, {"status": "待初审"})
+    before = main.task_db.get_task(task_id)
+    model.reset_mock()
+    listing = send("list", "ERP绘图任务").json()["reply"]
+    assert task_id in listing and "台州林虹" in listing and "待初审" in listing
+    info = send("open", "查一下台州林虹的订单").json()["reply"]
+    assert "台州林虹" in info and "2980" in info and "ERP" in info, info
+    assert "私人备注" not in info and "raw-only" not in info
+    assert len(setup[0].get(PATH + "/drafts").json()["items"]) == 1
+    sheet = send("sheet", f"ERP #{task_id} 生成线稿")
+    assert sheet.headers["x-door-task"] == task_id
+    assert setup[0].app.state.render_weixin_sheet.call_args.args[0]["customCadDetail"] == "raw-only"
+    assert "台州林虹" in send("effect", "生成效果图").json()["reply"]
+    assert send("approve", "确认").content.startswith(b"\xff\xd8")
+    assert side.call_args.args[0]["customCadDetail"] == "raw-only"
+    render.assert_called_once()
+    assert "10046 元" in send("price", "台州林虹的" + BUNDLE).json()["reply"]
+    assert send("save", "确认报价").content == b"quote-jpeg"
+    assert quotes.get_by_id(1)["doorGroups"][0]["taskId"] == task_id
+    model.assert_not_awaited()
+    answer(model, "宽改1900", dw=1900)
+    assert "未修改" in send("edit", "宽改1900").json()["reply"]
+    assert main.task_db.get_task(task_id) == before and len(main.task_db.load_all_tasks()) == 1
+
+
+def test_erp_task_updated_then_deleted_invalidates_approvals(preview, setup, quotes):
+    import main
+    send, render, *_ = preview
+    task = web_drawing(setup)
+    assert "10046 元" in send("quote", "台州林虹的" + BUNDLE).json()["reply"]
+    main.task_db.update_task(task["id"], {"params": dict(task["params"], dw=2000)})
+    assert "没有有效" in send("stale", "确认报价").json()["reply"]
+    assert "2000" in send("read", "查看草稿").json()["reply"]
+    assert not quotes.get_all()
+    send("render", "生成效果图")
+    main.delete_task(task["id"], setup[1])
+    assert "ERP 删除" in send("confirm", "确认").json()["reply"]
+    render.assert_not_called()
+    assert "未找到" in send("missing-erp", "ERP 台州林虹").json()["reply"]
+
+
+def test_shared_erp_disambiguation_and_direct_access(preview, setup, quotes):
+    send, *_ = preview
+    first = web_drawing(setup)
+    second = web_drawing(setup, width=2000)
+    for query in ("ERP 东区大门", "ERP WX-081", "台州林虹的" + BUNDLE):
+        reply = send(query, query).json()["reply"]
+        assert first["id"] in reply and second["id"] in reply and "多份" in reply, reply
+    assert "杭州张老板" in send("current", "查看草稿").json()["reply"]
+    assert "10046 元" in send("choose", "#" + first["id"] + " 试算").json()["reply"]
+    assert not quotes.get_all()
+
+
+def test_erp_lookup_ai_customer_and_follow_after_web_edit(preview, setup):
+    import main
+    send, _, _, model = preview
+    task = web_drawing(setup)
+    payload = {"fields": {}, "questions": [], "lookup": ["dh"],
+               "tool": {"name": "lookup", "target": {"customer": "台州林虹"}}}
+    model.return_value = {"choices": [{"message": {"content": json.dumps(payload)}}]}
+    reply = send("height", "台州林虹那张门有多高").json()["reply"]
+    assert "2980" in reply and task["id"] in reply and "2400" not in reply
+    send("back", "切换到杭州张老板")
+    task_id = send("line", "生成线稿").headers["x-door-task"]
+    current = main.task_db.get_task(task_id)
+    main.task_db.update_task(task_id, {"params": dict(current["params"], dh=2500)})
+    assert "2500" in send("refresh", "查看草稿").json()["reply"]
+    assert send("line-again", "生成线稿").headers["x-door-task"] == task_id
+    assert setup[0].app.state.render_weixin_sheet.call_args.args[0]["dh"] == 2500
+
+
+def test_shared_erp_cannot_read_colleague_draft_or_offer(preview, setup, quotes, monkeypatch):
+    client, user, _, send = setup
+    task_id = send("sheet", "生成线稿").headers["x-door-task"]
+    send("price", "单价1200元/平")
+    send("save", "确认报价")
+    private_id = client.get(PATH + "/drafts").json()["items"][0]["id"]
+    monkeypatch.setattr(wx.user_db, "load_all_users", lambda: {"B":{"name":"销售乙", "role":"录入员"}})
+    user.update(uid="B", name="销售乙")
+    send("bind-b", client.post(PATH + "/code").json()["command"], peer="b")
+    reply = send("find", "ERP #" + task_id, peer="b").json()["reply"]
+    assert "杭州张老板" in reply and private_id not in reply and "2400" in reply
+    assert not client.get(PATH + "/drafts").json()["items"]
+    assert client.get(PATH + "/drafts/" + private_id).status_code == 404
+    assert "没有可直接取回" in send("other-offer", "查看报价单", peer="b").json()["reply"]
+    assert len(quotes.get_all()) == 1
+    send("colleague-price", "单价1800元/平", peer="b")
+    assert send("colleague-save", "确认报价", peer="b").content == b"quote-jpeg"
+    assert send("colleague-view", "查看报价单", peer="b").headers["x-door-quote"] == "2"
+    assert pricing.linked_quote(task_id, "杭州张老板")["id"] == 1
+
+
+def test_shared_and_private_view_same_task_no_duplicate(preview, setup, quotes):
+    import main
+    send, *_ = preview
+    task_id = send("sheet", "生成线稿").headers["x-door-task"]
+    before = main.task_db.get_task(task_id)
+    shown = send("find", "查看ERP里面杭州张老板的订单").json()["reply"]
+    assert task_id in shown and "读取 ERP 原单" in shown
+    assert send("list", "最近订单").json()["reply"].count("杭州张老板") == 1
+    assert "需渲染正面" in send("request", f"ERP #{task_id} 生成正面效果图订单").json()["reply"]
+    assert "6480 元" in send("rate", "杭州张老板报价单价1500").json()["reply"]
+    assert send("ok", "确认报价").content == b"quote-jpeg"
+    assert main.task_db.get_task(task_id) == before
+    main.delete_task(task_id, setup[1])
+    assert not setup[0].get(PATH + "/drafts").json()["items"]
+    assert "杭州张老板" not in send("after", "最近订单").json()["reply"]
+    assert quotes.get_by_id(1)["customerName"] == "杭州张老板"
 
 
 def test_wx_bundle_named_voice_after_drawing_and_switch(preview, quotes, monkeypatch):

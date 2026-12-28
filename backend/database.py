@@ -654,13 +654,17 @@ class TaskDatabaseManager:
                 self._atomic_save(tasks)
             return task_id, ""
 
-    def quote_weixin_task(self, task_id, source, save):
+    def quote_weixin_task(self, task_id, source, save, *, read_only_match=None):
         """Keep a linked drawing stable while saving the confirmed price."""
         with self._lock:
             with open(self.file_path, encoding="utf-8") as f:
                 tasks = json.load(f)
-            task = next((t for t in tasks if t["id"] == task_id and t.get("weixin_source") == source), None)
-            if not task or task.get("weixin_locked"):
+            task = next((t for t in tasks if t["id"] == task_id), None)
+            if read_only_match:
+                if not task or not read_only_match(task):
+                    raise ValueError("原图纸已修改或删除")
+                return save()
+            if not task or task.get("weixin_source") != source or task.get("weixin_locked"):
                 raise ValueError("原图纸已修改或删除")
             saved = save()
             if task.get("quote_status") != "已报价":

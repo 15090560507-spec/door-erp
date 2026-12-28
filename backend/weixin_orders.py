@@ -5,6 +5,8 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import NamedTuple
 
+import weixin_tasks
+
 
 class Selection(NamedTuple):
     row: sqlite3.Row | None = None
@@ -61,12 +63,34 @@ def label(row):
     size = "×".join(str(fields[k]) for k in ("dw", "dh") if fields.get(k))
     details = [fields.get("dhdw") or "未填客户", fields.get("door_type"), size,
                fields.get("gdmc"), fields.get("ddh"), data.get("taskId"), date]
+    if data.get("erpVersion"):
+        task = weixin_tasks.catalog().get(data["taskId"])
+        if task:
+            return weixin_tasks.label(task) + ("（当前）" if row["active"] else "")
     return f"#{row['id'][:8]} " + " · ".join(str(s) for s in details if s) + ("（当前）" if row["active"] else "")
 
 
 def select(con, uid, generation, text, *, specified=False):
     # Keep prices intact: never turn separate numbers or a comma into a new unit price.
     compact = re.sub(r"\s+", "", text).strip("。！!？?.")
+    page = re.fullmatch(r"(?:请|帮我)?(?:查看|查一下|查|列出|看看)?(?:最近)?(?:ERP(?:系统)?(?:里面?的?|中的?|的)?"
+                        r"(?:最近)?(?:绘图任务|图纸任务|任务|订单|单子)|绘图任务|图纸任务)(?:列表)?(?:第?(\d{1,5})页?)?", compact, re.I)
+    if page:
+        return Selection(reply=weixin_tasks.listing(list(weixin_tasks.catalog().values()), max(1, int(page[1] or 1))))
+    explicit = bool(re.search("ERP|绘图任务|图纸任务", compact, re.I))
+    lookup = re.fullmatch(r"(?:请|麻烦)?(?:帮我)?(?:查一下|查询|查|查看|看看|打开|调出)(.+?)的?(?:订单|单子|参数|任务|图纸)", compact)
+    if explicit or lookup:
+        if compact.startswith(("新单", "另开一单", "新订单", "开新单")):
+            return None
+        compact = re.sub(r"(?:在|从)?ERP(?:系统)?(?:里面?的?|中的?|的)?(?:绘图任务|图纸任务|任务|订单)?|绘图任务|图纸任务",
+                         "", compact, count=1, flags=re.I).strip("，,:：")
+        compact = re.sub(r"^(?:请|麻烦)?(?:帮我)?(?:查一下|查询|查看|看看|查|打开|调出)", "", compact)
+        if not ACTION.search(compact):
+            compact = re.sub(r"(?:的)?(?:订单|单子|参数|任务|图纸)$", "", compact)
+        if not compact:
+            return Selection(reply=weixin_tasks.listing(list(weixin_tasks.catalog().values())))
+        if not specified and not ACTION.search(compact) and not compact.startswith(("#", "切换", "切到", "选单", "选择")):
+            compact = "切换到" + compact
     recent = re.fullmatch(r"(?:查看)?(?:最近订单|历史订单|订单列表|草稿列表|最近草稿)(\d{1,4})?", compact)
     switch = re.fullmatch(r"(?:切换到|切换至|切换|切到|选单|选择)(.+)", compact)
     code = re.fullmatch(r"#([0-9a-fA-F]{8})(.*)", compact)
@@ -109,6 +133,8 @@ def select(con, uid, generation, text, *, specified=False):
 
     rows = con.execute("SELECT * FROM drafts WHERE uid=? AND generation=? ORDER BY updated DESC, rowid DESC",
                        (uid, generation)).fetchall()
+    if not code and not (switch and target.startswith("#")):
+        rows = weixin_tasks.unique(rows)
     if recent:
         page = max(1, int(recent[1] or 1))
         start = (page - 1) * PAGE_SIZE
@@ -137,6 +163,22 @@ def select(con, uid, generation, text, *, specified=False):
     if specified and not matches and not code and len(target) >= 2:
         matches = [row for row in rows if any(f["key"] == "dhdw" and str(f["value"]).endswith(target)
                                               for f in json.loads(row["content"])["fields"])]
+    shared = any(json.loads(row["content"]).get("erpVersion") for row in matches)
+    if explicit or not matches or shared:
+        # A shared task may supply geometry, never another user's chat or saved quote.
+        retrieve = re.fullmatch(r"(?:查看)?报价单?(?:的?图(?:片)?)?", command)
+        partial = (explicit or bool(lookup)) and command == "查看草稿"
+        tasks = weixin_tasks.find(target, partial=partial) if explicit or not retrieve else []
+        if len(tasks) > 1:
+            return Selection(command=command, reply=weixin_tasks.listing(tasks, heading="找到多份 ERP 绘图任务，请选编号"))
+        if tasks and (explicit or not matches):
+            if retrieve:
+                command = "查看报价单"
+            elif command in ("订单图", "订货单", "订货单图"):
+                command = "生成线稿"
+            return Selection(weixin_tasks.open_task(con, uid, generation, tasks[0]), command)
+        if explicit or lookup:
+            return Selection(command=command, reply=f"ERP 未找到“{target}”的绘图任务。请核对客户、订单号或任务编号。")
     if not matches:
         if specified:
             current = next((row for row in rows if row["active"]), None)
