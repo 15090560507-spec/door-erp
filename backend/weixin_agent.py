@@ -56,13 +56,18 @@ doors 用 quantity 改订购樘数；size 用 width 和 height 改计价毫米�
 framePlusTrim 用 price 写门套每平单价，门框和门套分算；outerArea 切回外围面积；
 rename 用 target 和 label 改明细品名；notice 用 label 替换报价备注。不要补默认值、计算金额或写部分修改，信息不足 edits 传 []。
 sheet 黑白线稿，effect 单张效果图，front/back/both 带正面/背面/双面效果图的订单，view 取效果图或查进度；
+edit 在上一张图上做局部调整，不是从头生成。context.render.previousMode 表示本单上次渲染的版式，
+preview 是单图，front/back/both 是正面/背面/双面效果图订单。followingImage 为真表示正在接着讨论上一次出图。
+刚出图后，用户对外观提出调整时，即使没说“图”或客户名，也返回 {"fields":{},"questions":[],"tool":{"name":"edit"}}。
+例如“门扇的线条太粗了 改细一点”“让中间看起来更通透，其他不动”。不限于这些措辞，不必把要求映射到订单参数。
+只选工具，系统会将原话用于改图。不能编造改动或代替用户确认。咨询、评价但没要求改动时用 chat。
 要求按用户另发的图片配色时，在 effect/front/back/both 工具中另加 "colorSample":true，等待一张色板。
 需要参考本人图片的款式、部件或整体风格时，在 effect/front/back 工具中加 referenceParts 数组，按图片顺序，
 每张填 自动匹配、门扇、门框、门套、圆盘、花枝、线条、拉手、玻璃、纹理、色板 之一，不明用途填自动匹配。
 刚发一张图后说“就照这个样子做”是 {"name":"effect","referenceParts":["自动匹配"]}。参考图不是客户名。
 context.render.attached 表示本轮附图数量。渲染参考图不得当作订单资料录入，只有明确要求按颜色配色时才用 colorSample。
 “做张订单效果图，颜色照我后面发的样品”是 front 加 colorSample:true。只给色号或文字颜色不算色板。
-context.render 是当前单尚待确认的渲染要求或暂存的色板，并非生产色号。此时只补充调深、调浅的要求，
+context.render 有 hasSwatch 键时有待确认的渲染要求或暂存的色板，并非生产色号。此时只补充调深、调浅的要求，
 用 darken 或 lighten，例如“这回门板的明度往下压一点”是 darken。只限当前单，不填 fields，不修改生产参数。
 resize 相对修改门框高度或宽度，axis 用 dh 或 dw，delta 为有符号整数毫米，只填本轮明确的增减量；
 clarify 无法确定指代、多个不相容的操作、越权或没有对应工具时请用户核对。
@@ -87,7 +92,7 @@ class Reference(BaseModel):
 class Tool(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     name: Literal["chat", "quote_and_render", "orders", "open", "lookup", "compare", "quote_count", "quote_info", "quote_image",
-                  "price", "quote_edit", "quote_items", "sheet", "effect", "front", "back", "both", "view", "resize", "darken", "lighten", "clarify"]
+                  "price", "quote_edit", "quote_items", "sheet", "effect", "front", "back", "both", "view", "edit", "resize", "darken", "lighten", "clarify"]
     target: Reference = Field(default_factory=Reference)
     other: Reference | None = None
     unitPrice: float | None = Field(default=None, gt=0, le=9999999.99, allow_inf_nan=False)
@@ -243,13 +248,50 @@ def mentioned_customers(text, rows=()):
                                    and re.search(r"(?<![a-zA-Z])" + name + r"(?![a-zA-Z])", text)))}
 
 
-def plan(con, uid, generation, text, result, labels, *, unresolved=False):
+def can_edit_image(text):
+    # A preservation clause ("其他地方不要改") is not a cancellation of the requested edit.
+    text = re.sub(r"(?:其他|其它|其余|剩下的?)(?:的)?(?:地方|部分|位置|细节)?(?:都|一律)?(?:不要|不用|别|不)(?:再)?(?:改动?|调整|变动?|动)", "", text)
+    return not re.search(
+        r"报价|单价|计价|订单参数|生产|下单|录入|开新单|改订单|改图纸|门框[宽高]|门扇厚|"
+        r"确认|取消|假如|如果|暂不|先不|(?:不要|不用|别|无需|不想)(?:再)?(?:改|调|生成|渲染|出图)|"
+        r"^(?:还是)?不改|怎么办|怎么改|如何修改", text) and bool(re.search(r"\w", text))
+
+
+def image_followup(result, text, render):
+    """Keep legacy drawing responses and narrow visual clarifications on the same checked edit path."""
+    if result.get("drawing") == "edit" and "tool" not in result:
+        return {**result, "drawing": None, "tool": {"name": "edit"}}
+    if (not render or not render.get("previousMode") or result.get("orderIntent") == "new"
+            or result.get("lookup") or result.get("drawing") not in (None, "effect")):
+        return result
+    tool = result.get("tool")
+    if tool is not None and (not isinstance(tool, dict) or tool.get("name") not in {"clarify", "effect"}
+                             or tool.get("target") or tool.keys() - {"name", "target"}):
+        return result
+    # Some models still ask for a customer on an elliptical follow-up. Never infer an order change.
+    if ((render.get("followingImage") or re.search(r"效果图|渲染图|这张图", text))
+            and can_edit_image(text) and not re.search(r"订单|尺寸|线稿|换单|重新生成|参考图|[?？]", text)
+            and re.search(r"线条|竖条|条纹|纹理|花纹|装饰|高光|反光|光泽|阴影|质感|色调", text)
+            and re.search(r"(?:再|改|调|弄|做|稍微|稍|更).{0,5}(?:一?点|一?些|一点儿|一点点|一档)", text)):
+        # Visual feedback is not permission to write a new style to the production door.
+        if any(f["key"] not in {"zmks", "fmks"} for f in result["fields"]):
+            return {"fields": [], "questions": [], "tool": {"name": "clarify"}}
+        return {"fields": [], "questions": [], "tool": {"name": "edit"}}
+    return result
+
+
+def plan(con, uid, generation, text, result, labels, *, unresolved=False, render=None):
     """Resolve one tool call without modifying any ERP order."""
     try:
         tool = Tool.model_validate(result["tool"])
     except ValidationError:
         return Plan(reply=UNCLEAR)
     name, target = tool.name, tool.target
+    if (name == "clarify" and render and render.get("previousMode") and not unresolved
+            and target == Reference() and not tool.other and not re.search(r"报价|单价|线稿|查单", text)
+            and (re.search("这张|刚才那张|效果图|渲染图", text)
+                 or (render.get("followingImage") and re.search("外观|看起来", text)))):
+        return Plan(reply="是想调整刚才那张效果图吗？想改哪个位置、改成什么样？图和订单都还没改。")
     if (name == "clarify" or result["fields"] or result["questions"] or result.get("drawing")
             or (tool.colorSample and name not in {"effect", "front", "back", "both"})
             or (tool.referenceParts and (tool.colorSample or name not in {"effect", "front", "back"}))
@@ -349,6 +391,14 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False):
         value = re.sub(r"^(?:请|麻烦)?(?:帮我)?(?:给|为|把)?(?:刚才|之前)?(?:那|这)?(?:个|张|份)?(?:订单|单子|单)?的?[,，:： ]*", "", value)
         action = weixin_quote_edit.specified_quote(value, names=tool.itemNames)
         return Plan(row, quote=action or weixin_quote.SpecifiedQuote(question=weixin_quote_edit.ITEM_QUESTION))
+    if name == "edit":
+        if not row["active"] or target.previous or target.day or unresolved or not can_edit_image(text):
+            return Plan(reply="没能确定要改的效果图，本次未改图或修改订单。请核对客户和改图要求。")
+        if not render or not render.get("previousMode"):
+            return Plan(reply="这单还没有可修改的图，请先发“生成效果图”。")
+        if not render.get("followingImage") and not re.search(r"图|渲染|刚才那张|上一?张", text):
+            return Plan(reply="是想修改上次的效果图，还是改订单参数？本次未改动。")
+        return Plan(row, drawing="edit")
     if NEGATION.search(text):
         return Plan(reply=UNCLEAR)
     if tool.referenceParts:

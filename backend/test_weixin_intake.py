@@ -492,6 +492,63 @@ def test_edit_uses_previous_result_once_and_preserves_order(preview):
     assert render.call_count == 2 and line.call_count == 1
 
 
+@pytest.mark.parametrize(("text", "decision"), [
+    ("门扇的线条太粗了 改细一点", {"tool": {"name": "clarify", "target": {}}}),
+    ("线条再细一点，其他地方不要改", {"tool": {"name": "edit"}}),
+    ("门扇的线条太粗了 改细一点", {"fields": {"zmks": {"quote": "改细一点", "value": "细线条"}}}),
+    ("效果图门扇的线条太粗了 改细一点", {"tool": {"name": "effect"}}),
+    ("把中间做得更通透，四周保持原样", {"tool": {"name": "edit"}}),
+    ("中间的装饰再收敛一些", {"drawing": "edit"}),
+])
+def test_visual_followup_after_delivery_reuses_order_image(preview, setup, text, decision):
+    import main
+    send, render, line, model = preview
+    before = main.task_db.load_all_tasks()
+    send("start", "生成正面效果图订单")
+    ticket = send("confirm", "确认", auto_delivery=True).json()["delivery"]
+    assert send("delivered", "", delivery=ticket).content == b"composite"
+    first = render.call_args.args[0]
+    payload = {"fields": {}, "questions": [], **decision}
+    model.return_value = {"choices": [{"message": {"content": json.dumps(payload)}}]}
+    reply = send("request", text).json()["reply"]
+    assert "杭州张老板" in reply and "修改正面效果图" in reply and text in reply and "确认" in reply, reply
+    assert "最近订单" not in reply
+    messages = model.call_args.kwargs["json"]["messages"]
+    context = json.loads(json.loads(messages[1]["content"])["context"])
+    assert context["render"] == {"previousMode": "front", "followingImage": True}
+    assert "base64" not in messages[1]["content"]
+    render.assert_called_once()
+    assert send("accept", "确认").content == b"composite"
+    assert render.call_count == 2 and line.call_count == 1
+    request = render.call_args.args[0]
+    assert request.style_reference["role"] == "previous" and request.line_art == first.line_art
+    assert text in request.prompt and "未指定的部分保持图2不变" in request.prompt
+    assert main.task_db.load_all_tasks() == before
+
+
+def test_visual_followup_does_not_guess_side_or_borrow_other_draft(preview):
+    send, render, _, model = preview
+    send("start", "生成双面效果图订单")
+    assert send("confirm", "确认").content == b"composite"
+    tool_reply(model, "edit")
+    question = send("ask", "门扇的线条太粗了，改细一点").json()["reply"]
+    assert "指定改哪一面" in question, question
+    reply = send("back", "反面的线条改细一点").json()["reply"]
+    assert "修改反面效果图" in reply and "共 1 张" in reply
+    send("no", "取消")
+    tool_reply(model, "clarify")
+    reply = send("vague", "这张看起来还是差点意思").json()["reply"]
+    assert "刚才那张效果图" in reply and "最近订单" not in reply
+    tool_reply(model, "edit")
+    for text in ("先别改效果图", "如果把门扇的线条改细一点", "生产门框宽改为1850"):
+        assert "可能产生费用" not in send(text, text).json()["reply"]
+    add_single_door(send, model)
+    tool_reply(model, "edit")
+    assert "没有可修改的图" in send("other", "门扇的线条太粗了 改细一点").json()["reply"]
+    assert "render" not in json.loads(json.loads(model.call_args.kwargs["json"]["messages"][1]["content"])["context"])
+    assert render.call_count == 2
+
+
 @pytest.fixture
 def quotes(setup, monkeypatch, tmp_path):
     import main

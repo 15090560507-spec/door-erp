@@ -906,6 +906,10 @@ async def receive(body: Message, request: Request):
             if same_order and not body.images and (pending or offer):
                 render = {"mode": pending["mode"] if pending else last_mode,
                           "hasSwatch": bool(pending and pending["image"]), "tone": weixin_effect.offer_tone(offer)}
+            if same_order and not body.images and has_render:
+                following = bool(history and history[0]["current"] and history[0]["action"] in {
+                    "confirm", "edit", "view", "effect", "front", "back", "both"})
+                render = {**(render or {}), "previousMode": state["display"], "followingImage": following}
             quote_context = None
             if previous_quote and not inline and not body.images:
                 quote_context = await run_in_threadpool(weixin_quote.context, previous_quote)
@@ -916,6 +920,8 @@ async def receive(body: Message, request: Request):
                 render = {"mode": last_mode, "attached": len(body.images)}
             result = await understand(body.model_copy(update={"images":[]}) if caption else body, draft,
                                       () if inline or body.images else history, render, quote_context)
+            if not body.images and not inline and not unresolved and not mixed and not specified:
+                result = weixin_agent.image_followup(result, body.text, render)
             # Older models sometimes return a current-order drawing/lookup despite an explicit customer.
             if (not body.images and not inline and "tool" not in result and not result["fields"]
                     and not result["questions"] and result.get("orderIntent") not in ("new", "clarify")
@@ -928,7 +934,7 @@ async def receive(body: Message, request: Request):
             if specified and (not isinstance(result.get("tool"), dict) or result["tool"].get("name") != "quote_items"):
                 result = {"fields": [], "questions": [], "tool": {"name": "clarify"}}
             elif not specified and edit_hint and not inline and not unresolved and (not isinstance(result.get("tool"), dict)
-                    or result["tool"].get("name") != "quote_edit"):
+                    or result["tool"].get("name") not in {"quote_edit", "edit"}):
                 result = {"fields": [], "questions": [], "tool": {"name": "quote_edit"}}
             # Let the model decide intent, but require fresh customer evidence and order details.
             if caption and (not isinstance(result.get("tool"), dict) or result["tool"].get("name") not in {"effect", "front", "back"}):
@@ -936,7 +942,7 @@ async def receive(body: Message, request: Request):
             elif "tool" in result and not inline and (not body.images or caption):
                 with db() as con:
                     plan = weixin_agent.plan(con, uid, generation, body.text, result, FIELDS,
-                                             unresolved=bool(unresolved))
+                                             unresolved=bool(unresolved), render=render)
                     chat = plan.chat
                     if plan.render_row:
                         other_draft, other_state, _ = order_state(con, plan.render_row)
@@ -971,9 +977,6 @@ async def receive(body: Message, request: Request):
             elif inline or (current and independent_order(body, result)):
                 switch = True
                 draft = empty_draft()
-            elif result.get("drawing") == "edit" and result.get("orderIntent") not in ("new", "clarify"):
-                if state and re.search("图|上[一张]|刚才那张", body.text) and not re.search("取消|别改|不要改|订单|草稿", body.text):
-                    drawing = "edit"
             elif result.get("orderIntent") not in ("new", "clarify") and not re.search(
                 r"别|不|取消|暂停|修改|改成|改为", body.text
             ):

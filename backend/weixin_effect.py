@@ -242,7 +242,8 @@ async def prepare(action, state, form, app, edit="", *, swatch=None, tone="", de
         if edit:
             adjustment = f"本次调色：{TONES[tone]}。\n" if tone else ""
             return Effect(
-                f"给{form['dhdw']}这单修改{sides}效果图，保留原线稿和订单参数。\n{edit}\n{adjustment}"
+                f"我会沿用{form['dhdw']}这单的上一版，修改{sides}效果图：\n{edit}\n{adjustment}"
+                "其余部分按原图保留，线稿和订单参数不变。\n"
                 f"共 {len(missing)} 张，调用 {config['name']} 可能产生费用。"
                 "请在 5 分钟内回复“确认”改图，或回复“取消”。", offer=signature)
         target = ORDERS.get(mode, "正面效果图")
