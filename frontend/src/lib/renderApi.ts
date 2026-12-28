@@ -300,15 +300,23 @@ export async function listRenderConversations(signal: AbortSignal) {
   return data.history || [];
 }
 
-export async function getRenderConversation(id: string) {
-  const {data} = await api.get<{tasks:RenderTask[]; answers:RenderAnswer[]}>("/render/conversations/"+encodeURIComponent(id));
+export async function getRenderConversation(id: string, signal?: AbortSignal) {
+  const {data} = await api.get<{tasks:RenderTask[]; answers:RenderAnswer[]}>("/render/conversations/"+encodeURIComponent(id), {signal, timeout:20000});
   return data;
 }
 
-export async function changeRenderConversation(id: string, patch: {name?:string; pinned?:boolean} | null) {
-  const path = "/render/conversations/"+encodeURIComponent(id);
-  if (patch) await api.patch(path,patch);
-  else await api.delete(path);
+export type ConversationPatch = {name:string} | {pinned:boolean} | null;
+
+export async function changeRenderConversations(ids: string[], patch: ConversationPatch) {
+  const options = {timeout:12000};
+  if (ids.length===1) {
+    const path = "/render/conversations/"+encodeURIComponent(ids[0]);
+    if (patch) await api.patch(path,patch,options);
+    else await api.delete(path,options);
+    return;
+  }
+  if (patch && "name" in patch) throw new Error("只能重命名单条对话");
+  await api.post("/render/conversations/batch",{ids,action:!patch?"delete":patch.pinned?"pin":"unpin"},options);
 }
 
 export async function createRenderTask(input: {

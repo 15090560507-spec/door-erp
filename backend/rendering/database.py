@@ -25,6 +25,10 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _thread_id(record: dict) -> str:
+    return (record.get("chat") or {}).get("threadId") or record.get("threadId") or record["id"]
+
+
 class JsonTable:
     def __init__(self, file_path: str, default: Any):
         self.file_path = file_path
@@ -213,7 +217,7 @@ class RenderDatabase:
         groups = {}
         for records, kind in ((self.tasks.load(), "tasks"), (self.answers.load().get(uid, []), "answers")):
             for record in records:
-                thread = (record.get("chat") or {}).get("threadId") or record.get("threadId") or record["id"]
+                thread = _thread_id(record)
                 if (key and thread != key) or prefs.get(thread, {}).get("deleted"):
                     continue
                 groups.setdefault(thread, {"tasks": [], "answers": []})[kind].append(record)
@@ -238,17 +242,30 @@ class RenderDatabase:
         return sorted(summaries, key=lambda item: item["updatedAt"], reverse=True)
 
     def change_conversation(self, uid: str, key: str, patch: dict):
-        if not self.conversation_history(uid, key):
-            return None
+        return self.change_conversations(uid, [key], patch)
+
+    def change_conversations(self, uid: str, keys: list[str], patch: dict) -> bool:
+        # Validate the entire selection against shared drawings and this user's
+        # own answers, without materializing a full conversation per checkbox.
+        selected = set(keys)
+        if not selected or "" in selected:
+            return False
+        missing = selected.difference(_thread_id(item) for item in self.tasks.load())
+        if missing:
+            missing.difference_update(_thread_id(item) for item in self.answers.load().get(uid, []))
+        if missing:
+            return False
 
         def mutate(users):
-            prefs = users.setdefault(uid, {}).setdefault(key, {})
-            if prefs.get("deleted"):
-                return None
-            if patch.get("deleted"):
-                prefs.clear()
-            prefs.update(patch)
-            return prefs
+            prefs = users.setdefault(uid, {})
+            if not patch.get("deleted") and any(prefs.get(key, {}).get("deleted") for key in selected):
+                return False
+            for key in selected:
+                if patch.get("deleted"):
+                    prefs[key] = {"deleted": True}
+                else:
+                    prefs.setdefault(key, {}).update(patch)
+            return True
 
         return self.conversations.update(mutate)
 

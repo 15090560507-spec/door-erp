@@ -1,11 +1,12 @@
 import json
 import logging
 import os
+from typing import Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, StrictBool
+from pydantic import BaseModel, Field, StrictBool
 
 from .database import render_db
 from .answers import ask
@@ -117,6 +118,19 @@ def delete_asset(asset_id: str, current_user: dict = Depends(get_current_user)):
 class ConversationChange(BaseModel):
     name: str | None = None
     pinned: StrictBool | None = None
+
+
+class ConversationBatch(BaseModel):
+    ids: list[str] = Field(min_length=1, max_length=5000)
+    action: Literal["pin", "unpin", "delete"]
+
+
+@render_router.post("/api/render/conversations/batch")
+def batch_conversations(data: ConversationBatch, current_user: dict = Depends(get_current_user)):
+    patch = {"deleted": True} if data.action == "delete" else {"pinned": data.action == "pin"}
+    if not render_db.change_conversations(current_user["uid"], data.ids, patch):
+        raise HTTPException(404, "所选对话已变化，请刷新后重试")
+    return {"ok": True}
 
 
 @render_router.get("/api/render/conversations")

@@ -184,6 +184,37 @@ def test_conversations_are_scoped_and_keep_shared_drawings(monkeypatch, tmp_path
     assert render_db.get_task(key)
 
 
+def test_batch_history_writes_once_and_preserves_other_accounts(monkeypatch, tmp_path):
+    for name in ("tasks", "answers", "conversations"):
+        monkeypatch.setattr(getattr(render_db, name), "file_path", str(tmp_path / (name + ".json")))
+    client = TestClient(app, headers={"Authorization": f"Bearer {create_token('B')}"})
+    shared = render_db.create_task({"prompt": "铜门"})["id"]
+    render_db.create_task({"chat": {"threadId": shared, "message": "换颜色"}})
+    for uid in ("A", "B"):
+        render_db.save_answer(uid, {"id": uid, "threadId": "private"+uid, "createdAt": "2030", "question": "看图"})
+    url = "/api/render/conversations/batch"
+    ids = [shared, "privateB", shared]
+    assert client.post(url, json={"ids": [], "action": "delete"}).status_code == 422
+    assert client.post(url, json={"ids": ids, "action": "rename"}).status_code == 422
+    assert client.post(url, json={"ids": [shared, "privateA"], "action": "delete"}).status_code == 404
+    assert len(render_db.conversation_history("B")) == 2
+    from unittest.mock import patch
+    with patch.object(render_db.tasks, "load", wraps=render_db.tasks.load) as read, \
+            patch.object(render_db.conversations, "update", wraps=render_db.conversations.update) as write:
+        assert client.post(url, json={"ids": ids, "action": "pin"}).status_code == 200
+        read.assert_called_once()
+        write.assert_called_once()
+    assert all(row["pinned"] for row in render_db.conversation_history("B"))
+    assert client.post(url, json={"ids": ids, "action": "unpin"}).status_code == 200
+    assert not any(row["pinned"] for row in render_db.conversation_history("B"))
+    for _ in range(2):
+        assert client.post(url, json={"ids": ids, "action": "delete"}).status_code == 200
+    assert not render_db.conversation_history("B")
+    assert len(render_db.conversation_history("A", shared)["tasks"]) == 2
+    assert len(render_db.conversation_history("A")) == 2
+    assert client.post(url, json={"ids": ids, "action": "pin"}).status_code == 404
+
+
 def test_edit_mask_only_changes_selected_pixels(monkeypatch, tmp_path):
     client = TestClient(app, headers={"Authorization": f"Bearer {create_token('B')}"})
     for name in ("RESULTS_DIR", "TEMP_DIR", "THUMB_DIR"):

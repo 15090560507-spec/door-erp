@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import RenderRecents from "./RenderRecents";
 import RenderPlacement, { type Placement } from "./RenderPlacement";
 import RenderStudio, {type StudioItem,type StudioEdit} from "./RenderStudio";
-import { ArrowDown, ArrowUp, AtSign, BookImage, Check, Copy, Download, FolderOpen, History, ImagePlus, MessageSquare, ScanEye,
+import { ArrowDown, ArrowUp, AtSign, BookImage, Check, Copy, Download, FolderOpen, Layers, PanelLeft, ImagePlus, MessageSquare, ScanEye,
   LoaderCircle, Pencil, Plus, Search, SlidersHorizontal, Star, X, FileBox, FileText, Trash2, RotateCcw, SquarePen, Scan } from "lucide-react";
 import { downloadFileFromUrl } from "@/lib/api";
 import { askRenderQuestion, listRenderConversations, getRenderConversation, type RenderConversation, deleteRenderAsset,
@@ -160,7 +160,7 @@ function Result({task, turn, active, pick, preview, fail, locked}: {
         <button key={item.id} title={"版本 "+(i+1)} aria-label={"选择第 "+turn+" 轮版本 "+(i+1)}
           aria-pressed={n===i} disabled={locked} onClick={()=>select(i)}><img src={item.src} alt=""/></button>)}</div>}
     </div>
-    <p>{description}</p>
+    {image.caption && <p>{image.caption}</p>}
     {task.errorMessage && <p className="rc-error">{task.errorMessage}</p>}
     <div className="rc-row rc-actions">
       <button title={copied?"已复制":"复制渲染要求"} aria-label="复制渲染要求" onClick={async()=>{
@@ -183,7 +183,12 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
   const catalog = useMemo(()=>assets.map(chatAsset),[assets]);
   const [catalogBusy, setCatalogBusy] = useState(true);
   const [pane, setPane] = useState<"history" | "library" | null>(null);
-  const [hideHistory, setHideHistory] = useState(false);
+  const [hideHistory, setHideHistory] = useState(()=>{
+    try {return localStorage.getItem("render.history.collapsed")==="1";} catch {return false;}
+  });
+  const [opening,setOpening] = useState("");
+  const openingRequest = useRef<AbortController | null>(null);
+  const [inspectImages,setInspectImages] = useState<boolean | null>(null);
   const [hideLibrary, setHideLibrary] = useState(true);
   const [showBottom, setShowBottom] = useState(false);
   const [category, setCategory] = useState("全部");
@@ -198,7 +203,9 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
   const [placement,setPlacement] = useState<Placement>();
   const [ignored, setIgnored] = useState<string[]>([]);
   const [selectedId, setSelectedId] = useState("");
-  const [index, setIndex] = useState(0);
+  const [versionIndex, setVersionIndex] = useState(0);
+  const [lineOnly, setLineOnly] = useState(false);
+  const index = lineOnly ? -1 : versionIndex;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [drafts,setDrafts] = useState<AssetDraft[]>([]);
@@ -215,7 +222,7 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
   const scroll = useRef<HTMLDivElement>(null);
   const parent = tasks.find(t => t.id === selectedId);
   const pending = live(parent);
-  const locked = busy || pending || source.busy;
+  const locked = busy || pending || source.busy || !!opening;
   const assetById = useMemo(() => new Map(catalog.map(a=>[a.id,a])),[catalog]);
   const compatible = configs.filter(c=>c.enabled && c.apiType!=="openai_images_generations" && c.capabilities?.imageToImage!==false);
   const config = compatible.find(c => c.id === configId);
@@ -316,9 +323,12 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
   const pictureCount = Number(hasLine) + Number(!!parent?.images[index]) + chosen.length;
   const fresh = !timeline.length && !pictureCount && !source.busy && !asking;
   const compact = !!timeline.length || !!asking;
+  const showContext = !parent || (inspectImages ?? changedRefs);
   const {size, count, error: optionError} = renderOptions(text);
   const sendLabel = generating ? "发送生成" : action==="vision" ? "发送看图问题" : "发送问题";
   const blocked = locked || (action!=="text" && (catalogBusy || !!ambiguous.length || !!mention));
+
+  useEffect(()=>()=>openingRequest.current?.abort(),[]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -389,7 +399,9 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
       setRefs([...refsFor(task), ...refs.filter(r=>r.file)]);
       setIgnored([]);
     }
-    setIndex(n);
+    setVersionIndex(n);
+    setLineOnly(false);
+    setInspectImages(null);
     setError("");
     input.current?.focus();
   }
@@ -398,7 +410,9 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
     setQuestionThread(task ? "" : conversation);
     setMode("auto");
     setSelectedId(task?.id || "");
-    setIndex(version);
+    setVersionIndex(Math.max(0,version));
+    setLineOnly(version<0);
+    setInspectImages(null);
     setRefs(task ? refsFor(task) : []);
     setText(task?.status === "failed" ? title(task) : "");
     setIgnored([]);setError("");dismiss();setPane(null);setCursor(0);
@@ -408,14 +422,19 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
   }
   function toggle(asset: RenderAsset) {
     if (chosen.some(r=>r.key===asset.id)) return remove(asset.id);
+    setInspectImages(true);
     const same = refs.filter(r => samePurpose(r,asset) && priorRefs.some(o=>o.key===r.key));
     setRefs([...refs.filter(r=>!same.includes(r)),toRef(asset)]);
     setIgnored(ignored.filter(id=>id!==asset.id));
   }
   async function openConversation(id:string) {
-    setBusy(true);
+    openingRequest.current?.abort();
+    const request = new AbortController();
+    openingRequest.current=request;
+    setOpening(id);
     try {
-      const data=await getRenderConversation(id);
+      const data=await getRenderConversation(id,request.signal);
+      if (request.signal.aborted) return;
       const images=data.tasks.sort((a,b)=>a.createdAt.localeCompare(b.createdAt));
       const last=data.answers.at(-1);
       const latest=images.at(-1);
@@ -423,8 +442,18 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
       setTasks(old=>[...old.filter(t=>thread(t)!==id),...images]);
       setAnswers(old=>[...old.filter(t=>t.threadId!==id),...data.answers]);
       choose(target || latest,target && last ? last.imageIndex : 0,id);
-    } catch(e) {setError(errorText(e));setPane(null);}
-    finally {setBusy(false);}
+    } catch(e) {
+      if (!request.signal.aborted) {setError(errorText(e));setPane(null);}
+    } finally {
+      if (openingRequest.current===request) {openingRequest.current=null;setOpening("");}
+    }
+  }
+  function newChat() {
+    openingRequest.current?.abort();
+    openingRequest.current=null;
+    setOpening("");
+    choose();
+    requestAnimationFrame(()=>input.current?.focus());
   }
   function remove(key: string) {
     setIgnored(old=>[...old,key]);
@@ -452,6 +481,7 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
     // The library filter only assigns categories to library uploads, not to chat attachments.
     const additions = images.map(file=>({key:"local-"+(++nextFileId.current),file,...initialReference("",file.name)}));
     setRefs(old=>[...old,...additions]);
+    setInspectImages(true);
     setError("");
   }
   function addFiles(files: File[], ref?: RefItem, fromStar=false) {
@@ -528,6 +558,7 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
       const turn = await askRenderQuestion({question:text.trim(),mode:kind,threadId:activeThread,
         taskId:parent?.id || "",imageIndex:parent?.images[index] ? index : -1,pictures});
       setAnswers(old=>[...old,turn]);
+      setInspectImages(null);
       if (!parent) setQuestionThread(turn.threadId);
       setText("");setCursor(0);setMode("auto");
       requestAnimationFrame(()=>input.current?.focus());
@@ -668,7 +699,10 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
   </div>;
   function panel(side:"history"|"library") {
     if (window.matchMedia("(max-width: 1240px)").matches) setPane(pane===side?null:side);
-    else if (side==="history") setHideHistory(!hideHistory);
+    else if (side==="history") {
+      setHideHistory(!hideHistory);
+      try {localStorage.setItem("render.history.collapsed",hideHistory?"0":"1");} catch {}
+    }
     else setHideLibrary(!hideLibrary);
   }
   return <div className="rc" data-pane={pane} data-left={!hideHistory} data-right={!hideLibrary}
@@ -686,24 +720,26 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
       closeAsset();
     }}/>}
     <header>
-      <button title="历史对话" aria-label="历史对话" onClick={()=>panel("history")}><History/></button>
+      <button title="切换对话侧栏" aria-label="历史对话" aria-controls="render-history" onClick={()=>panel("history")}><PanelLeft/></button>
+      <button className="rc-new" title="新建对话" aria-label="新建对话" disabled={busy || source.busy} onClick={newChat}>
+        <SquarePen/>新对话
+      </button>
       <h1>{rows.find(r=>r.id===activeThread)?.name || (timeline.length ? turnTitle(timeline[0]) : "对话渲染")}</h1>
-      <button title="新建对话" aria-label="新建对话" disabled={busy || source.busy} onClick={()=>choose()}><SquarePen/></button>
       <span className="rc-spacer"/>
       <button title="渲染设置" aria-label="渲染设置" onClick={()=>open("model")}><SlidersHorizontal/></button>
       <button title="素材库" aria-label="素材库" onClick={()=>panel("library")}><BookImage/><span>素材库</span></button>
     </header>
     {pane && <button className="rc-shade" aria-label="关闭侧栏" onClick={()=>setPane(null)}/>}
-    <RenderRecents rows={rows} active={activeThread} locked={busy || source.busy || historyState==="loading"}
+    <RenderRecents rows={rows} active={activeThread} opening={opening} locked={busy || source.busy || historyState==="loading"}
       loading={historyState==="loading"} failed={historyState==="failed"} close={()=>panel("history")}
       retry={()=>{setHistoryState("loading");setRetry(v=>v+1);}} pick={openConversation}
-      change={(id,patch)=>{
-        if (patch) setHistory(rows.map(r=>r.id===id?{...r,...patch}:r));
+      change={(ids,patch)=>{
+        if (patch) setHistory(rows.map(r=>ids.has(r.id)?{...r,...patch}:r));
         else {
-          setHistory(old=>old.filter(r=>r.id!==id));
-          setTasks(old=>old.filter(t=>thread(t)!==id));
-          setAnswers(old=>old.filter(t=>t.threadId!==id));
-          if (activeThread===id) choose();
+          setHistory(old=>old.filter(r=>!ids.has(r.id)));
+          setTasks(old=>old.filter(t=>!ids.has(thread(t))));
+          setAnswers(old=>old.filter(t=>!ids.has(t.threadId)));
+          if (ids.has(activeThread)) choose();
         }
       }}/>
     <main data-fresh={fresh}>
@@ -737,7 +773,7 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
           </div>
           <Duration task={t}/>
           {t.status==="failed" ? <p className="rc-error">{t.errorMessage || "生成失败"}</p> :
-            <Result task={t} turn={turns.indexOf(t)+1} active={selectedId===t.id?index:-1} pick={n=>edit(t,n)}
+            <Result task={t} turn={turns.indexOf(t)+1} active={selectedId===t.id?versionIndex:-1} pick={n=>edit(t,n)}
               preview={preview} fail={setError} locked={locked}/>}
         </article>)}
         {asking && <article>
@@ -750,23 +786,24 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
         {showBottom && !!timeline.length && <button className="rc-bottom" aria-label="回到最新消息" title="回到最新消息"
           onClick={()=>scroll.current?.scrollTo({top:scroll.current.scrollHeight,behavior:"smooth"})}><ArrowDown/></button>}
         {(error || message) && <div className="rc-row rc-error" role="status">{error || message}<button aria-label="关闭提示" onClick={()=>{setError("");dismiss();}}><X/></button></div>}
-        {showImages && (parent || (action==="vision" && pictureCount>0)) && <div className="rc-row">
+        {showImages && showContext && !pending && (parent || (action==="vision" && pictureCount>0)) && <div className="rc-row">
           {action==="vision" && <small>看图 · {pictureCount} 张</small>}
           {parent && <small>{parent.images[index] ? "已选第 "+(turns.indexOf(parent)+1)+" 轮 · 版本 "+(index+1) : "使用原线稿"}</small>}
-          {parent?.images[index] && <button disabled={locked} onClick={()=>setIndex(-1)}><RotateCcw/>{action==="vision"?"只看原稿和素材":"从线稿重做"}</button>}
+          {parent?.images[index] && <button disabled={locked} onClick={()=>setLineOnly(true)}><RotateCcw/>{action==="vision"?"只看原稿和素材":"从线稿重做"}</button>}
+          {parent && lineOnly && !!parent.images.length && <button disabled={locked} onClick={()=>setLineOnly(false)}><RotateCcw/>使用效果图</button>}
         </div>}
         {showImages && !!ambiguous.length && <div className="rc-choice" role="alert">同名素材，请选择
           {ambiguous[0][1].map(a=><button key={a.id} onClick={()=>toggle(a)}><img alt="" src={a.thumbnailUrl || a.url}/>{a.name}</button>)}
           <button onClick={()=>setIgnored(old=>[...old,...ambiguous[0][1].map(a=>a.id)])}>本次不用</button></div>}
         {showImages && !!replaced.length && <small>将替换：{replaced.join("、")}</small>}
-        {compact && showImages && !pending && pictures}
+        {compact && showImages && showContext && !pending && pictures}
         <div className="rc-input">
           {mention && <div className="rc-mentions">
             {options.map(a=><button key={a.id} onClick={()=>insert(a)}><img alt="" src={a.thumbnailUrl||a.url}/>{a.name}<small>{a.category}</small></button>)}
             {!options.length && <small>没有匹配的素材</small>}
             <button onClick={()=>setCursor(0)}>关闭</button>
           </div>}
-          <textarea aria-label="渲染要求" ref={input} rows={1} maxLength={3600} disabled={busy}
+          <textarea aria-label="渲染要求" ref={input} rows={1} maxLength={3600} disabled={busy || !!opening}
             placeholder={mode==="text"?"输入问题…":mode==="vision"?"想了解图片中的什么细节？":mode==="render"?"描述渲染要求…":parent?"提问，或描述想修改的地方…":"提问、看图或描述想生成的效果图…"}
             value={asking ? "" : text} onChange={e=>{setText(e.target.value);setCursor(e.target.selectionStart);setError("");}}
             onSelect={e=>setCursor(e.currentTarget.selectionStart)}
@@ -789,6 +826,10 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
               </button>)}
             </div>
             <span className="rc-spacer"/>
+            {parent && showImages && !pending && pictureCount>0 && <button
+              aria-label={showContext?"收起本轮图片":"展开本轮图片"} aria-expanded={showContext}
+              title={(showContext?"收起":"查看")+"本轮图片 · "+pictureCount+" 张"+(previous?"":" · 使用原线稿")}
+              onClick={()=>setInspectImages(!showContext)}><Layers/></button>}
             <button className="rc-send" aria-label={sendLabel}
               title={generating ? optionError || [sendLabel,config?.name,size.toUpperCase(),count+" 张"].filter(Boolean).join(" · ") : sendLabel}
               onClick={()=>void send()} disabled={blocked || (!generating && !text.trim())}>
