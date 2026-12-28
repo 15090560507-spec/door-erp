@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 import weixin_orders
 import weixin_quote
+import weixin_design
 
 
 PROMPT = """
@@ -26,8 +27,21 @@ quote_count 统计本人微信保存的报价份数，target.day 指统计日，
 quote_info 问以前报多少钱、单价或合计；quote_image 取已保存的报价图片；price 重新按每平单价试算，
 单价用 unitPrice 数字，只能抄本轮明示的每平价格，没说就省略，不能把尺寸当单价；
 紧接价格查询或报价的“那按1200呢”是当前单 price，unitPrice 为 1200。单独数字不要推测为报价。
+quote_edit 修改当前或指定订单的报价明细，绝不能用 price 代替配件单价，也不改生产参数。
+context.quote.rows 是当前报价的 [行号,品名,单位,指定数量,单价]，只能帮助理解，所有修改值必须来自本轮文字。
+tool.edits 是修改列表。target 原样摘录本轮项目简称或“第2项”，不要替用户猜行号；每项仅填对应字段。
+例如“合页算两套，每套120元，另加安装费300元”，
+则 {"name":"quote_edit","edits":[{"op":"set","target":"合页","price":120,"quantity":2},{"op":"add","label":"安装费","price":300}]}。
+set 可只改 price 或 quantity；add 可加 unit 和 quantity；remove 只给 target，删除报价行，不删除订单；
+doors 用 quantity 改订购樘数；size 用 width 和 height 改计价毫米尺寸；area 用 quantity 改门体计价面积；
+framePlusTrim 用 price 写门套每平单价，门框和门套分算；outerArea 切回外围面积；
+rename 用 target 和 label 改明细品名；notice 用 label 替换报价备注。不要补默认值、计算金额或写部分修改，信息不足 edits 传 []。
 sheet 黑白线稿，effect 单张效果图，front/back/both 带正面/背面/双面效果图的订单，view 取效果图或查进度；
 要求按用户另发的图片配色时，在 effect/front/back/both 工具中另加 "colorSample":true，等待一张色板。
+需要参考本人图片的款式、部件或整体风格时，在 effect/front/back 工具中加 referenceParts 数组，按图片顺序，
+每张填 自动匹配、门扇、门框、门套、圆盘、花枝、线条、拉手、玻璃、纹理、色板 之一，不明用途填自动匹配。
+刚发一张图后说“就照这个样子做”是 {"name":"effect","referenceParts":["自动匹配"]}。参考图不是客户名。
+context.render.attached 表示本轮附图数量。渲染参考图不得当作订单资料录入，只有明确要求按颜色配色时才用 colorSample。
 “做张订单效果图，颜色照我后面发的样品”是 front 加 colorSample:true。只给色号或文字颜色不算色板。
 context.render 是当前单尚待确认的渲染要求或暂存的色板，并非生产色号。此时只补充调深、调浅的要求，
 用 darken 或 lighten，例如“这回门板的明度往下压一点”是 darken。只限当前单，不填 fields，不修改生产参数。
@@ -54,22 +68,25 @@ class Reference(BaseModel):
 class Tool(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     name: Literal["orders", "open", "lookup", "compare", "quote_count", "quote_info", "quote_image",
-                  "price", "sheet", "effect", "front", "back", "both", "view", "resize", "darken", "lighten", "clarify"]
+                  "price", "quote_edit", "sheet", "effect", "front", "back", "both", "view", "resize", "darken", "lighten", "clarify"]
     target: Reference = Field(default_factory=Reference)
     other: Reference | None = None
     unitPrice: float | None = Field(default=None, gt=0, le=9999999.99, allow_inf_nan=False)
     axis: Literal["dw", "dh"] | None = None
     delta: int | None = Field(default=None, ge=-99999, le=99999)
     colorSample: bool = False
+    edits: list[weixin_quote.Edit] = Field(default_factory=list, max_length=12)
+    referenceParts: list[str] = Field(default_factory=list, max_length=8)
 
 
 class Plan(NamedTuple):
     row: sqlite3.Row | None = None
     reply: str = ""
     drawing: str = ""
-    quote: str | float | None = None
+    quote: str | float | weixin_quote.Revision | None = None
     view: bool = False
     change: dict | None = None
+    design: weixin_design.Design | None = None
 
 
 UNCLEAR = "还没确定是哪一单、要做什么，本次没有改动。请说客户和具体要求，或发“最近订单”核对。"
@@ -165,6 +182,8 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False):
     name, target = tool.name, tool.target
     if (name == "clarify" or result["fields"] or result["questions"] or result.get("drawing")
             or (tool.colorSample and name not in {"effect", "front", "back", "both"})
+            or (tool.referenceParts and (tool.colorSample or name not in {"effect", "front", "back"}))
+            or (tool.edits and name != "quote_edit")
             or result.get("orderIntent") in ("new", "clarify")
             or (tool.other and name != "compare") or (tool.unitPrice is not None and name != "price")
             or ((tool.axis or tool.delta is not None) and name != "resize")):
@@ -212,8 +231,15 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False):
         return Plan(row) if result.get("lookup") else Plan(reply=UNCLEAR)
     if name == "resize":
         return resize(tool, text, row, labels)
+    if name == "quote_edit":
+        return Plan(row, quote=weixin_quote.Revision(text, tool.edits))
     if NEGATION.search(text):
         return Plan(reply=UNCLEAR)
+    if tool.referenceParts:
+        if (not re.search(r"图|照|参考|款式|造型|样子|风格|就用这|素材", text)
+                or any(part not in weixin_design.PARTS for part in tool.referenceParts)):
+            return Plan(reply="请说明要参考图片的哪个部分，例如门扇款式、门框或纹理。")
+        return Plan(row, design=weixin_design.Design(tool.referenceParts, name, text[:500]))
     if name in {"darken", "lighten"}:
         darker = bool(re.search(r"加深|压暗|[调偏更再稍点些]深|[深暗](?:一?[点些]|一度)|(?:明度|亮度).{0,5}[降低下压]", text))
         lighter = bool(re.search(r"提亮|[调偏更再稍点些]浅|[浅亮](?:一?[点些]|一度)|(?:明度|亮度).{0,5}[升高上提]", text))

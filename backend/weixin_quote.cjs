@@ -7,21 +7,37 @@ const {
   DEFAULT_QUOTE_NOTICE_TEXT,
 } = require("./dist/quoteTypes.js");
 
-const { form, accessories, metrics, price, savedGroup } = JSON.parse(readFileSync(0, "utf8"));
+const { form, accessories, metrics, price, savedGroup, edited, basis, before } = JSON.parse(readFileSync(0, "utf8"));
 if (savedGroup) {
   const total = quoteGroupTotal(savedGroup);
   if (!Number.isSafeInteger(total) || total <= 0) throw Error("Invalid saved quote total");
   process.stdout.write(JSON.stringify({ total }));
   return;
 }
-const count = /^(\d+)\s*樘?$/.exec(String(form.sl).trim());
-const rows = buildQuoteRowsFromTask(form, accessories, "outerArea", 0, metrics);
-const main = rows.find(row => row.pricingRole === "mainDoor");
-main.unitPrice = price;
-const group = {
-  doorQuantity: Number(count?.[1]), groupName: "第1组门", pricingMode: "outerArea",
-  extraTrimFactor: DEFAULT_EXTRA_TRIM_FACTOR, items: linkExtraTrimPrices(rows, DEFAULT_EXTRA_TRIM_FACTOR),
-};
+let group = edited;
+if (!edited || basis) {
+  const count = /^(\d+)\s*樘?$/.exec(String(form.sl).trim());
+  const rows = buildQuoteRowsFromTask(form, accessories, basis || "outerArea", edited?.trimUnitPrice || 0, metrics);
+  const main = rows.find(row => row.pricingRole === "mainDoor");
+  main.unitPrice = price;
+  if (edited) {
+    if (basis === "framePlusTrim" && !rows.some(r=>r.pricingRole === "frameTrim")) throw Error("No trim to bill");
+    // Rebuild only the geometry-based rows. Do not re-add deleted or reprice edited accessories.
+    edited.items = [...rows.filter(r=>r.pricingRole), ...edited.items.filter(r=>!r.pricingRole)];
+  } else {
+    group = { doorQuantity: Number(count?.[1]), groupName: "第1组门", pricingMode: "outerArea",
+      extraTrimFactor: DEFAULT_EXTRA_TRIM_FACTOR, items: rows };
+  }
+  group.items = linkExtraTrimPrices(group.items, group.extraTrimFactor);
+} else if (group.pricingMode === "outerArea") {
+  const extra = group.items.find(r=>r.pricingRole === "extraTrim");
+  const oldExtra = before.items.find(r=>r.pricingRole === "extraTrim");
+  if (extra && oldExtra && extra.unitPrice !== oldExtra.unitPrice) {
+    group.extraTrimFactor = extra.unitPrice / price;
+  } else if (price !== before.items.find(r=>r.pricingRole === "mainDoor").unitPrice) {
+    group.items = linkExtraTrimPrices(group.items, group.extraTrimFactor);
+  }
+}
 const lines = group.items.map(item => {
   const qty = quoteItemQuantityText(item);
   const amount = quoteItemAmountText(item);

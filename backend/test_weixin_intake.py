@@ -699,6 +699,105 @@ def test_quote_preview_labels_different_styles_and_project(preview, quotes):
     assert not quotes.get_all()
 
 
+def test_wx_revision_multiple_edits_follow_up_and_version(preview, quotes, monkeypatch):
+    send, render, _, model = preview
+    send("line", "生成线稿")
+    monkeypatch.setattr(pricing.accessory_db, "get_all", lambda: [
+        {"id": 1, "name": "三维可调合页 对开", "unit": "套", "unitPrice": 80, "category": "合页"}])
+    send("price", "报价，单价1000/平方")
+    guide = send("how", "修改单樘明细").json()["reply"]
+    assert "合页" in guide and "第2项" in guide
+    assert "还未核对" in send("premature", "确认报价").json()["reply"]
+    change = send("edit", "单樘明细里合页单价改成100，数量改为2套，再加安装费300元").json()["reply"]
+    assert "2 套 × 100 元" in change and "安装费" in change and "4820 元" in change
+    assert not quotes.get_all()
+    assert send("save", "确认报价").headers["x-door-quote"] == "1"
+    assert "4520 元" in send("remove", "去掉第3项").json()["reply"]
+    changed = send("multiple", "门体单价改为1200，订购数量改为2樘").json()["reply"]
+    assert "安装费" not in changed and "10768 元" in changed
+    assert send("again", "确认报价").headers["x-door-quote"] == "2"
+    assert send("retry", "确认报价").headers["x-door-quote"] == "2"
+    assert len(quotes.get_by_id(1)["doorGroups"][0]["items"]) == 3
+    assert len(quotes.get_by_id(2)["doorGroups"][0]["items"]) == 2
+    assert "1 樘" in send("fields", "查看草稿").json()["reply"]
+    assert model.await_count == 2
+    render.assert_not_called()
+
+
+def test_wx_revision_uses_web_pricing_modes_without_changing_cad(preview, quotes):
+    send, _, _, model = preview
+    text = "外包套160工字形，内包套60斜包套"
+    answer(model, text, has_outer=True, trim_front_in=160, trim_style_outer="工字形",
+           has_inner=True, trim_back_in=60, trim_style_inner="斜包套")
+    send("trim", text)
+    send("price", "单价1000/平方")
+    changed = send("frame", "改按门框面积，门套另算每平500").json()["reply"]
+    assert "门体（门框面积）" in changed and "外包套" in changed and "内包套" in changed and "× 500 元" in changed
+    assert "内门套（另计）" in send("outer", "按外围面积计价").json()["reply"]
+    changed = send("size", "计价尺寸改成1800×2300").json()["reply"]
+    assert "门框尺寸：1800 × 2400" in changed and "计价尺寸：1800 × 2300" in changed
+    changed = send("area", "门体计价面积按4.5平方").json()["reply"]
+    assert "4.5000 ㎡ × 1000 元" in changed and "按指定面积" in changed
+    assert send("ok", "确认报价").content == b"quote-jpeg"
+    door = quotes.get_by_id(1)["doorGroups"][0]["items"][0]
+    assert door["height"] == 2300 and door["quantity"] == 4.5
+    assert "2400" in send("check", "查看草稿").json()["reply"]
+
+
+def test_wx_revision_model_and_invalid_numbers(preview, quotes):
+    send, _, _, model = preview
+    send("rate", "单价1000/平方")
+    send("extra", "增加运费200元")
+    tool_reply(model, "quote_edit", edits=[{"op":"set", "target":"运费", "price":120}])
+    revised = send("update", "运费这块就收120块吧，其它照旧").json()["reply"]
+    assert "4440 元" in revised
+    context = json.loads(model.call_args.kwargs["json"]["messages"][1]["content"])["context"]
+    assert json.loads(context)["quote"]["rows"][1][1] == "运费"
+    tool_reply(model, "quote_edit", edits=[{"op":"set", "target":"运费", "price":999}])
+    assert "没有核对" in send("wrong", "运费这块就收300块").json()["reply"]
+    assert "还未核对" in send("no", "确认报价").json()["reply"]
+    assert "没有找到" in send("bad", "第2项单价改为300，删除第9项").json()["reply"]
+    assert "4440 元" in send("recover", "第2项数量改为1项").json()["reply"]
+    assert not quotes.get_all()
+
+
+def test_wx_revision_chinese_rows_and_ambiguous_match(preview, quotes):
+    send, _, _, _ = preview
+    send("rate", "单价1000/平方")
+    assert "4520 元" in send("extra", "增加外拉手200元/套").json()["reply"]
+    assert "4720 元" in send("qty", "第二项改成两套").json()["reply"]
+    assert "4820 元" in send("more", "新增内拉手100元/套").json()["reply"]
+    assert "匹配多项" in send("ambiguous", "拉手单价改成150").json()["reply"]
+    assert "还未核对" in send("stale", "确认报价").json()["reply"]
+    assert "4720 元" in send("remove", "第三项去掉").json()["reply"]
+    assert "5152 元" in send("repriced", "单价1100/平方").json()["reply"]
+    changed = send("compound", "外拉手算两套，每套120元，另加安装费300元").json()["reply"]
+    assert "5292 元" in changed and "2 套 × 120 元" in changed
+    note = send("note", "报价单备注改成含安装，7天交付").json()["reply"]
+    assert "含安装，7天交付" in note and "5292 元" in note
+    assert not quotes.get_all()
+
+
+def test_wx_revision_never_crosses_customers_or_overwrites_web_edits(preview, quotes):
+    send, _, _, model = preview
+    send("rate", "单价1000/平方")
+    assert send("save-first", "确认报价").headers["x-door-quote"] == "1"
+    add_single_door(send, model)
+    send("price", "单价1200/平方")
+    assert send("save-second", "确认报价").headers["x-door-quote"] == "2"
+    reply = send("named", "杭州张老板的报价单加运费200元").json()["reply"]
+    assert "杭州张老板" in reply and "4520 元" in reply and "王老板" not in reply
+    assert send("cancel", "取消报价").status_code == 200
+    tool_reply(model, "quote_edit", target={"customer":"王老板"}, edits=[{"op":"add","label":"运费","price":300}])
+    wrong = send("bad", "另加运费这部分收300块").json()["reply"]
+    assert "报价合计" not in wrong
+    saved = quotes.get_by_id(1)
+    saved["noticeText"] = "网页已更新"
+    quotes.update(1, saved)
+    assert "已删除或修改" in send("stale", "报价单加运费300元").json()["reply"]
+    assert len(quotes.get_all()) == 2
+
+
 def test_quote_uses_actual_outer_size_minimum_and_count(preview, quotes):
     send, _, _, model = preview
     text = "改为单门，宽870高2120，内包套60斜包套，2樘"
@@ -1186,6 +1285,77 @@ def test_design_auto_matches_and_accepts_new_notes_without_losing_images(preview
     render.assert_called_once()
     req = render.call_args.args[0]
     assert len(req.all_references) == 2 and "图3：自动匹配" in req.prompt and "圆内做盘龙" in req.prompt
+
+
+@pytest.mark.parametrize("phrase,order", [
+    ("参考我的参考图生成效果图", "first"), ("根据我给的参考图生成对应的效果图", "first"),
+    ("按这张图生成效果图", "together"), ("参考这张图的门扇款式出效果图", "last"),
+    ("我发你一张参考图，按这个做效果图", "last"), ("参考门扇款式", "first"),
+])
+def test_wx_picture_understands_message_order(preview, phrase, order):
+    send, render, _, model = preview
+    model.reset_mock()
+    if order == "first":
+        assert "想怎么用" in send("photo", "", images=[sample_image()]).json()["reply"]
+    reply = send("phrase", phrase, images=[sample_image()] if order == "together" else []).json()["reply"]
+    if order == "last":
+        assert "已收 0/1" in reply
+        reply = send("photo", "", images=[sample_image()]).json()["reply"]
+    assert "确认" in reply and "杭州张老板" in reply and "参考图" in reply and "最近订单" not in reply
+    render.assert_not_called()
+    assert send("ok", "确认").content.startswith(b"\xff\xd8")
+    req = render.call_args.args[0]
+    assert phrase in req.prompt and len(req.all_references) == 1 and not req.style_reference
+    model.assert_not_awaited()
+
+
+def test_wx_picture_model_picks_part_and_keeps_images_private(preview):
+    send, render, _, model = preview
+    send("photo", "", images=[sample_image()])
+    tool_reply(model, "effect", referenceParts=["门框"])
+    reply = send("use", "就要它这个门框的样子").json()["reply"]
+    assert "1.门框" in reply and "确认" in reply
+    assert "base64" not in str(model.call_args.kwargs["json"]["messages"])
+    send("ok", "确认")
+    assert render.call_args.args[0].all_references[0]["targetRole"] == "frame"
+    add_single_door(send, model)
+    send("photo2", "", images=[sample_image()])
+    reply = send("switch", "杭州张老板 按参考图生成正面效果图订单").json()["reply"]
+    assert "杭州张老板" in reply and "已收 0/1" in reply
+    assert "已收 0/1" in send("early", "确认").json()["reply"]
+    reply = send("other", "参考这张图生成王老板的订单效果图", images=[sample_image()]).json()["reply"]
+    assert "王老板" in reply and "正面效果图订单" in reply and "确认" in reply
+    reply = send("unknown-reference-customer", "参考这张图生成李老板的效果图", images=[sample_image()]).json()["reply"]
+    assert "没找到" in reply and "李老板" in reply
+    render.assert_called_once()
+
+
+def test_wx_picture_multiple_unassigned_then_auto_match(preview):
+    send, render, _, model = preview
+    model.reset_mock()
+    send("photo", "", images=[sample_image()])
+    assert "收到 2 张" in send("photo2", "", images=[sample_image()]).json()["reply"]
+    assert "想怎么用" in send("unclear", "确认").json()["reply"]
+    offer = send("spec", "按这些图生成效果图").json()["reply"]
+    assert "2.自动匹配" in offer and "确认" in offer
+    render.assert_not_called()
+    send("ok", "确认")
+    assert len(render.call_args.args[0].all_references) == 2
+    model.assert_not_awaited()
+
+
+def test_wx_picture_caption_model_must_not_fill_order(preview):
+    send, render, _, model = preview
+    tool_reply(model, "effect", referenceParts=["门套"])
+    response = send("picture", "门套就照这个样子做", images=[sample_image()]).json()["reply"]
+    assert "确认" in response and "1.门套" in response
+    render.assert_not_called()
+    send("ok", "确认")
+    assert render.call_args.args[0].all_references[0]["targetRole"] == "trim"
+    tool_reply(model, "resize", axis="dh", delta=50)
+    assert "想怎么用" in send("bad", "按这个风格做", images=[sample_image()]).json()["reply"]
+    assert "2400" in send("check", "查看草稿").json()["reply"]
+    render.assert_called_once()
 
 
 def test_design_rejects_wrong_order_stale_or_changed_refs(preview):

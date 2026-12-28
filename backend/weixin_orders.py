@@ -21,7 +21,7 @@ VERB = r"(?:直接|重新|再)?(?:生成|出|打印|查看|重发|发我|发|做
 def color_request(con, uid, generation, text, with_image, pending):
     """Keep an explicit reference image out of OCR and the order's production fields."""
     value = re.sub(r"[\s，,。.!！?？、~～：:]+", "", text)
-    short = re.fullmatch(r"如图颜色|颜色如图|按这个颜色|就这个颜色|这张|参考这个|色板|色卡|色样|按图颜色|颜色参考这张", value)
+    short = re.fullmatch(r"如图颜色|颜色如图|按这个颜色|就这个颜色|这张|参考这个|色板|色卡|色样|按图颜色|颜色参考这张|(?:只)?参考(?:这张图的?)?颜色|配色|只用颜色", value)
     if pending and ((not value and with_image) or short):
         return pending["mode"], None
     if not with_image and value in {"如图颜色", "颜色如图", "按图颜色"}:
