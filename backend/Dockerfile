@@ -5,7 +5,7 @@ FROM node:22-alpine AS intake-rules
 WORKDIR /rules
 RUN npm install -g typescript@5.9.3 --registry=https://registry.npmmirror.com
 COPY frontend/src/lib/ ./lib/
-RUN tsc --strict --target ES2022 --module commonjs --outDir dist lib/intakeRules.ts lib/taskQuote.ts
+RUN tsc --strict --target ES2022 --module commonjs --outDir dist lib/intakeRules.ts lib/taskQuote.ts lib/orderMaterials.ts
 
 FROM python:3.12-slim
 

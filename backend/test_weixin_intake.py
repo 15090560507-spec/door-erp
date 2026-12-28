@@ -453,7 +453,7 @@ def preview(setup, monkeypatch, tmp_path):
         monkeypatch.setattr(storage, name, str(directory))
     monkeypatch.setattr(effect, "RESULTS_DIR", storage.RESULTS_DIR)
     monkeypatch.setattr(database, "RENDER_BACKUP_DIR", str(tmp_path / "backup"))
-    for name in ("tasks", "model_configs"):
+    for name in ("tasks", "model_configs", "assets"):
         monkeypatch.setattr(effect.render_db, name, database.JsonTable(str(tmp_path / (name + ".json")), []))
     effect.render_db.create_model_config({"name": "测试渲染", "apiKey": "unit-test"})
     output = io.BytesIO()
@@ -475,6 +475,80 @@ def preview(setup, monkeypatch, tmp_path):
            zmls="标配", fmls="标配", st_val="霸王锁体", sel_hys="三维可调合页", fingerprint_lock="无")
     assert "必填项已齐" in send("second", text).json()["reply"]
     return send, provider.render, client.app.state.render_weixin_side, model
+
+
+def material(tmp_path, category, name, tags=()):
+    path = tmp_path / (name + ".png")
+    Image.new("RGB", (32, 32), "red").save(path)
+    return effect.render_db.create_asset({"category": category, "name": name, "tags": list(tags),
+                                          "filePath": str(path)})
+
+
+def test_order_material_color_reaches_provider_and_matches_only_exact_code(preview, tmp_path, monkeypatch):
+    send, render, _, model = preview
+    for name in ("2", "5号色", "12.5号色"):
+        material(tmp_path, "颜色", name)
+    color = material(tmp_path, "颜色", "2.5")
+    handle = material(tmp_path, "拉手", "新标配拉手", ["标配"])
+    answer(model, "颜色改为2.5号色", ys="2.5号色")
+    send("color", "颜色改为2.5号色")
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "effect")
+    offer = send("offer", "生成效果图").json()["reply"]
+    assert "颜色「2.5」" in offer and "拉手「新标配拉手」" in offer and "未匹配" in offer, offer
+    render.assert_not_called()
+    assert send("ok", "确认").content.startswith(b"\xff\xd8")
+    req = render.call_args.args[0]
+    assert [r["filePath"] for r in req.all_references] == [color["filePath"], handle["filePath"]]
+    assert [r["targetRole"] for r in req.assets] == ["panel", "hardware"]
+    assert "图2：颜色" in req.prompt and "整门金属面" in req.prompt and "不含五金和玻璃" in req.prompt
+    assert "图3：" in req.prompt and req.labeled_prompt
+    assert "新标配拉手" not in str(model.call_args)
+
+
+def test_order_material_changed_after_offer_stops_render(preview, tmp_path):
+    send, render, line, _ = preview
+    color = material(tmp_path, "颜色", "2号色")
+    assert "素材库：颜色「2号色」" in send("offer", "生成效果图").json()["reply"]
+    Image.new("RGB", (32, 32), "blue").save(color["filePath"])
+    assert "已变更" in send("ok", "确认").json()["reply"]
+    line.assert_not_called()
+    render.assert_not_called()
+
+
+def test_order_material_duplicates_and_missing_files_are_not_guessed(preview, tmp_path):
+    send, render, _, _ = preview
+    material(tmp_path, "颜色", "2号色")
+    material(tmp_path, "颜色", "2")
+    effect.render_db.create_asset({"name": "平板", "category": "门扇款式", "filePath": str(tmp_path / "missing.png")})
+    offer = send("offer", "生成效果图").json()["reply"]
+    assert "同名素材" in offer and "文件失效" in offer and "只按订单文字" in offer, offer
+    render.assert_not_called()
+    send("ok", "确认")
+    assert not render.call_args.args[0].assets
+
+
+def test_order_material_manual_swatch_preserves_other_library_parts(preview, tmp_path):
+    send, render, _, _ = preview
+    material(tmp_path, "颜色", "2号色")
+    handle = material(tmp_path, "拉手", "标配拉手")
+    offer = send("offer", "按这个颜色生成效果图", images=[sample_image()]).json()["reply"]
+    assert "色板重新渲染" in offer and "标配拉手" in offer and "颜色「2号色」" not in offer, offer
+    send("ok", "确认")
+    manual, hardware = render.call_args.args[0].all_references
+    assert manual["originalName"] == "wechat-color.jpg" and hardware["assetId"] == handle["id"]
+
+
+def test_order_material_design_reference_keeps_image_number(preview, tmp_path):
+    send, render, _, _ = preview
+    material(tmp_path, "门扇款式", "平板")
+    color = material(tmp_path, "颜色", "2号色")
+    offer = send("offer", "参考图：门扇", images=[sample_image()]).json()["reply"]
+    assert "颜色「2号色」" in offer and "门扇款式「平板」" not in offer, offer
+    send("ok", "确认")
+    req = render.call_args.args[0]
+    assert "图2：门扇款式" in req.prompt and "图3：颜色" in req.prompt
+    assert req.all_references[1]["assetId"] == color["id"]
 
 
 def test_edit_uses_previous_result_once_and_preserves_order(preview):

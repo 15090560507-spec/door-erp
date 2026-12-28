@@ -14,6 +14,7 @@ import { askRenderQuestion, listRenderConversations, getRenderConversation, type
 import { CHAT_CATEGORIES, chatReference as initialReference, chatReferenceUse, decorationKinds, drawingDesign,
   isDecoration, renderCategoryLabel } from "@/lib/renderAssetCategories";
 import { matchAssets, searchAssets } from "@/lib/renderMentions";
+import { matchOrderMaterials } from "@/lib/orderMaterials";
 import { restoreRenderHistory } from "@/lib/renderHistory";
 import { renderIntent, renderOptions, type RenderAction } from "@/lib/renderIntent";
 import type { TaskItem } from "@/lib/types";
@@ -45,7 +46,7 @@ const actions = ["text", "vision", "render"] as const;
 const errorText = (e: unknown) => (e as {userMessage?: string})?.userMessage || (e as Error)?.message || "操作失败，请重试";
 type RefItem = { key: string; role: Role; use?: RenderReferenceUse; file?: File; stored?: RenderTaskFile; assetId?: string;
   region?: ReferenceRegion; placedOn?: File | string };
-type AssetDraft = { name: string; category: string } & ({ file: File; asset?: never } | { asset: RenderAsset; file?: never });
+type AssetDraft = { name: string; category: string; aliases?: string } & ({ file: File; asset?: never } | { asset: RenderAsset; file?: never });
 
 function materialKind(use: RenderReferenceUse) {
   if (isDecoration(use)) return use;
@@ -202,6 +203,7 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
   const [refs, setRefs] = useState<RefItem[]>([]);
   const [placement,setPlacement] = useState<Placement>();
   const [ignored, setIgnored] = useState<string[]>([]);
+  const [acceptedMissing, setAcceptedMissing] = useState("");
   const [selectedId, setSelectedId] = useState("");
   const [versionIndex, setVersionIndex] = useState(0);
   const [lineOnly, setLineOnly] = useState(false);
@@ -262,14 +264,11 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
   };
   const original = parent?.files.find(f => f.role === "line_art");
   const hasLine = !!(original || source.file || source.url);
-  const params = !parent && drawing?.params;
-  const orderNames = params ? [params.product_name, params.door_type, params.ys, source.side === "front" ? params.zmks : params.fmks,
-    source.side === "front" ? params.zmls : params.fmls, params.has_outer && params.trim_style_outer, params.has_inner && params.trim_style_inner]
-    .filter(Boolean).join("，") : "";
+  const params = parent ? undefined : drawing?.params;
   const mention = text.slice(0,cursor).match(/@([^@\s，。；,]*)$/);
   const matches = useMemo(() => matchAssets(catalog, text || ""), [catalog,text]);
-  const order = params ? [drawingDesign(params,source.side),orderNames].filter(Boolean).join("，") : "";
-  const orderMatches = useMemo(() => matchAssets(catalog,orderNames),[catalog,orderNames]);
+  const orderMatches = useMemo(() => params ? matchOrderMaterials(catalog,params,source.side) : [],
+    [catalog,params,source.side]);
   const ambiguous: [string, RenderAsset[]][] = [];
   const lineKey = original?.id || source.file || source.url;
   const chosen = refs.map(r=>r.placedOn && r.placedOn!==lineKey ? {...r,region:undefined} : r);
@@ -291,7 +290,7 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
   }
 
   // User text takes precedence over order defaults and the previous turn's material.
-  for (const [term, options] of [...matches, ...orderMatches]) {
+  for (const [term, options] of matches) {
     if (options.some(a => chosen.some(r => r.key === a.id))) continue;
     const available = options.filter(a => !ignored.includes(a.id));
     if (!available.length) continue;
@@ -302,7 +301,6 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
     const asset = available[0];
     const old = chosen.find(r => samePurpose(r,asset));
     if (old) {
-      if (!matches.has(term)) continue;
       if (priorRefs.some(r => r.key === old.key) && !matchesHasId(matches,old.key)) {
         replaced.push(assetById.get(old.key)!.name);
         chosen.splice(chosen.indexOf(old),1);
@@ -311,6 +309,29 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
     chosen.push(toRef(asset));
   }
 
+  const unmatched: string[] = [];
+  const orderFields: string[] = [];
+  for (const slot of orderMatches) {
+    const overridden = chosen.some(r=>{
+      const finish = materialKind(usage(r));
+      if (finish) return purposes[finish] === slot.kind;
+      if (slot.use !== "component" || r.role !== slot.role || usage(r)==="locator") return false;
+      if (r.role !== "hardware") return true;
+      const category = assetById.get(r.key)?.category;
+      return !category || category==="五金" || category===slot.kind;
+    });
+    if (overridden) continue;
+    const label = slot.kind+"「"+slot.value+"」";
+    orderFields.push(label);
+    const options = slot.ids.filter(id=>!ignored.includes(id)).map(id=>assetById.get(id)!);
+    if (!slot.ids.length) unmatched.push(label);
+    else if (options.length>1) ambiguous.push([label,options]);
+    else if (options.length===1 && !chosen.some(r=>r.key===options[0].id))
+      chosen.push({...toRef(options[0]),role:slot.role,use:slot.use});
+  }
+  const order = params ? [drawingDesign(params,source.side),params.product_name,params.door_type,...orderFields]
+    .filter(Boolean).join("，") : "";
+  const missingKey = JSON.stringify([drawing?.id,source.side,unmatched]);
   const changedRefs = chosen.some((ref,i)=>{
     const old = priorRefs[i];
     return !old || old.key!==ref.key || old.role!==ref.role || usage(old)!==usage(ref) ||
@@ -326,7 +347,8 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
   const showContext = !parent || (inspectImages ?? changedRefs);
   const {size, count, error: optionError} = renderOptions(text);
   const sendLabel = generating ? "发送生成" : action==="vision" ? "发送看图问题" : "发送问题";
-  const blocked = locked || (action!=="text" && (catalogBusy || !!ambiguous.length || !!mention));
+  const needsChoice = generating && !!unmatched.length && acceptedMissing!==missingKey;
+  const blocked = locked || needsChoice || (action!=="text" && (catalogBusy || !!ambiguous.length || !!mention));
 
   useEffect(()=>()=>openingRequest.current?.abort(),[]);
 
@@ -414,6 +436,7 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
     setLineOnly(version<0);
     setInspectImages(null);
     setRefs(task ? refsFor(task) : []);
+    setAcceptedMissing("");
     setText(task?.status === "failed" ? title(task) : "");
     setIgnored([]);setError("");dismiss();setPane(null);setCursor(0);
     if (task) {
@@ -461,6 +484,7 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
   }
   function removeLine() {
     source.set(null);
+    setAcceptedMissing("");
     setRefs(old=>old.map(r=>r.placedOn || r.region ? {...r,region:undefined,placedOn:undefined} : r));
     setError("");
   }
@@ -514,7 +538,9 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
       }
       const savedCategories = new Set<string>();
       for (const draft of drafts) {
-        const info={category:draft.category,name:draft.name.trim(),favorite};
+        const tags = draft.aliases === undefined ? undefined :
+          Array.from(new Set(draft.aliases.split(/[,，、;；]/).map(tag=>tag.trim()).filter(Boolean)));
+        const info={category:draft.category,name:draft.name.trim(),favorite,tags};
         const a = draft.asset ? await updateRenderAsset(draft.asset.id,info) : await uploadRenderAsset({...info,file:draft.file});
         savedCategories.add(chatAsset(a).category);
         setCatalog(old=>[a,...old.filter(x=>x.id!==a.id)]);
@@ -792,9 +818,14 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
           {parent?.images[index] && <button disabled={locked} onClick={()=>setLineOnly(true)}><RotateCcw/>{action==="vision"?"只看原稿和素材":"从线稿重做"}</button>}
           {parent && lineOnly && !!parent.images.length && <button disabled={locked} onClick={()=>setLineOnly(false)}><RotateCcw/>使用效果图</button>}
         </div>}
-        {showImages && !!ambiguous.length && <div className="rc-choice" role="alert">同名素材，请选择
+        {showImages && !!ambiguous.length && <div className="rc-choice" role="alert">{ambiguous[0][0]} 有同名素材，请选择
           {ambiguous[0][1].map(a=><button key={a.id} onClick={()=>toggle(a)}><img alt="" src={a.thumbnailUrl || a.url}/>{a.name}</button>)}
           <button onClick={()=>setIgnored(old=>[...old,...ambiguous[0][1].map(a=>a.id)])}>本次不用</button></div>}
+        {needsChoice && !catalogBusy && !ambiguous.length && <div className="rc-choice" role="alert">
+          <span>素材库未匹配：{unmatched.join("、")}</span>
+          <button onClick={()=>{setHideLibrary(false);if (window.matchMedia("(max-width: 1240px)").matches) setPane("library");}}>选素材</button>
+          <button onClick={()=>setAcceptedMissing(missingKey)}>缺图部分按订单文字生成</button>
+        </div>}
         {showImages && !!replaced.length && <small>将替换：{replaced.join("、")}</small>}
         {compact && showImages && showContext && !pending && pictures}
         <div className="rc-input">
@@ -892,7 +923,7 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
       <h2>{deleting?"从素材库删除？":assetEdit?"编辑素材":"保存到素材库"}</h2>
       <div className="rc-drafts" data-batch={drafts.length>1}>
         {drafts.map((draft,i)=>{
-          const update = (patch: Partial<Pick<AssetDraft,"name"|"category">>) =>
+          const update = (patch: Partial<Pick<AssetDraft,"name"|"category"|"aliases">>) =>
             setDrafts(old=>old.map(d=>d===draft ? {...d,...patch} : d));
           const suffix = drafts.length>1 ? " "+(i+1) : "";
           return <div className="rc-draft" key={i}>
@@ -902,6 +933,10 @@ export default function RenderChat({ source, drawing, configs, configId, selectC
               <select aria-label={"素材分类"+suffix} value={draft.category} disabled={busy} onChange={e=>update({category:e.target.value})}>
                 {saveCategories.map(c=><option key={c}>{c}</option>)}
               </select>
+              {drafts.length===1 && <label className="grid gap-1">订单别名与标签
+                <input value={draft.aliases ?? draft.asset?.tags?.join("，") ?? ""} disabled={busy}
+                  placeholder="多个名称用逗号分隔" onChange={e=>update({aliases:e.target.value})}/>
+              </label>}
               {drafts.length>1 && <button title="移除此图" aria-label={"移除待上传图片"+suffix} disabled={busy}
                 onClick={()=>setDrafts(old=>old.filter(d=>d!==draft))}><X/></button>}
             </>}

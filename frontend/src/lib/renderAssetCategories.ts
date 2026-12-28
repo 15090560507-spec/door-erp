@@ -2,7 +2,7 @@ import type { RenderReferenceRole, RenderReferenceUse } from "./renderApi";
 import type { DoorFormData } from "./types";
 
 export const RENDER_CATEGORIES = ["门扇款式", "拉手", "合页", "颜色", "门套款式", "花件"];
-export const CHAT_CATEGORIES = [...RENDER_CATEGORIES, "圆盘造型", "造型线条", "纹理", "门框", "玻璃", "五金"];
+export const CHAT_CATEGORIES = [...RENDER_CATEGORIES, "圆盘造型", "造型线条", "纹理", "门框", "玻璃", "五金", "锁具"];
 export const decorationKinds = {disc:"圆盘造型", ornament:"花件", molding:"造型线条"};
 export function isDecoration(use: string): use is keyof typeof decorationKinds {
   return Object.hasOwn(decorationKinds, use);
