@@ -46,7 +46,7 @@ def local_checks():
 
 
 async def simulate(text, check, *, turns=(), render=None, awaiting="", quote=None, last_tasks=None,
-                   report=print, fail_fast=False, repairs=None):
+                   report=print, fail_fast=False, repairs=None, unfinished=None):
     # No live order lookup, tool execution, generated image or raw provider output.
     body = Intake(text=text)
     draft = intake.empty_draft()
@@ -54,6 +54,8 @@ async def simulate(text, check, *, turns=(), render=None, awaiting="", quote=Non
     context = brain.model_context(list(turns), [], "shared", has_quote=bool(quote), awaiting=awaiting)
     if last_tasks:
         context["lastTasks"] = last_tasks
+    if unfinished:
+        context["unfinished"] = unfinished
     try:
         # Only structural feedback goes to the model. Never retry a wrong choice using the answer key.
         batch = False
@@ -191,6 +193,31 @@ def scenario_cases(extended=True):
         yield from quote_cases()
 
 
+async def workflow_scenarios():
+    """Synthetic routing checks only. Never read or execute a real customer's workflow."""
+    samples = [
+        ("中断进度", "帮我盘一下还有哪些报价做了一半没弄完",
+         lambda t: t.name == "unfinished" and t.target == agent.Reference()),
+        ("隔天续办", "接上昨天没保存的试算，重新给我过目",
+         lambda t: t.name == "resume" and t.target == agent.Reference(day="昨天") and t.unitPrice is None),
+        ("只审不办", "把当前这单图纸和报价一起核查一下，有问题告诉我就行，不用出图也不要报价",
+         lambda t: t.name == "review" and t.query is None and t.target == agent.Reference() and not t.prepare),
+        ("筛选后出稿", "查待修改的单子，帮我审一遍，没问题的准备线稿",
+         lambda t: t.name == "review" and t.query and t.query.status == ["待修改"] and t.prepare == ["sheet"]),
+        ("审单后试算", "这张先帮我把把关，没毛病再准备线稿和报价，统一每平1500",
+         lambda t: t.name == "review" and t.query is None and t.target == agent.Reference()
+         and set(t.prepare) == {"price", "sheet"} and t.unitPrice == 1500),
+    ]
+    passed = 0
+    for label, text, check in samples:
+        ok = await simulate(text, lambda tools: len(tools) == 1 and bool(check(tools[0])),
+                            unfinished={"count": 2, "current": ""})
+        passed += int(ok)
+        print(label + ("：通过" if ok else "：未通过或需额外查询"))
+    print(f"虚构流程决策通过 {passed}/{len(samples)}，未执行 ERP 操作。")
+    return passed == len(samples)
+
+
 async def scenarios(extended=False):
     passed = True
     for label, run in scenario_cases(extended):
@@ -216,6 +243,7 @@ if __name__ == "__main__":
     probes.add_argument("--probe", action="store_true", help="用虚构资料调用一次对话模型，可能产生文本费用")
     probes.add_argument("--scenarios", action="store_true", help="用虚构对话检查三类决策，可能产生三次文本费用")
     probes.add_argument("--extended", action="store_true", help="九组虚构业务，含报价编辑校验，可能产生九次文本费用")
+    probes.add_argument("--workflow", action="store_true", help="五组虚构续办和审单决策，不执行业务，可能产生五次文本费用")
     probes.add_argument("--evaluate", type=int, metavar="N", help="抽测 N 条虚构对话，调用已配置模型，可能产生文本费用（最多200条）")
     probes.add_argument("--cases", type=case_ids, help="只测指定编号或范围，如 2,5,11-20，可能产生文本费用")
     parser.add_argument("--repair", action="store_true", help="对结构校验失败的测评最多再调用一次模型，单独统计首答和重答")
@@ -231,6 +259,8 @@ if __name__ == "__main__":
     ready = local_checks()
     if ready and args.probe:
         ready = asyncio.run(probe())
+    elif ready and args.workflow:
+        ready = asyncio.run(workflow_scenarios())
     elif ready and (args.scenarios or args.extended):
         ready = asyncio.run(scenarios(extended=args.extended))
     elif ready and (args.evaluate or args.cases):

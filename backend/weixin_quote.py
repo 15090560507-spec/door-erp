@@ -16,6 +16,8 @@ from cn2an import cn2an
 from fastapi import HTTPException
 from starlette.concurrency import run_in_threadpool
 
+import weixin_tasks
+import weixin_work as work
 from quote_models import QuoteCreate
 from quote_routes import accessory_db, quote_db
 from quote_template_renderer import render_quote_template_artifacts
@@ -26,6 +28,12 @@ RULES = Path(__file__).with_name("weixin_quote.cjs")
 UNIT = r"(?:平方米|平方|平米|m2|[平方](?!板|开|移|管|格|钢|柱|形|面|门))"
 NUMBER = r"\d+(?:\.\d+)?"
 EXPIRED = "没有有效的待确认报价，请重新发送“报价，单价1000元/平方”等要求。"
+
+
+@dataclass(frozen=True)
+class Resume:
+    payload: str
+    rate: float | None = None
 
 
 @dataclass
@@ -56,6 +64,16 @@ def previous_for(con, row, draft):
     return (con.execute("SELECT * FROM quote_offers WHERE draft_id=?", (row["id"],)).fetchone()
             or con.execute("SELECT * FROM quote_log WHERE draft_id=? AND turn=? ORDER BY quote_id DESC LIMIT 1",
                            (row["id"], draft["turn"])).fetchone())
+
+
+def editable_for(con, row, previous):
+    """Only for editing/inspection. Confirmation always uses previous_for, never a checkpoint."""
+    if previous and not previous["quote_id"] and previous["expires"] > time.time():
+        return previous
+    entry = work.entries(con, row["generation"]).get(row["id"])
+    if entry and entry["payload"]:
+        return Resume(entry["payload"])
+    return previous
 
 
 def follow_up(con, draft_id, previous, text):
@@ -144,6 +162,8 @@ def intent(text, pending=False):
 
 
 def snapshot(previous):
+    if isinstance(previous, Resume):
+        return QuoteCreate.model_validate_json(previous.payload).model_dump()
     if not previous:
         raise NeedDetail("这单还没有微信报价。请先发门体单价，例如“单价1200元/平方”。")
     if previous["quote_id"]:
@@ -196,17 +216,20 @@ def preview(app, form, task_id, price, previous=None):
     if specified:
         update["billableItems"] = price.items
         price = price.rate
-    if isinstance(price, Revision) or (previous and (previous["quote_id"] or previous["expires"] > time.time())):
-        quote = snapshot(previous)
+    resuming = isinstance(price, Resume)
+    if resuming or isinstance(price, Revision) or (previous and (previous["quote_id"] or previous["expires"] > time.time())):
+        quote = snapshot(price if resuming else previous)
         group, = quote["doorGroups"]
         if quote["customerName"] != form["dhdw"] or group["taskId"] != task_id:
             raise NeedDetail("报价与当前图纸不一致，请先核对客户和任务。")
-        if isinstance(price, Revision):
+        if resuming:
+            edits = [Edit(op="set", target="门体", price=price.rate)] if price.rate else []
+        elif isinstance(price, Revision):
             edits = resolve_edits(price, group["items"])
         else:
             edits = [Edit(op="set", target="门体", price=price)]
         update["before"] = deepcopy(group)
-        update["basis"] = apply_changes(quote, edits)
+        update["basis"] = apply_changes(quote, edits) if edits else None
         update["edited"] = group
         price = next(r["unitPrice"] for r in group["items"] if r.get("pricingRole") == "mainDoor")
     metrics = None
@@ -226,6 +249,8 @@ def preview(app, form, task_id, price, previous=None):
                         noticeText=quote["noticeText"] if quote else calculated["notice"], doorGroups=[group]).model_dump()
     calculated["revised"] = "edited" in update
     calculated["specified"] = specified
+    if resuming:
+        calculated["changes"] = ["续办上次未保存的明细，已重新核算，请重新核对后确认。"]
     if revision:
         # Show the ERP's resolved references, not the model's claim about what changed.
         before = update["before"]["items"]
@@ -244,8 +269,41 @@ def preview(app, form, task_id, price, previous=None):
                 action = {"set":"调整", "remove":"移除", "rename":"更名"}[edit.op]
                 source = f"（“{original.target}”）" if original.row is not None else ""
                 changes.append(f"{action}：原 {n+1:02d} {display_name(before[n])}{source}")
+        if isinstance(previous, Resume):
+            changes.insert(0, "接续上次未保存的明细，已重新核算。")
         calculated["changes"] = changes
     return Result(format_preview(form, quote, calculated), {"payload": quote, "key": secrets.token_hex(16)})
+
+
+def audit_items(form, group, *, specified=False):
+    """Flag possible omissions and overlapping charges, never invent a billable item."""
+    def normal(value):
+        return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(value or "")).casefold())
+
+    lines = []
+    count = re.fullmatch(r"(\d+)\s*樘?", str(form.get("sl") or "").strip())
+    if count and int(count[1]) != group["doorQuantity"]:
+        lines.append(f"图纸 {count[1]} 樘，报价 {group['doorQuantity']} 樘，数量不同")
+    items = [(i, normal(row.get("productName"))) for i, row in enumerate(group["items"], 1)
+             if not row.get("pricingRole") and row.get("unitPrice", 0) > 0]
+    seen = {}
+    for i, name in items:
+        for part in set(re.split(r"[+、]", name)):
+            if not part:
+                continue
+            if part in seen:
+                lines.append(f"第 {seen[part]}、{i} 项可能重复计费（{part[:32]}）")
+            seen[part] = i
+    if not specified:
+        names = [normal(row.get("productName")) for row in group["items"] if not row.get("pricingRole")]
+        accessories = dict.fromkeys(str(form.get(k) or "").strip() for k in ("fingerprint_lock", "zmls", "fmls"))
+        for value in accessories:
+            key = normal(value)
+            if key in {"", "无", "不配", "无拉手", "标配", "标配拉手", "无指纹锁"}:
+                continue
+            if not any(key in name or (len(name) >= 3 and name in key) for name in names):
+                lines.append(f"图纸有“{value[:36]}”，明细未找到同名项，请核对是否已含价")
+    return lines
 
 
 def format_preview(form, quote, calculated):
@@ -297,6 +355,7 @@ def format_preview(form, quote, calculated):
         f"报价合计：{calculated['total']} 元",
         "",
         quote["noticeText"],
+        *("提醒：" + warning for warning in audit_items(form, group, specified=calculated.get("specified", False))),
         "仅修改报价，原图纸和已保存报价不变。确认后另存新版。" if calculated.get("revised") else "仅计以上明细，尚未保存。",
         "需要调整时，直接说明要改的行号或项目和新数值。",
         "",
@@ -344,6 +403,8 @@ def saved_result(saved, action):
 
 
 async def prepare(action, previous, draft, review, app, source):
+    if isinstance(previous, Resume) and not isinstance(action, Revision):
+        return Result(EXPIRED)
     if isinstance(action, SpecifiedQuote) and action.question:
         return Result(action.question + "\n尚未生成新报价，原报价未改动。")
     if action == "cancel":
@@ -391,8 +452,15 @@ async def prepare(action, previous, draft, review, app, source):
             if not saved:
                 return Result("这单没有可直接取回的微信报价单。门体每平方米报多少钱？", needs_rate=True)
             return await run_in_threadpool(saved_result, saved, action)
-        return await run_in_threadpool(preview, app, report.form, task_id, action, previous)
+        result = await run_in_threadpool(preview, app, report.form, task_id, action, previous)
+        if task_id and not isinstance(action, Revision):
+            task = weixin_tasks.catalog().get(task_id)
+            if task and task.get("quote_status") == "已报价":
+                result.reply = "提醒：ERP 已标记这单报过价，确认将另存一份，请避免重复报价。\n" + result.reply
+        return result
     except NeedRow as exc:
+        if isinstance(previous, Resume):
+            return Result(f"{exc}\n请指明项目和改动要求，或先续办上次报价。未改动明细。")
         return Result(str(exc), row_options=exc.options)
     except NeedDetail as exc:
         if isinstance(action, Revision) and action.semantic:

@@ -2099,6 +2099,215 @@ def test_workspace_suspended_price_and_multi_action(preview, setup, quotes, monk
     side.assert_not_called()
 
 
+def test_workflow_doctor_only_uses_synthetic_decisions(preview, setup, quotes, monkeypatch):
+    import asyncio
+    import weixin_doctor
+    _, render, _, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    model.side_effect = [decision(tool=t) for t in (
+        {"name":"unfinished"}, {"name":"resume", "target":{"day":"昨天"}}, {"name":"review"},
+        {"name":"review", "query":{"status":["待修改"]}, "prepare":["sheet"]},
+        {"name":"review", "prepare":["price","sheet"], "unitPrice":1500})]
+    monkeypatch.setattr(wx, "db", Mock(side_effect=AssertionError("must not access real orders")))
+    assert asyncio.run(weixin_doctor.workflow_scenarios())
+    assert dialogue_context(model)["agent"]["unfinished"]["count"] == 2
+    assert model.await_count == 5 and not quotes.get_all() and not render.called
+    assert not setup[0].app.state.render_weixin_sheet.called
+
+
+def test_work_resume_yesterday_recalculates_and_never_replays_approval(preview, setup, quotes, monkeypatch):
+    send, _, _, model = preview
+    task = web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "price", target={"customer":"林虹"}, unitPrice=1500)
+    assert "8046 元" in send("rate", "林虹每平1500报价").json()["reply"]
+    tool_reply(model, "quote_edit", edits=[{"op":"add", "label":"上楼费", "unit":"套", "price":300}])
+    assert "8346 元" in send("added", "上楼费也算上，300一套").json()["reply"]
+    with wx.db() as con:
+        prior = con.execute("SELECT request_key FROM quote_offers").fetchone()[0]
+        con.execute("UPDATE agent_work SET updated=updated-86400")
+        con.execute("UPDATE agent_turns SET created=0")
+    send("switch", "切换到杭州张老板")
+    assert not send("old", "确认报价").headers.get("x-door-quote")
+    tool_reply(model, "resume", target={"day":"昨天"})
+    reply = send("continue", "昨天没报完那个接着做").json()["reply"]
+    assert "台州林虹" in reply and "续办" in reply and "上楼费" in reply and "8346 元" in reply, reply
+    assert "台州林虹" not in json.dumps(dialogue_context(model), ensure_ascii=False)
+    assert not quotes.get_all()
+    with wx.db() as con:
+        assert con.execute("SELECT request_key FROM quote_offers").fetchone()[0] != prior
+    assert send("yes", "确认报价").headers["x-door-quote"] == "1"
+    assert quotes.get_by_id(1)["doorGroups"][0]["taskId"] == task["id"]
+    assert not send("yes", "确认报价").headers.get("x-door-quote")
+    assert len(quotes.get_all()) == 1
+    tool_reply(model, "unfinished")
+    assert "没有可续办" in send("list", "还有哪些报价没有完成").json()["reply"]
+
+
+@pytest.mark.parametrize("change_rate", [False, True])
+def test_work_resume_edit_without_extra_round_trip(preview, setup, quotes, monkeypatch, change_rate):
+    send, _, _, model = preview
+    web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "price", target={"customer":"林虹"}, unitPrice=1500)
+    send("rate", "林虹每平1500报价")
+    tool_reply(model, "quote_edit", edits=[{"op":"add", "label":"上楼费", "unit":"套", "price":300}])
+    send("added", "上楼费也算上，300一套")
+    send("switch", "切换到杭州张老板")
+    with wx.db() as con:
+        con.execute("UPDATE agent_turns SET created=0")
+    send("back", "切换到林虹")
+    assert not send("expired", "确认报价").headers.get("x-door-quote")
+    if change_rate:
+        tool_reply(model, "price", unitPrice=1000)
+        reply = send("change", "门体每平1000再报一次").json()["reply"]
+        assert "5664 元" in reply and "上楼费" in reply and "续办上次" in reply, reply
+    else:
+        tool_reply(model, "quote_edit", edits=[{"op":"set", "target":"上楼费", "price":500}])
+        reply = send("change", "上楼费这项要五百").json()["reply"]
+        assert "8546 元" in reply and "接续上次" in reply, reply
+    assert not quotes.get_all()
+    assert dialogue_context(model)["quote"]["rows"][-1][1] == "上楼费"
+    assert send("approve", "确认报价").headers["x-door-quote"] == "1"
+
+
+@pytest.mark.parametrize("change_other", [False, True])
+def test_work_batch_correction_preserves_every_other_step(numbered_quote, quotes, monkeypatch, change_other):
+    send, model = numbered_quote
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    edits = [{"op":"add","label":"上楼","price":320}, {"op":"add","label":"保洁","price":50}]
+    def batch(items, task):
+        return decision(steps=[{"text":"漏了两项，上楼320，保洁50", "tool":{"name":"quote_edit","edits":items}},
+                               {"text":"再出线稿", "tool":{"name":task}}])
+    model.side_effect = [batch(edits[:1], "sheet"), batch(edits, "open" if change_other else "sheet")]
+    reply = send("mixed", "漏了两项，上楼320，保洁50，再出线稿").json()["reply"]
+    assert dialogue_context(model)["agent"]["observations"][-1]["step"] == 1
+    with wx.db() as con:
+        count = con.execute("SELECT COUNT(*) FROM agent_jobs").fetchone()[0]
+    if change_other:
+        assert "整组未执行" in reply and not count, reply
+    else:
+        assert "9130 元" in reply and "取线稿" in reply and count == 2, reply
+    assert not quotes.get_all()
+
+
+def test_work_resume_interrupted_rate_and_ambiguous_memory(preview, setup, quotes, monkeypatch):
+    send, _, _, model = preview
+    web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    for customer in ("杭州张老板", "林虹"):
+        tool_reply(model, "price", target={"customer":customer})
+        assert "每平方米" in send(customer, customer + "报价").json()["reply"]
+    tool_reply(model, "resume")
+    reply = send("which", "接着办刚刚没算完的").json()["reply"]
+    assert "杭州张老板" in reply and "台州林虹" in reply and "哪位" in reply
+    assert dialogue_context(model)["agent"]["unfinished"]["count"] == 2
+    reply = send("return", "切换到杭州张老板").json()["reply"]
+    assert "每平方米" in reply, reply
+    model.reset_mock()
+    reply = send("rate", "1480").json()["reply"]
+    assert "杭州张老板" in reply and "1480" in reply and "台州林虹" not in reply
+    model.assert_not_called()
+    assert not quotes.get_all()
+
+
+@pytest.mark.parametrize("reason", ["delete", "edit", "clear", "cancel", "expire", "other"])
+def test_work_resume_is_private_and_invalidated(preview, setup, quotes, monkeypatch, reason):
+    import main
+    send, _, _, model = preview
+    task = web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "price", target={"customer":"林虹"}, unitPrice=1638)
+    assert "1638" in send("price", "林虹每平1638报价").json()["reply"]
+    peer = "a"
+    if reason == "delete":
+        main.delete_task(task["id"], setup[1])
+    elif reason == "edit":
+        main.task_db.update_task(task["id"], {"params":{**task["params"], "dw":1999}})
+    elif reason == "expire":
+        with wx.db() as con:
+            con.execute("UPDATE agent_work SET updated=0")
+    elif reason == "other":
+        bind_colleague(setup, monkeypatch)
+        peer = "b"
+    else:
+        send("stop", "清空对话记忆" if reason == "clear" else "取消报价")
+    tool_reply(model, "resume")
+    reply = send("continue", "那张没有做完的报价接着来", peer=peer).json()["reply"]
+    assert "没有找到对应" in reply and "1638" not in reply, reply
+    assert not quotes.get_all()
+
+
+def test_review_query_gates_bad_orders_then_prepares_each_output(preview, setup, quotes, monkeypatch):
+    import main
+    send, render, _, model = preview
+    good = web_drawing(setup)
+    bad = web_drawing(setup, "钱国军")
+    main.task_db.update_task(bad["id"], {"params":{**bad["params"], "lock_core_height":3200}})
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "review", query={"project":"东区大门"}, prepare=["price","sheet"], unitPrice=1500)
+    text = "东区大门的单子先检查，没问题的出线稿、每平1500算报价"
+    reply = send("audit", text).json()["reply"]
+    assert "锁芯高度" in reply and "钱国军" in reply and "8046 元" in reply, reply
+    sheet, price = re.findall(r"「([^」]+ \d{6})」", reply)
+    assert not quotes.get_all() and not render.called and not setup[0].app.state.render_weixin_sheet.called
+    assert send("audit", text).json()["reply"] == reply
+    assert send("approve", price).headers["x-door-quote"] == "1"
+    assert quotes.get_by_id(1)["doorGroups"][0]["taskId"] == good["id"]
+    assert send("sheet", sheet).content == b"jpg"
+    assert setup[0].app.state.render_weixin_sheet.call_args.args[0]["dhdw"] == "台州林虹"
+    assert "杭州张老板" in send("still", "查看草稿").json()["reply"]
+
+
+def test_review_repeat_checks_web_quote_before_saving(preview, setup, quotes, monkeypatch):
+    import main
+    send, _, _, model = preview
+    task = web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "review", target={"customer":"林虹"}, prepare=["price"], unitPrice=1500)
+    reply = send("inspect", "林虹那张先查一遍，过关的话每平1500报价").json()["reply"]
+    command, = re.findall(r"「(确认报价 \d{6})」", reply)
+    main.task_db.update_task(task["id"], {"quote_status":"已报价"})
+    assert "未重复保存" in send("stale", command).json()["reply"]
+    assert "失效" in send("again", command).json()["reply"]
+    assert not quotes.get_all()
+
+
+def test_review_never_approves_fuzzy_results_or_guessed_rates(preview, setup, quotes, monkeypatch):
+    send, _, _, model = preview
+    web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "review", query={"customer":"台州林红"}, prepare=["sheet"])
+    reply = send("wrong", "核查台州林红的全部订单，没问题就画图").json()["reply"]
+    assert "共 0 单" in reply and "林虹" not in reply, reply
+    tool_reply(model, "review", query={}, prepare=["sheet"])
+    assert "取线稿" not in send("too-broad", "只检查林虹的，没问题再出线稿").json()["reply"]
+    tool_reply(model, "review", prepare=["price"], unitPrice=1800)
+    assert "确认报价" not in send("wrong-number", "检查下1800宽那张，没问题再报价").json()["reply"]
+    with wx.db() as con:
+        assert not con.execute("SELECT 1 FROM agent_jobs").fetchone()
+
+
+def test_review_pricing_warnings_do_not_change_charges(preview, setup, quotes, monkeypatch):
+    import main
+    send, _, _, model = preview
+    task = web_drawing(setup)
+    main.task_db.update_task(task["id"], {"params":{**task["params"], "fingerprint_lock":"智能锁AF-88"}})
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "price", target={"customer":"林虹"}, unitPrice=1500)
+    reply = send("price", "林虹每平1500报价").json()["reply"]
+    assert "智能锁AF-88" in reply and "已含价" in reply and "8046 元" in reply, reply
+    tool_reply(model, "review", prepare=["sheet", "price"])
+    reply = send("check", "你帮忙检查一下，没问题再出图报价").json()["reply"]
+    assert "已含价" in reply and "取线稿" not in reply, reply
+    assert not quotes.get_all()
+    group = {"doorQuantity":2, "items":[{"productName":"拉手 + 智能锁AF-88", "unitPrice":1680},
+                                       {"productName":"智能锁af-88", "unitPrice":680}]}
+    warnings = pricing.audit_items({"sl":"1樘", "fingerprint_lock":"智能锁AF-88"}, group)
+    assert len(warnings) == 2 and "重复计费" in warnings[1] and "数量不同" in warnings[0]
+
+
 def test_workspace_group_filter_horizon_and_page(preview, setup, monkeypatch):
     import main
     send, _, _, model = preview

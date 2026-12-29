@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 import weixin_orders
 import weixin_tasks
+import weixin_work as work
 import weixin_quote
 import weixin_quote_edit
 import weixin_design
@@ -96,10 +97,11 @@ class Reference(BaseModel):
 
 class Tool(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    name: Literal["chat", "quote_and_render", "orders", "tasks", "open", "lookup", "compare", "quote_count", "quote_info", "quote_image",
+    name: Literal["chat", "quote_and_render", "orders", "tasks", "open", "lookup", "compare", "quote_count", "quote_info", "quote_image", "unfinished", "resume", "review",
                   "price", "quote_edit", "quote_items", "sheet", "render", "effect", "front", "back", "both", "view", "edit", "resize", "revise", "darken", "lighten", "clarify"]
     target: Reference = Field(default_factory=Reference)
     query: workspace.Query | None = None
+    prepare: list[Literal["sheet", "price"]] = Field(default_factory=list, max_length=2)
     other: Reference | None = None
     unitPrice: float | None = Field(default=None, gt=0, le=9999999.99, allow_inf_nan=False)
     axis: Literal["dw", "dh"] | None = None
@@ -118,7 +120,7 @@ class Plan(NamedTuple):
     row: sqlite3.Row | None = None
     reply: str = ""
     drawing: str = ""
-    quote: str | float | weixin_quote.Revision | weixin_quote.SpecifiedQuote | None = None
+    quote: str | float | weixin_quote.Revision | weixin_quote.SpecifiedQuote | weixin_quote.Resume | None = None
     view: bool = False
     change: dict | None = None
     design: weixin_design.Design | None = None
@@ -126,6 +128,7 @@ class Plan(NamedTuple):
     chat: bool = False
     variant: dict | None = None
     report: workspace.Report | None = None
+    review: Tool | None = None
 
 
 UNCLEAR = "还没确定是哪一单、要做什么，本次没有改动。请说客户和具体要求，或发“最近订单”核对。"
@@ -419,6 +422,50 @@ def valid_chat(tool, result):
                          r"报价合计|[0-9]\s*元|确认报价|确认生成效果图", re.sub(r"\s+", "", tool.answer), re.I)
 
 
+def resume_work(con, uid, generation, text, tool):
+    pending = work.entries(con, generation)
+    if tool.name == "unfinished":
+        return Plan(reply=work.listing(pending.values()))
+    ref = tool.target
+    rows = con.execute("SELECT d.*, f.rowid AS visited FROM drafts d LEFT JOIN focus f ON f.draft_id=d.id "
+                       "WHERE d.uid=? AND d.generation=? ORDER BY f.rowid DESC", (uid, generation)).fetchall()
+    names = mentioned_customers(text, rows, include_short=True)
+    if not ref.customer and names:
+        if len(names) != 1 or ref.previous or ref.pick:
+            return Plan(reply=INVALID_TARGET)
+        ref = ref.model_copy(update={"customer": next(iter(names))})
+    if ref.previous or ref.pick:
+        row, error = resolve(rows, ref, text, shared=(con, uid, generation))
+        if error:
+            return Plan(reply=error)
+        matches = [row] if row["id"] in pending else []
+    else:
+        customer = literal_customer(ref.customer, text)
+        if (ref.customer and not customer) or ref.door not in text or ref.day not in text:
+            return Plan(reply=INVALID_TARGET)
+        matches = []
+        for row in rows:
+            item = pending.get(row["id"])
+            if not item or (ref.day and work.day(item) != date_for(ref.day)):
+                continue
+            values = fields(row)
+            name = str(values.get("dhdw") or "")
+            if customer and not (name == customer or len(customer) >= 2 and name.endswith(customer)):
+                continue
+            if not ref.door or values.get("door_type") == ref.door:
+                matches.append(row)
+    if not matches:
+        return Plan(reply="没有找到对应的未完成报价，可能已完成、取消、过期或原单有变化。未切换订单。")
+    if len(matches) > 1:
+        return Plan(reply=work.listing([pending[row["id"]] for row in matches]) + "\n要继续哪位客户、哪种门？")
+    row, = matches
+    rate = tool.unitPrice
+    if rate is not None and weixin_quote.intent(text) != rate:
+        return Plan(reply="请核对门体每平方米的单价，未更改上次的试算。")
+    payload = pending[row["id"]]["payload"]
+    return Plan(row, quote=weixin_quote.Resume(payload, rate) if payload else rate or "ask")
+
+
 def plan(con, uid, generation, text, result, labels, *, unresolved=False, render=None):
     """Resolve one tool call without modifying any ERP order."""
     try:
@@ -426,6 +473,34 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
     except ValidationError:
         return Plan(reply=UNCLEAR)
     name, target = tool.name, tool.target
+    if tool.prepare and name != "review":
+        return Plan(reply=UNCLEAR)
+    if name == "review":
+        if (tool.model_dump(exclude_defaults=True).keys() - {"name", "query", "target", "unitPrice", "prepare"}
+                or any(result.get(k) for k in ("fields", "questions", "drawing", "lookup", "orderIntent"))
+                or len(set(tool.prepare)) != len(tool.prepare)):
+            return Plan(reply=UNCLEAR)
+        if tool.unitPrice is not None and ("price" not in tool.prepare or weixin_quote.intent(text) != tool.unitPrice):
+            raise workspace.QueryError("审单试算只可使用本条明确的统一门体每平单价。价格不清楚应追问。")
+        if tool.query is not None:
+            if target != Reference() or tool.query.view not in {"overview", "list"}:
+                raise workspace.QueryError("批量审单只用 query 列表条件，单张审单只用 target。")
+            if any(name not in tool.query.customer and name not in tool.query.project
+                   for name in mentioned_customers(text, include_short=True)):
+                raise workspace.QueryError("不能省略用户指定的客户。请在 query 中填写本轮所说的客户，或单独审单。")
+            query = tool.query.model_copy(update={"view": "list"})
+            report = workspace.run(con, generation, query, text, suggest=False)
+            return Plan(report=report, review=tool)
+        # Resolve a single order through the same ownership, pick and disambiguation checks as open.
+        single = {"tool": {"name": "open", "target": target.model_dump()}, "fields": [], "questions": []}
+        resolved = plan(con, uid, generation, text, single, labels, unresolved=unresolved)
+        return Plan(resolved.row, review=tool) if resolved.row else resolved
+    if name in {"resume", "unfinished"}:
+        allowed = {"name", "target", "unitPrice"} if name == "resume" else {"name"}
+        if (tool.model_dump(exclude_defaults=True).keys() - allowed
+                or any(result.get(k) for k in ("fields", "questions", "drawing", "lookup", "orderIntent"))):
+            return Plan(reply=UNCLEAR)
+        return resume_work(con, uid, generation, text, tool)
     if name == "tasks":
         if (tool.model_dump(exclude_defaults=True).keys() - {"name", "query"}
                 or any(result.get(k) for k in ("fields", "questions", "drawing", "lookup", "orderIntent"))):

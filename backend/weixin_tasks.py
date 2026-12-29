@@ -179,6 +179,7 @@ def reconcile(con):
         changed = version(task) != row["erp"]
         if changed:
             # No approval, pending image or late response may cross a change to the form.
+            con.execute("DELETE FROM agent_turns WHERE generation=? AND scope=?", (row["generation"], row["id"]))
             for table in ("effects", "deliveries", "swatches", "design_refs", "quote_offers"):
                 con.execute(f"DELETE FROM {table} WHERE draft_id=?", (row["id"],))
             con.execute("UPDATE bindings SET revision=revision+1 WHERE generation=?", (row["generation"],))

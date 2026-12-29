@@ -24,11 +24,13 @@ from door_intake import CLARIFICATIONS, FIELDS, Intake, extract_fields, validate
 import weixin_agent
 import weixin_brain as brain
 import weixin_workspace as workspace
+import weixin_work as work
 import weixin_design
 import weixin_effect
 import weixin_orders
 import weixin_tasks
 import weixin_revision as revision
+import weixin_review
 import weixin_quote
 import weixin_quote_edit
 
@@ -84,6 +86,9 @@ def db():
                     picks TEXT, expires INTEGER);
                 CREATE TABLE IF NOT EXISTS agent_slots (generation TEXT PRIMARY KEY, draft_id TEXT, turn INTEGER,
                     slot TEXT, expires INTEGER);
+                CREATE TABLE IF NOT EXISTS agent_work (generation TEXT, draft_id TEXT PRIMARY KEY, turn INTEGER,
+                    updated INTEGER, version TEXT NOT NULL, payload TEXT);
+                CREATE INDEX IF NOT EXISTS work_owner ON agent_work(generation,updated);
                 CREATE TABLE IF NOT EXISTS agent_jobs (generation TEXT, code TEXT, draft_id TEXT, turn INTEGER,
                     kind TEXT, payload TEXT, expires INTEGER, PRIMARY KEY(generation,code));
                 CREATE TABLE IF NOT EXISTS swatches (draft_id TEXT PRIMARY KEY, mode TEXT NOT NULL,
@@ -341,10 +346,10 @@ class Review(NamedTuple):
     form: dict
 
 
-def review(fields, questions, asked=(), *, base=None):
+def review(fields, questions, asked=(), *, base=None, inspect_only=False):
     patch = {f["key"]: f["value"] for f in fields}
     try:
-        result = subprocess.run(["node", str(RULES)], input=json.dumps({"patch": patch, "base": base}),
+        result = subprocess.run(["node", str(RULES)], input=json.dumps({"patch": patch, "base": base, "inspectOnly": inspect_only}),
                                 capture_output=True, encoding="utf8", check=True, timeout=8)
         report = json.loads(result.stdout)
         issues, defaults, checks = report["issues"], report["defaults"], report["checks"]
@@ -388,9 +393,13 @@ def review_order(draft):
     if not draft.get("erpVersion"):
         return review(draft["fields"], draft.get("questions", []))
     form = weixin_tasks.live_form(draft)
-    missing = [FIELDS[key] for key in ("dhdw", "dw", "dh", "door_type", "ys", "zmks", "fmks", "zmls", "fmls", "sl")
+    dimensions = ("light_w", "light_h") if form.get("use_light_size") else ("dw", "dh")
+    missing = [FIELDS[key] for key in ("dhdw", *dimensions, "door_type", "ys", "zmks", "fmks", "zmls", "fmls", "sl")
                if not form.get(key)]
-    required = "请在 ERP 核对原单：" + "、".join(missing) if missing else ""
+    checks = review([], [], base=form, inspect_only=True)
+    required = "、".join(missing) if missing else checks.required
+    if required:
+        required = "请在 ERP 核对原单：" + required
     return Review(required, "", [], form)
 
 
@@ -719,9 +728,14 @@ async def batch_request(binding, body, steps, app, *, rate_job=None, chosen=None
             plans, error = brain.prepare_plans(con, binding, steps)
         if error:
             return brain.save_batch(con, binding, body.mid, [], error)
-        work = [(step, plan, *(order_state(con, plan.row) if plan.row else (None, None, None))) for step, plan in plans]
+        batch = []
+        for step, plan in plans:
+            draft, state, previous = order_state(con, plan.row)
+            if isinstance(plan.quote, weixin_quote.Revision):
+                previous = weixin_quote.editable_for(con, plan.row, previous)
+            batch.append((step, plan, draft, state, previous))
     jobs, replies = [], []
-    for step, plan, draft, state, previous in work:
+    for step, plan, draft, state, previous in batch:
         if plan.report:
             replies.append(plan.reply)
             continue
@@ -730,6 +744,8 @@ async def batch_request(binding, body, steps, app, *, rate_job=None, chosen=None
             reply = brain.propose(jobs, row, "单价", None, "")
         elif plan.quote:
             quote = await weixin_quote.prepare(plan.quote, previous, draft, review_order, app, task_source(uid, row["id"]))
+            if quote.offer and rate_job and (json.loads(rate_job["payload"]) or {}).get("reviewed"):
+                quote.offer["reviewed"] = True
             reply = brain.propose(jobs, row, "报价", quote.offer, quote.reply) if quote.offer else quote.reply
         elif plan.drawing:
             report = await run_in_threadpool(review_order, draft)
@@ -752,7 +768,7 @@ async def batch_request(binding, body, steps, app, *, rate_job=None, chosen=None
     with db() as con:
         if rate_job and jobs:
             brain.claim(con, binding["generation"], rate_job, int(time.time()))
-        for (step, plan, *_), reply in zip(work, replies):
+        for (step, plan, *_), reply in zip(batch, replies):
             if plan.report:
                 workspace.save(con, binding["generation"], plan.report)
                 continue
@@ -804,7 +820,8 @@ async def receive(body: Message, request: Request):
                 con.execute("DELETE FROM agent_turns WHERE generation=?", (generation,))
                 con.execute("DELETE FROM agent_results WHERE generation=?", (generation,))
                 con.execute("DELETE FROM agent_slots WHERE generation=?", (generation,))
-                notice = "已清空本次绑定的短期对话记忆，订单、报价和待办不变。"
+                con.execute("DELETE FROM agent_work WHERE generation=?", (generation,))
+                notice = "已清空本次绑定的对话记忆和续办记录，订单、已保存报价和待办不变。"
             if notice:
                 con.execute("UPDATE bindings SET revision=revision+1 WHERE generation=?", (generation,))
                 con.execute("INSERT INTO receipts VALUES (?,?,?,?)", (generation, body.mid, int(time.time()), notice))
@@ -935,6 +952,12 @@ async def receive(body: Message, request: Request):
                 if previous_quote and not previous_quote["quote_id"] and previous_quote["expires"] > time.time():
                     return {"reply": "这单另有报价待确认，请先核对或取消单独的试算。"}
                 price = json.loads(job["payload"])
+                if price.get("reviewed") and draft.get("taskId"):
+                    task = weixin_tasks.catalog().get(draft["taskId"])
+                    if not task or task.get("quote_status") == "已报价":
+                        brain.claim(con, generation, job, int(time.time()))
+                        reply = "这单已在 ERP 报价或任务已删除，未重复保存。请核对报价历史。"
+                        return brain.save_batch(con, binding, body.mid, [], reply)
                 previous_quote = {"request_key": ("erp:" if draft.get("erpVersion") else "") + price["key"],
                                   "expires": job["expires"], "quote_id": None, "needs_edit": 0,
                                   "payload": json.dumps(price["payload"]), "summary": ""}
@@ -953,6 +976,7 @@ async def receive(body: Message, request: Request):
             scope = "consult" if direct else (active["id"] if active else "")
             turns = brain.history(con, generation, scope) if agent_turn or direct else []
             last_tasks = workspace.context(con, generation) if agent_turn else None
+            unfinished = work.context(work.entries(con, generation), scope) if agent_turn else None
         if job and job["kind"] == "单价":
             return await batch_request(binding, body, [], request.app.state, rate_job=job, chosen=chosen)
         new = body.text == "新单" and not body.images
@@ -1094,7 +1118,13 @@ async def receive(body: Message, request: Request):
                     context_draft = empty_draft()
                 else:
                     context_draft = draft
-                if (previous_quote and context_draft is draft and history and history[0]["current"]
+                if unfinished and unfinished["current"] and context_draft is draft and current:
+                    with db() as con:
+                        brain.stale(con, binding)
+                        editable = weixin_quote.editable_for(con, current, previous_quote)
+                    if editable:
+                        quote_context = await run_in_threadpool(weixin_quote.context, editable)
+                elif (previous_quote and context_draft is draft and history and history[0]["current"]
                         and history[0]["action"] in {"price","quote_edit","quote_info","quote_image","quote_items"}):
                     quote_context = await run_in_threadpool(weixin_quote.context, previous_quote)
                 if render and offer:
@@ -1107,14 +1137,18 @@ async def receive(body: Message, request: Request):
                     db, binding, body, turns,
                     lambda context: understand(body, context_draft, history, render, quote_context, agent=context),
                     last_tasks=last_tasks,
+                    unfinished=unfinished if context_draft is draft else None,
                     quote_context=quote_context,
-                    has_quote=bool(previous_quote and context_draft is draft), render=render,
+                    has_quote=bool((previous_quote or quote_context) and context_draft is draft), render=render,
                     awaiting=awaiting if context_draft is draft else "",
                     require_target=context_draft is not draft,
                     access="shared" if context_draft.get("erpVersion") else
                     "draft" if current and context_draft is draft else "none")
                 if "steps" in result:
                     return await batch_request(binding, body, result["steps"], request.app.state)
+                if result.get("_plan") and result["_plan"].review:
+                    return await weixin_review.run(db, binding, body, result["_plan"], request.app.state,
+                                                   review_order, task_source, check_user)
                 if result.get("_plan") and result["_plan"].report:
                     report = result["_plan"].report
                     check_user(uid)
@@ -1159,6 +1193,8 @@ async def receive(body: Message, request: Request):
                     if plan.row:
                         current = plan.row
                         draft, state, previous_quote = order_state(con, current)
+                        if agent_turn and isinstance(plan.quote, weixin_quote.Revision):
+                            previous_quote = weixin_quote.editable_for(con, current, previous_quote)
                         tool_action = result["tool"]["name"]
                         if plan.drawing and result["tool"].get("colorSample"):
                             sample_mode = plan.drawing
@@ -1273,6 +1309,12 @@ async def receive(body: Message, request: Request):
         elif quote_action:
             if quote_action in {"confirm", "view"} and "image/jpeg" not in request.headers.get("accept", ""):
                 return {"reply": "请先更新微信接单插件，再获取报价单图片。"}
+            if brain.enabled() and current and not job and isinstance(quote_action, float):
+                with db() as con:
+                    brain.stale(con, binding)
+                    baseline = weixin_quote.editable_for(con, current, previous_quote)
+                if isinstance(baseline, weixin_quote.Resume):
+                    quote_action = weixin_quote.Resume(baseline.payload, quote_action)
             quote = await weixin_quote.prepare(quote_action, previous_quote, draft if current else None,
                                                review_order, request.app.state, task_source(uid, current["id"]) if current else "")
             reply = quote.reply
@@ -1288,7 +1330,8 @@ async def receive(body: Message, request: Request):
                         reply += "\n要两项都做，请先完成报价，再确认出图。直接确认出图会切单并放弃未保存的试算。"
         elif menu:
             reply = (MENU + f"\n\n已绑定 ERP 账号：{account}\n接单指令：查询绑定、新单、查看草稿、生成线稿、生成效果图、查看效果图"
-                     "\n只读咨询：AI：拉丝铜配什么拉手？咨询和订单对话分开。发“清空对话记忆”清除短期记忆。"
+                     "\n只读咨询：AI：拉丝铜配什么拉手？咨询和订单对话分开。发“清空对话记忆”清除记忆和续办记录。"
+                     "\n未完成报价可在 7 天内续办，重新核算后仍需确认。"
                      "\n跨单：给张三报价每平1500，再给李四出效果图。"
                      "\n出图：发参考图后说“按这张图生成效果图”，也可以先说用途再发图。"
                      "\n改图示例：修改效果图：铜色再深一点"
@@ -1346,6 +1389,10 @@ async def receive(body: Message, request: Request):
                     reply = "本条出图请求已处理。如未收到图片，请重新发送“生成线稿”。"
         elif view:
             reply = summary(draft) if current else "暂无当前草稿，请发客户、门型和尺寸。"
+            if current and draft.get("erpVersion"):
+                report = await run_in_threadpool(review_order, draft)
+                if report.required:
+                    reply += "\n" + report.required
         else:
             if switch and not result["fields"]:
                 reply = "还没识别到新单参数，原草稿没有改动。请把客户和门的要求一起发来。"
@@ -1391,6 +1438,7 @@ async def receive(body: Message, request: Request):
                                     (generation, active["id"], draft["turn"], "quoteDetail", now + 300))
                         con.execute("UPDATE quote_offers SET needs_edit=1 WHERE draft_id=? AND quote_id IS NULL",
                                     (active["id"],))
+                        work.forget(con, active["id"])
                 elif active:
                     # A failed revision must not leave a bare "confirm" authorizing the previous image.
                     con.execute("UPDATE effects SET offer='', expires=0 WHERE draft_id=?", (active["id"],))
@@ -1449,6 +1497,8 @@ async def receive(body: Message, request: Request):
                 source = "erp:" + draft["erpVersion"] if draft.get("erpVersion") else task_source(uid, draft_id)
                 quote = weixin_quote.commit(con, draft_id, previous_quote, quote_action, quote,
                                             now, request.app.state, source)
+                if brain.enabled():
+                    work.record(con, generation, draft_id, draft, quote, quote_action, now)
                 if quote.needs_rate and not job:
                     con.execute("INSERT INTO agent_slots VALUES (?,?,?,?,?)",
                                 (generation, draft_id, draft["turn"], "unitPrice", now + 3600))
@@ -1513,6 +1563,14 @@ async def receive(body: Message, request: Request):
                             (draft_id, uid, generation, now, json.dumps(data, ensure_ascii=False)))
             if activate and sheet is None:
                 reply = f"已切换：{weixin_orders.label(current)}\n" + reply
+            if view and draft_id and brain.enabled() and not job:
+                suspended = work.entries(con, generation).get(draft_id)
+                if suspended and suspended["payload"]:
+                    reply += "\n这单有未保存的报价，可以继续上次试算。"
+                elif suspended:
+                    con.execute("INSERT OR REPLACE INTO agent_slots VALUES (?,?,?,?,?)",
+                                (generation, draft_id, draft["turn"], "unitPrice", now + 3600))
+                    reply += "\n这单的报价还差门体单价，每平方米报多少？"
             if draft_id and not navigation_reply and not menu:
                 action = tool_action or ("price" if quote_action else drawing or ("open" if view else "intake"))
                 con.execute("INSERT OR REPLACE INTO focus VALUES (?,?)", (draft_id, action))

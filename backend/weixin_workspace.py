@@ -167,7 +167,7 @@ def effective_query(query, previous, text):
     return Query.model_validate(new)
 
 
-def run(con, generation, query, text):
+def run(con, generation, query, text, *, suggest=True):
     previous, _ = last(con, generation) if query.inherit or "page" in query.model_fields_set else (None, [])
     q = effective_query(query, previous, text)
     new = q.model_dump(exclude_unset=True)
@@ -203,7 +203,7 @@ def run(con, generation, query, text):
     if q.customer:
         title.append(f"客户 {q.customer}")
         found = [pair for pair in rows if compact(q.customer) in compact(pair[1]["customer"])]
-        if not found and (options := similar(q.customer, rows)):
+        if suggest and not found and (options := similar(q.customer, rows)):
             return listing(" · ".join(title) + " 未命中，以下为相近候选，请选序号（未切换）", options, new, q.page)
         rows = found
     heading = " · ".join(title)

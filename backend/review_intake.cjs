@@ -3,7 +3,17 @@ const { readFileSync } = require("node:fs");
 const { reviewIntake, simpleProducts } = require("./dist/intakeRules.js");
 const { inspectDoor } = require("./dist/doorChecks.js");
 const { DEFAULT_FORM_DATA } = require("./dist/types.js");
-const { patch, base } = JSON.parse(readFileSync(0, "utf8"));
+const { patch, base, inspectOnly } = JSON.parse(readFileSync(0, "utf8"));
+if (inspectOnly) {
+  // Inspect the saved geometry, not the result of applying a new intake patch.
+  const data = { ...DEFAULT_FORM_DATA, ...base };
+  for (const [key, value] of Object.entries(DEFAULT_FORM_DATA)) {
+    if (typeof value === "string") data[key] = String(data[key] ?? "");
+  }
+  const issues = Object.fromEntries(inspectDoor(data).filter(i => !i.warning).map(i => [i.key, i.message]));
+  process.stdout.write(JSON.stringify({ issues, checks: [], optional: {}, defaults: [], proposed: base }));
+  return;
+}
 function reviewed(data) {
   // An explicitly chosen default width must survive the detachable-hinge recommendation.
   const manual = Object.keys(patch).filter(k => k.startsWith("overlap_"));
