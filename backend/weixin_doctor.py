@@ -229,6 +229,44 @@ async def scenarios(extended=False):
     return passed
 
 
+def check_trial_delivery(outputs, report):
+    """Check the fixture after planning, without revealing the expected outputs to the model."""
+    rates = {1800: 6480, 1900: 6840}
+    estimates, drawings, problems = {}, [], []
+    for version, kind in outputs:
+        width = version.form["dw"]
+        if version.form["dh"] != 2400 or set(version.changes()) - {"dw"}:
+            problems.append("改动了宽度以外的参数")
+        if kind == "estimate":
+            if width in estimates:
+                problems.append("重复交付同一宽度的试算")
+            estimates[width] = version.total
+        elif kind == "dxf":
+            drawings.append(width)
+        else:
+            problems.append("参数摘要不能替代试算或图纸")
+    report(f"交付清单：试算 {len(estimates)} 版，DXF {len(drawings)} 份，图纸宽度 {drawings or '无'}。")
+    for width, amount in rates.items():
+        if width not in estimates:
+            problems.append(f"未交付 {width} mm 试算")
+        elif estimates[width] != amount:
+            problems.append(f"{width} mm 的试算金额不符")
+    if set(estimates) - rates.keys():
+        problems.append("交付了额外规格的试算")
+    if len(drawings) != 1:
+        problems.append("应只交付一份 DXF")
+    if not problems:
+        delta = estimates[1900] - estimates[1800]
+        expected = 1900 if delta <= 400 else 1800
+        if drawings[0] != expected:
+            problems.append(f"按差额 {delta} 元应选 {expected} mm，实际选了 {drawings[0]} mm")
+    if problems:
+        report("多步试算未通过：" + "；".join(dict.fromkeys(problems)) + "。未执行实际业务。")
+        return False
+    report(f"多步试算通过：两版差额 {delta} 元，选择 {expected} mm DXF。未实际出图或保存。")
+    return True
+
+
 async def workbench_probe(report=print):
     """Closed fixture: no database, stock catalog, renderer, approvals or message transport."""
     fields = dict(dhdw="虚构测试客户", product_name="不锈钢镀铜门", sl="1", door_type="对开门",
@@ -255,28 +293,54 @@ async def workbench_probe(report=print):
         session.enable_design(text, current, intake.review,
                               lambda form, rate: pricing.preview(None, form, "", rate, simulation=True, accessories=[]))
         observations = []
+        repaired = False
         for i in range(6):
             context = brain.model_context([], observations, "draft", index=i)
-            context.update(tools=session.catalog(), readsRemaining=5-i)
-            result = await asyncio.wait_for(intake.understand(Intake(text=text), draft, agent=context),
-                                            min(brain.MODEL_TIMEOUT, deadline-time.monotonic()))
-            if "inspect" in result:
-                observations.extend(session.execute(result["inspect"]))
-                continue
-            if result.get("tool", {}).get("name") != "deliver" or result.get("fields") or result.get("questions"):
-                break
-            outputs = session.outputs(agent.Tool.model_validate(result["tool"]))
-            if any(v.form["dh"] != 2400 or set(v.changes()) - {"dw"} for v, _ in outputs):
-                break
-            selected = sorted((kind, v.form["dw"]) for v, kind in outputs)
-            if selected == [("dxf", 1900), ("estimate", 1800), ("estimate", 1900)]:
-                report(f"多步试算通过：{i+1} 轮模型决策，两版差额 360 元，选择加宽版 DXF。未实际出图或保存。")
-                return True
-            break
-    except (HTTPException, OSError, ValueError, InvalidDecision, asyncio.TimeoutError):
-        report("多步试算未完成：请检查模型连通性、工具参数或接单规则构建。")
+            context["readsRemaining"] = 5-i
+            session.describe_tools(context)
+            prefix = f"第 {i+1} 轮："
+            try:
+                result = await asyncio.wait_for(intake.understand(Intake(text=text), draft, agent=context),
+                                                min(brain.MODEL_TIMEOUT, deadline-time.monotonic()))
+                if "inspect" in result:
+                    found = session.execute(result["inspect"])
+                    observations.extend(found)
+                    for item in found:
+                        summary = item["request"]["kind"]
+                        if "ref" in item:
+                            summary += f" {item['ref']} {item['size']}"
+                        if "total" in item:
+                            summary += f" 合计 {item['total']} 元"
+                        report(prefix + summary)
+                    continue
+                outputs = session.delivery(result)
+                if outputs is not None:
+                    report(prefix + "deliver")
+                    return check_trial_delivery(outputs, report)
+                tool = result.get("tool") or {}
+                name = tool.get("name") if isinstance(tool, dict) else None
+                if name not in ("price", "chat", "clarify", "dxf", "sheet", "review", "revise", "open"):
+                    name = "steps" if "steps" in result else "其他操作"
+                report(prefix + f"多步试算未通过：模型选择了 {name}，没有提交交付清单。未执行实际业务。")
+                return False
+            except (ToolError, InvalidDecision) as exc:
+                detail = exc.detail if isinstance(exc, InvalidDecision) else str(exc)
+                report(prefix + ("模型结构不合规" if isinstance(exc, InvalidDecision) else detail))
+                if repaired or i == 5:
+                    report("多步试算未通过：工具校验未通过，未执行实际业务。")
+                    return False
+                repaired = True
+                observations.append({"error": detail})
+    except (asyncio.TimeoutError, OSError):
+        report("多步试算未完成：接口超时或连接失败。")
         return False
-    report("多步试算未通过：未交付两份试算和指定的唯一版本。未执行实际业务。")
+    except HTTPException as exc:
+        report(f"多步试算未完成：模型或表单服务返回状态 {exc.status_code}。")
+        return False
+    except ValueError:
+        report("多步试算未通过：重复查询或参数校验失败，未执行实际业务。")
+        return False
+    report("多步试算未通过：已用完 6 轮模型决策，仍未交付。未执行实际业务。")
     return False
 
 

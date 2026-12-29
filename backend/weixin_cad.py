@@ -30,6 +30,7 @@ class Version:
     original: dict
     form: dict
     summary: str = ""
+    total: int | float | None = None
 
     def changes(self):
         return {k: v for k, v in self.form.items() if self.original.get(k) != v}
@@ -117,7 +118,7 @@ def revise(version, changes, text, review):
         raise ToolError("表单联动后与所需修改不一致，请核对尺寸模式或门型。")
     if report.form.get("use_light_size") and changes.keys() & {"dw", "dh"}:
         raise ToolError("该单按见光尺寸录入，请核对要调整的见光宽高。")
-    return replace(version, form=report.form, summary="")
+    return replace(version, form=report.form, summary="", total=None)
 
 
 def prepare(row, changes, text, review_order, review):

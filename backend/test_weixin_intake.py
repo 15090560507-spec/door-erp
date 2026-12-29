@@ -1995,8 +1995,74 @@ def test_workbench_doctor_grades_delivered_version_without_live_access(setup, mo
         decision(tool={"name":"deliver","outputs":[{"ref":"v1","format":"estimate"},
                                                     {"ref":"v2","format":"estimate"},{"ref":chosen,"format":"dxf"}]}),
     ]
-    assert asyncio.run(doctor.workbench_probe()) == passed
+    logs = []
+    assert asyncio.run(doctor.workbench_probe(logs.append)) == passed
+    assert any("6480 元" in line for line in logs) and any("6840 元" in line for line in logs)
+    assert ("实际选了 1800 mm" in "".join(logs)) == (not passed)
     assert [o["total"] for o in dialogue_context(model)["agent"]["observations"]] == [6480,6840]
+
+
+@pytest.mark.parametrize("fixed", [True, False])
+def test_workbench_probe_omission_recheck_does_not_supply_answers(setup, monkeypatch, fixed):
+    import asyncio
+    import weixin_doctor as doctor
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model = setup[2]
+    drawing = {"ref":"v1","format":"dxf"}
+    quotes = [{"ref":key,"format":"estimate"} for key in ("v1","v2")]
+    model.side_effect = [
+        decision(inspect=[{"kind":"estimate","evidence":"每平1500","unitPrice":1500,"changes":{"dw":{"add":100}}},
+                          {"kind":"estimate","evidence":"每平1500","unitPrice":1500}]),
+        decision(tool={"name":"deliver","outputs":[drawing]}),
+        decision(tool={"name":"deliver","outputs":[drawing] + (quotes if fixed else [])}),
+    ]
+    logs = []
+    assert asyncio.run(doctor.workbench_probe(logs.append)) == fixed
+    context = dialogue_context(model)["agent"]
+    assert context["observations"][1]["difference"] == {"base":"v1","yuan":-360}
+    feedback = context["observations"][-1]["error"]
+    assert "交付复核" in feedback and "1900" not in feedback and "360" not in feedback
+    assert "estimate" in context["availableOutputs"]["v1"]
+    if not fixed:
+        assert "未交付 1800 mm 试算" in "".join(logs)
+        assert "未交付 1900 mm 试算" in "".join(logs)
+
+
+@pytest.mark.parametrize("show_both", [True, False])
+def test_workbench_live_recheck_preserves_intended_scope(preview, setup, quotes, monkeypatch, show_both):
+    client, _, model, send = setup
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    drawing = {"ref":"v1","format":"dxf"}
+    amounts = [{"ref":ref,"format":"estimate"} for ref in ("v2","v1")]
+    model.side_effect = [
+        decision(inspect=[{"kind":"estimate","unitPrice":1200,"evidence":"每平1200"},
+                          {"kind":"estimate","unitPrice":1200,"evidence":"每平1200","changes":{"dh":{"add":200}}}]),
+        decision(tool={"name":"dxf"}),
+        decision(tool={"name":"deliver","outputs":[drawing] + (amounts if show_both else [])}),
+    ]
+    request = "原单和加高200两个都按每平1200算一下，多花超过300就发原版CAD，否则给高的。"
+    request += "两份报价都发我" if show_both else "试算不要发给我，只发选中的图"
+    reply = send("check-delivery", request).json()["reply"]
+    assert reply.count("方案试算") == (2 if show_both else 0)
+    assert reply.count("?wx=dxf-") == 1 and not quotes.get_all()
+    assert "2400" in client.get(cad_path(reply) + "/details").json()["size"]
+    assert dialogue_context(model)["agent"]["observations"][1]["difference"] == {"base":"v1","yuan":432}
+    preview[1].assert_not_called()
+
+
+def test_workbench_does_not_compare_different_customers(preview, setup, quotes, monkeypatch):
+    _, _, model, send = setup
+    web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.side_effect = [
+        decision(inspect=[{"kind":"estimate","target":{"customer":name},"unitPrice":1300,"evidence":"每平1300"}
+                          for name in ("张老板", "林虹")]),
+        decision(tool={"name":"deliver","outputs":[{"ref":ref,"format":"estimate"} for ref in ("v1","v2")]}),
+    ]
+    reply = send("customers", "张老板和林虹按每平1300分别试算一下").json()["reply"]
+    assert reply.count("方案试算") == 2 and "张老板" in reply and "林虹" in reply
+    assert all("difference" not in item for item in dialogue_context(model)["agent"]["observations"])
+    assert not quotes.get_all()
 
 
 def test_doctor_retest_is_blind_and_separates_repairs(preview, monkeypatch, capsys):

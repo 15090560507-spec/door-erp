@@ -3,7 +3,7 @@ import json
 from dataclasses import replace
 import subprocess
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from door_intake import FIELDS
 from erp_agent import Session, ToolError
@@ -46,6 +46,8 @@ class SelectionNeeded(Exception):
 class DesignSession(Session):
     """Trial calculations and version selection are independent of storage and delivery."""
 
+    rechecking = False
+
     def enable_design(self, text, base_version, review, calculate):
         self.text, self.base_version, self.review, self.calculate = text, base_version, review, calculate
         self.register("draft", Draft, "检查图纸，按 target 或 ref 试改 changes，返回新 ref，不改原单", self.draft)
@@ -73,8 +75,53 @@ class DesignSession(Session):
             quote = self.calculate(version.form, call.unitPrice)
         except (ValueError, OSError, KeyError, RuntimeError, subprocess.SubprocessError):
             raise ToolError("试算没有完成，请核对尺寸、门套和配件。") from None
-        version = replace(version, summary=quote.reply)
-        return {"ref": self.store(version), **version.details(), "total":quote.total, "unitPrice":call.unitPrice}
+        version = replace(version, summary=quote.reply, total=quote.total)
+        result = {**version.details(), "total": quote.total, "unitPrice": call.unitPrice}
+        # Differences are ERP calculations, never compared across unrelated orders.
+        for key, earlier in self._versions.items():
+            if earlier.row_id == version.row_id and earlier.total is not None:
+                result["difference"] = {"base": key, "yuan": round(quote.total - earlier.total, 2)}
+                break
+        return {"ref": self.store(version), **result}
+
+    def describe_tools(self, context):
+        context["tools"] = self.catalog()
+        context["readsRemaining"] = min(context["readsRemaining"], self.remaining)
+        if self._versions:
+            context["availableOutputs"] = {
+                key: ["summary", "dxf"] + (["estimate"] if v.summary else [])
+                for key, v in self._versions.items()
+            }
+
+    def delivery(self, result):
+        """Use the same delivery validation in live dialogue and the isolated probe."""
+        if "inspect" in result:
+            return None
+        raw = result.get("tool")
+        name = raw.get("name") if isinstance(raw, dict) else None
+        if name == "clarify":
+            return None
+        versions = None
+        included = set()
+        if name == "deliver":
+            if any(result.get(k) for k in ("fields", "questions", "drawing", "lookup", "orderIntent")):
+                raise ToolError("交付版本不能同时操作订单。")
+            try:
+                tool = agent.Tool.model_validate(raw)
+            except ValidationError:
+                raise ToolError("每个 outputs 项只能有一个 ref 和一个 format，格式必须在 availableOutputs 中。") from None
+            versions = self.outputs(tool)
+            included = {item.ref for item in tool.outputs if item.format == "estimate"}
+        trials = [key for key, version in self._versions.items() if version.summary]
+        omitted = [key for key in trials if key not in included]
+        if not self.rechecking and len(trials) > 1 and omitted:
+            self.rechecking = True
+            raise ToolError("交付复核：尚未列入交付的试算为 " + "、".join(omitted) +
+                            "。请按用户原话分别核对需要展示的金额、需要给的文件和选择条件。"
+                            "只交付用户所需结果；若有意省略中间试算，可保持选择。用 deliver 返回完整清单。")
+        if self.rechecking and name not in {"deliver", "chat"}:
+            raise ToolError("复核时不能切换到其他业务操作，请明确需要的版本。")
+        return versions
 
     def outputs(self, tool):
         if not tool.outputs or tool.model_dump(exclude_defaults=True).keys() - {"name", "outputs"}:

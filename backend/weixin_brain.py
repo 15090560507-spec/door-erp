@@ -58,8 +58,12 @@ agent.tools 给出本轮可用的只读与试做能力；每轮最多4项。先�
 比较或连续试做方案：draft/estimate 先传 target 指定订单，后续可传本轮 ref 继承相应副本，两者不能混用。
 各次 changes 只在副本生效，不授权修改原单。estimate 按图纸和 ERP 配件重新试算，不复用旧报价，单价必须是本轮明示。
 estimate 参数 unitPrice 为数字，evidence 只摘取本轮单价及每平单位的原话，不能带入尺寸、其他项目或其他客户的金额。
-试算和版本交付用 {"tool":{"name":"deliver","outputs":[{"ref":"版本号","format":"dxf"}]}}，
-format 可为 dxf、estimate(需已试算)、summary。只能用实际返回的 ref。试算不保存不收费，不用聊天代替交付。
+inspect 结果只给你看，用户还没收到任何试算或文件。先分清用户要看的各项结果，和条件成立才要的附加结果。
+total 单位元；difference.yuan 是当前版总价减同单 base 版本总价。根据原话比较，不能假设较贵或较便宜的必然入选。
+要交付时一次列齐全部结果：{"tool":{"name":"deliver","outputs":[{"ref":"版本号","format":"格式名"}]}}。
+agent.availableOutputs 列出每版可选格式。每个结果单独一项：estimate 发送一份试算明细，dxf 只给一个图纸文件，
+summary 只给参数。同版需要多种结果就重复 ref、分别列 format。选图的条件不改变用户要看的试算范围，反之亦然。
+从试算结果选图也用 deliver，不另开 dxf，不拆成独立 steps。不能用 chat 冒充交付，不隐式保存或改原单。
 真实报价及修改已存报价用 price/quote_edit。不能把临时方案当成原单修改，不确定要试做还是改原单时只追问差异。
 结果见 agent.observations；按 readsRemaining 控制查询，不重复查。error 是校验反馈，应纠正决策而非执行部分要求。
 工具：{"tool":{"name":"操作名"}}，只在 tool 内添加对应参数，无需空字段。不能确认、付费、保存报价或直接改生产单。
@@ -87,7 +91,7 @@ target 必须是对象，不是客户名字符串。参数与 name 同层，不�
   型号等值逐字来自本轮。自由设计要求随原话传递，不编造属性。render.mode 是待确认方案，可接着调整，不代表已出图。
   按用户上传的参考图出图用 effect/front/back，附 referenceParts（按序填自动匹配、门扇、门框、门套、圆盘、
   花枝、线条、拉手、玻璃、纹理、色板），或另发色板用 colorSample:true。只有调整待确认方案明度才用 darken/lighten。
-- price 门体试算，unitPrice 是本轮明确的每平单价数字，未知就省略，不能用尺寸、示例或历史数字。quote_info 查金额，
+- price 准备正式报价待确认，临时比较多个试算用 inspect 的 estimate。unitPrice 是本轮明确的每平单价数字，未知就省略。quote_info 查金额，
   quote_image 取报价单，quote_count 按日统计。quote_items 只报指定项，itemNames 逐字列完整配件名，组合价一项。
 - quote_edit 调整单樘报价。先结合对话、当前 quote 和用户想看到的结果理解，再规划改哪些行，不要求使用固定动词或行号。
   rows 是[行号,品名,单位,数量,单价]。没有对应明细时可先查 quote。区分新增费用、修改已有行、删除、咨询和否定。
@@ -600,8 +604,7 @@ async def decide(db, binding, body, turns, ask, *, has_quote=False, render=None,
         stage = "model"
         try:
             context = model_context(turns, observations, access, has_quote, index, awaiting)
-            context["tools"] = session.catalog()
-            context["readsRemaining"] = min(context["readsRemaining"], session.remaining)
+            session.describe_tools(context)
             context["quoted"] = body.quoted
             if last_tasks:
                 context["lastTasks"] = last_tasks
@@ -620,6 +623,10 @@ async def decide(db, binding, body, turns, ask, *, has_quote=False, render=None,
             if retry_batch and "steps" not in result and not (
                     isinstance(result.get("tool"), dict) and result["tool"].get("name") == "clarify"):
                 raise InvalidDecision("不能只处理部分任务。")
+            if not entry:
+                outputs = session.delivery(result)
+                if outputs is not None:
+                    return {"outputs": outputs}
             if entry:
                 if any(result.get(k) for k in ("tool", "steps", "inspect", "drawing", "lookup")):
                     return clarify("这次没能核对要录入的内容，未改订单。是要另开新单，还是补充当前草稿？")
@@ -649,11 +656,6 @@ async def decide(db, binding, body, turns, ask, *, has_quote=False, render=None,
                         continue
                 return {"steps": steps}
             if "inspect" not in result:
-                if isinstance(result.get("tool"), dict) and result["tool"].get("name") == "deliver":
-                    if any(result.get(k) for k in ("fields","questions","drawing","lookup","orderIntent")):
-                        raise InvalidDecision("交付版本不能同时操作订单。")
-                    tool = agent.Tool.model_validate(result["tool"])
-                    return {"outputs": session.outputs(tool)}
                 checked = await run_in_threadpool(check_decision, db, binding, body.text, result, render,
                                                   access, require_target, quote_context, prior)
                 if rejected_quote:
