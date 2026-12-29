@@ -23,6 +23,7 @@ from config import DATA_DIR
 from door_intake import CLARIFICATIONS, FIELDS, Intake, extract_fields, validated_jpeg, weixin_chat
 import weixin_agent
 import weixin_brain as brain
+import weixin_workspace as workspace
 import weixin_design
 import weixin_effect
 import weixin_orders
@@ -79,6 +80,8 @@ def db():
                 CREATE TABLE IF NOT EXISTS agent_turns (generation TEXT, scope TEXT, created INTEGER,
                     question TEXT, answer TEXT);
                 CREATE INDEX IF NOT EXISTS turn_scope ON agent_turns(generation,scope);
+                CREATE TABLE IF NOT EXISTS agent_results (generation TEXT PRIMARY KEY, query TEXT,
+                    picks TEXT, expires INTEGER);
                 CREATE TABLE IF NOT EXISTS agent_slots (generation TEXT PRIMARY KEY, draft_id TEXT, turn INTEGER,
                     slot TEXT, expires INTEGER);
                 CREATE TABLE IF NOT EXISTS agent_jobs (generation TEXT, code TEXT, draft_id TEXT, turn INTEGER,
@@ -716,9 +719,12 @@ async def batch_request(binding, body, steps, app, *, rate_job=None, chosen=None
             plans, error = brain.prepare_plans(con, binding, steps)
         if error:
             return brain.save_batch(con, binding, body.mid, [], error)
-        work = [(step, plan, *order_state(con, plan.row)) for step, plan in plans]
+        work = [(step, plan, *(order_state(con, plan.row) if plan.row else (None, None, None))) for step, plan in plans]
     jobs, replies = [], []
     for step, plan, draft, state, previous in work:
+        if plan.report:
+            replies.append(plan.reply)
+            continue
         row = plan.row
         if plan.quote == "ask" and not re.search(r"\d", step.text.replace(step.tool.target.customer, "")):
             reply = brain.propose(jobs, row, "单价", None, "")
@@ -747,6 +753,9 @@ async def batch_request(binding, body, steps, app, *, rate_job=None, chosen=None
         if rate_job and jobs:
             brain.claim(con, binding["generation"], rate_job, int(time.time()))
         for (step, plan, *_), reply in zip(work, replies):
+            if plan.report:
+                workspace.save(con, binding["generation"], plan.report)
+                continue
             brain.remember(con, binding["generation"], plan.row["id"], step.text if step else chosen.command,
                            reply.partition("回复「")[0])
         return brain.save_batch(con, binding, body.mid, jobs, "\n\n".join(replies))
@@ -793,6 +802,7 @@ async def receive(body: Message, request: Request):
             job, chosen, notice = brain.pending_action(con, binding, body)
             if not body.images and body.text == "清空对话记忆":
                 con.execute("DELETE FROM agent_turns WHERE generation=?", (generation,))
+                con.execute("DELETE FROM agent_results WHERE generation=?", (generation,))
                 con.execute("DELETE FROM agent_slots WHERE generation=?", (generation,))
                 notice = "已清空本次绑定的短期对话记忆，订单、报价和待办不变。"
             if notice:
@@ -804,6 +814,12 @@ async def receive(body: Message, request: Request):
             awaiting = slot["slot"] if slot and active and not job else ""
             supplied_rate = (weixin_quote.rate_answer(body.text) if awaiting == "unitPrice"
                              and not body.quoted and not body.images else None)
+            if brain.enabled() and not job and not body.images and workspace.conflicting_number(con, generation, body.text):
+                if supplied_rate is not None or (active and weixin_quote.follow_up(
+                        con, active["id"], order_state(con, active)[2], body.text)):
+                    reply = "这个数字是任务列表里的序号，还是刚才报价的回答？请带上“第几单”、报价行号或价格单位。"
+                    con.execute("INSERT INTO receipts VALUES (?,?,?,?)", (generation, body.mid, int(time.time()), reply))
+                    return {"reply": reply}
             paired = con.execute("SELECT * FROM paired_renders WHERE generation=?", (generation,)).fetchone()
             approving_pair = paired and not body.images and body.text.strip("。！! ") in {"确认生成效果图", "确认渲染"}
             if paired and not body.images and body.text.strip("。！! ") == "确认":
@@ -936,6 +952,7 @@ async def receive(body: Message, request: Request):
             history = weixin_agent.recent(con, uid, generation)
             scope = "consult" if direct else (active["id"] if active else "")
             turns = brain.history(con, generation, scope) if agent_turn or direct else []
+            last_tasks = workspace.context(con, generation) if agent_turn else None
         if job and job["kind"] == "单价":
             return await batch_request(binding, body, [], request.app.state, rate_job=job, chosen=chosen)
         new = body.text == "新单" and not body.images
@@ -1089,6 +1106,7 @@ async def receive(body: Message, request: Request):
                 result = await brain.decide(
                     db, binding, body, turns,
                     lambda context: understand(body, context_draft, history, render, quote_context, agent=context),
+                    last_tasks=last_tasks,
                     quote_context=quote_context,
                     has_quote=bool(previous_quote and context_draft is draft), render=render,
                     awaiting=awaiting if context_draft is draft else "",
@@ -1097,6 +1115,13 @@ async def receive(body: Message, request: Request):
                     "draft" if current and context_draft is draft else "none")
                 if "steps" in result:
                     return await batch_request(binding, body, result["steps"], request.app.state)
+                if result.get("_plan") and result["_plan"].report:
+                    report = result["_plan"].report
+                    check_user(uid)
+                    with db() as con:
+                        brain.stale(con, binding)
+                        workspace.save(con, generation, report)
+                        return brain.save_batch(con, binding, body.mid, [], report.reply)
                 if (context_draft is not draft and result["fields"] and not independent_order(body, result)):
                     result = brain.clarify("这条提到了另一位客户。要查那一单，还是另开一单？")
             else:
@@ -1346,6 +1371,8 @@ async def receive(body: Message, request: Request):
                                   (generation, binding["revision"]))
             if not changed.rowcount:
                 raise HTTPException(409, "绑定或草稿已变化，请重试")
+            if not agent_turn and (selection or switch):
+                con.execute("DELETE FROM agent_results WHERE generation=?", (generation,))
             if pending_price and not navigation_reply:
                 con.execute("INSERT INTO receipts VALUES (?,?,?,?)", (generation, body.mid, now, reply))
                 return {"reply": reply}

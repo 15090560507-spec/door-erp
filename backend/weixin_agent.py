@@ -13,6 +13,7 @@ import weixin_tasks
 import weixin_quote
 import weixin_quote_edit
 import weixin_design
+import weixin_workspace as workspace
 
 
 PROMPT = """
@@ -20,7 +21,7 @@ PROMPT = """
 开新单、普通填表与补充资料按原 fields 规则。业务请求返回 {"fields":{},"questions":[],"tool":{"name":"...","target":{}}}。
 工具与参数只放在 tool 内，不要生成可执行指令、价格结果、订单编号或回复正文。
 target 省略表示当前单。可组合 customer（本轮原文中的客户称呼，不扩写地名）、door（门型）、
-day（今天/昨天/前天，指草稿更新日）或单独 previous:true（刚才切走的上一单）。
+day（今天/昨天/前天，指 ERP 建单日或私人草稿更新日）或单独 previous:true（刚才切走的上一单）。
 只填用户本轮指明的条件。“那个单门”用 door，不把“那个”当客户名。context.recent 仅是操作记录，不能抄作本轮指令。
 即使客户不是当前客户也应按本轮指定对象调用工具，由系统查找，不能把指代客户写入 fields。
 客户可能仅存在 ERP 绘图任务中。查询这类订单也使用 open、lookup、sheet、effect、price 等工具并给出 target。
@@ -90,13 +91,15 @@ class Reference(BaseModel):
     door: str = Field(default="", max_length=12)
     day: Literal["今天", "昨天", "前天", ""] = ""
     previous: bool = False
+    pick: int | None = Field(default=None, ge=1, le=workspace.PAGE)
 
 
 class Tool(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    name: Literal["chat", "quote_and_render", "orders", "open", "lookup", "compare", "quote_count", "quote_info", "quote_image",
+    name: Literal["chat", "quote_and_render", "orders", "tasks", "open", "lookup", "compare", "quote_count", "quote_info", "quote_image",
                   "price", "quote_edit", "quote_items", "sheet", "render", "effect", "front", "back", "both", "view", "edit", "resize", "revise", "darken", "lighten", "clarify"]
     target: Reference = Field(default_factory=Reference)
+    query: workspace.Query | None = None
     other: Reference | None = None
     unitPrice: float | None = Field(default=None, gt=0, le=9999999.99, allow_inf_nan=False)
     axis: Literal["dw", "dh"] | None = None
@@ -122,6 +125,7 @@ class Plan(NamedTuple):
     render_row: sqlite3.Row | None = None
     chat: bool = False
     variant: dict | None = None
+    report: workspace.Report | None = None
 
 
 UNCLEAR = "还没确定是哪一单、要做什么，本次没有改动。请说客户和具体要求，或发“最近订单”核对。"
@@ -214,7 +218,21 @@ def contextual_reference(ref, text, active):
     return ref.model_copy(update={"customer": literal, "door": "" if echoed_door else ref.door})
 
 
-def resolve(rows, ref, text, *, shared=None):
+def ordinal(text, index):
+    """Only a user-supplied list position, not a price, a dimension or a quote row."""
+    digit = f"[{index}{'一二三四五六七八'[index-1]}]"
+    return re.search(rf"第\s*{digit}(?!\d|[.．]\d|[项行])|(?<!\d){digit}\s*(?:号单|那单|那份)|^\s*{digit}\s*$", text)
+
+
+def resolve(rows, ref, text, *, shared=None, suggest=False):
+    if ref.pick:
+        if not shared or ref != Reference(pick=ref.pick) or not ordinal(text, ref.pick):
+            return None, INVALID_TARGET
+        task, error = workspace.selected(shared[0], shared[2], ref.pick)
+        if error:
+            return None, error
+        row = next((r for r in rows if json.loads(r["content"]).get("taskId") == task["id"]), None)
+        return row or weixin_tasks.open_task(*shared, task), ""
     customer = ref.customer.strip()
     if shared and customer:
         customer = literal_customer(customer, text) or customer
@@ -230,6 +248,8 @@ def resolve(rows, ref, text, *, shared=None):
         return (row, "") if row else (None, "没有当前订单，请发客户和门的要求，或发“最近订单”。")
     day = date_for(ref.day) if ref.day else None
     matches = []
+    catalog = weixin_tasks.catalog() if shared and day else {}
+    recent = []
     for row in rows:
         values = fields(row)
         name = values.get("dhdw", "")
@@ -237,15 +257,36 @@ def resolve(rows, ref, text, *, shared=None):
             continue
         if ref.door and values.get("door_type") != ref.door:
             continue
-        if day and datetime.fromtimestamp(row["updated"], CHINA).date() != day:
-            continue
+        if day:
+            draft = json.loads(row["content"])
+            task = catalog.get(draft.get("taskId"))
+            updated = datetime.fromtimestamp(row["updated"], CHINA).date()
+            if (weixin_tasks.local_day(task.get("created_at")) if task else updated) != day:
+                if not customer and not draft.get("erpVersion") and updated == day:
+                    recent.append(row)
+                continue
         matches.append(row)
-    if shared and customer and not day:
-        matches, error = weixin_orders.match_drawings(*shared, customer, matches, door=ref.door)
+    if shared and (customer or day):
+        choices = weixin_orders.drawing_choices(customer, matches, door=ref.door, day=day)
+        if suggest and (len(choices) > 1 or (customer and not choices and not matches)):
+            stamp = day.isoformat() if day else ""
+            query = workspace.Query(view="list", customer=customer, door=ref.door, start=stamp, end=stamp)
+            if choices:
+                report = workspace.listing("找到多份 ERP 绘图任务，请选序号或编号",
+                                           [(t, workspace.project(t)) for t in choices], query.model_dump(exclude_defaults=True), 1)
+            else:
+                report = workspace.run(shared[0], shared[2], query, text)
+            if report.picks:
+                return None, report._replace(reply=report.reply + "\n请核对序号，本次未切换或执行。")
+        matches, error = weixin_orders.match_drawings(*shared, customer, matches, choices=choices)
         if error:
             return None, error
-        if not matches:
+        if not matches and customer:
             return None, f"在你的微信订单和 ERP 绘图任务中未找到“{customer}”。请核对客户名或发送 ERP 任务编号。"
+        if not matches and recent:
+            matches = recent
+        if not matches:
+            return None, f"没有找到{ref.day}建单的 ERP 任务或对应的微信草稿，未切换。"
     if not matches:
         return None, "近 30 天本次绑定未找到匹配的订单，未切换。请发“最近订单”核对。"
     if len(matches) > 1:
@@ -376,6 +417,14 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
     except ValidationError:
         return Plan(reply=UNCLEAR)
     name, target = tool.name, tool.target
+    if name == "tasks":
+        if (tool.model_dump(exclude_defaults=True).keys() - {"name", "query"}
+                or any(result.get(k) for k in ("fields", "questions", "drawing", "lookup", "orderIntent"))):
+            return Plan(reply=UNCLEAR)
+        report = workspace.run(con, generation, tool.query or workspace.Query(), text)
+        return Plan(reply=report.reply, report=report)
+    if tool.query is not None:
+        return Plan(reply=UNCLEAR)
     if tool.about and name != "clarify":
         return Plan(reply=UNCLEAR)
     variant = None
@@ -432,7 +481,7 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
                        "WHERE d.uid=? AND d.generation=? ORDER BY f.rowid DESC, d.updated DESC",
                        (uid, generation)).fetchall()
     shared = name in {"open", "lookup", "sheet", "front", "back", "both", "effect", "inherit", "edit", "revise", "resize",
-                      "price", "quote_items", "quote_info", "quote_image", "quote_edit"}
+                      "price", "quote_items", "quote_info", "quote_image", "quote_edit", "compare"}
     names = mentioned_customers(text, rows)
     active = next((r for r in rows if r["active"]), None)
     active_name = fields(active).get("dhdw") if active else None
@@ -442,10 +491,10 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
             re.escape(active_name) + r"(?:的?这?单子?)?(?:先|暂时)?(?:放|搁|等一下|暂停|不管)", text):
         names.remove(active_name)
     # A missing subject may only be recovered from one explicit name, never inferred from recent activity.
-    if (shared and not target.customer and not target.day and not target.previous
+    if (shared and not target.customer and not target.day and not target.previous and not target.pick
             and len(names) == 1 and (active_name not in names or variant)):
         target = target.model_copy(update={"customer": next(iter(names))})
-    if unresolved and not (target.customer.strip() or target.door or target.day or target.previous):
+    if unresolved and not (target.customer.strip() or target.door or target.day or target.previous or target.pick):
         return Plan(reply="没有匹配到指定订单，请核对客户名或 ERP 任务编号。")
     refs = (target, tool.other)
     if any(day in text and not any(ref and ref.day == day for ref in refs) for day in ("昨天", "前天")):
@@ -470,11 +519,13 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
         if quote_row["id"] == render_row["id"]:
             return Plan(reply=PAIR_HINT)
         return Plan(quote_row, quote=price, render_row=render_row)
-    row, error = resolve(rows, target, text, shared=(con, uid, generation) if shared else None)
+    row, error = resolve(rows, target, text, shared=(con, uid, generation) if shared else None, suggest=True)
+    if isinstance(error, workspace.Report):
+        return Plan(reply=error.reply, report=error)
     if error:
         return Plan(reply=error)
     if name == "compare":
-        other, error = resolve(rows, tool.other or Reference(previous=True), text)
+        other, error = resolve(rows, tool.other or Reference(previous=True), text, shared=(con, uid, generation))
         if error or other["id"] == row["id"]:
             return Plan(reply=error or "这两个条件指向同一单，请指定另一位客户或门型。")
         return Plan(reply=compare(row, other, labels))
@@ -541,6 +592,9 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
         return Plan(row, drawing=name)
     if name in {"quote_info", "quote_image"}:
         return Plan(row, quote="info" if name == "quote_info" else "view")
+    if target.pick:
+        match = ordinal(text, target.pick)
+        text = text[:match.start()] + text[match.end():]
     price = weixin_quote.intent(text)
     if price in {"cancel", "custom", "confirm"} or not tool.unitPrice:
         return Plan(row, quote="custom" if price == "custom" else "ask")

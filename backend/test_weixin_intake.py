@@ -1735,6 +1735,203 @@ def web_drawing(setup, customer="台州林虹", width=1800):
     return main.create_task(main.TaskCreateRequest(params=form, ref_text="私人备注不传微信"), setup[1])
 
 
+def test_workspace_synthetic_benchmark_coverage(preview, monkeypatch, capsys):
+    import asyncio
+    import weixin_doctor
+    import weixin_evaluation as evaluation
+    _, render, side, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    cases = list(evaluation.cases())
+    assert len(cases) == len({c.text for c in cases}) == 200
+    assert len({c.category for c in cases[:20]}) == 20
+    assert all(not evaluation.verify(c, []) for c in cases)
+    tool = wx.weixin_agent.Tool
+    assert not evaluation.verify(cases[0], [tool(name="tasks", query={"customer":"其他人"})])
+    assert not evaluation.verify(cases[2], [tool(name="price", unitPrice=1480, target={"customer":"其他人"})])
+    assert not evaluation.verify(cases[2], [tool(name="price", unitPrice=1481)])
+    assert not evaluation.verify(cases[2], [tool(name="price", unitPrice=1480),tool(name="revise")])
+    assert not evaluation.verify(cases[11], [tool(name="quote_edit", edits=[
+        {"op":"regroup", "sources":[1,3], "items":[{"label":"打包", "price":250, "unit":"套", "quantity":1}]}])])
+    responses = []
+    for case in cases:
+        if len(case.expected) > 1:
+            responses.append(decision(steps=[{"text":fragment, "tool":t}
+                                             for fragment, t in zip(case.text.split("，"), case.expected)]))
+            continue
+        expected = dict(case.expected[0])
+        if expected["name"] == "chat":
+            expected["answer"] = "哑光更柔和。"
+        if expected["name"] == "clarify":
+            expected["answer"] = "单价是多少？"
+        if case.category == "合并明细":
+            expected["edits"] = [{"op":"regroup","sources":[2,3],
+                                  "items":[{"label":"打包", "price":250, "unit":"套", "quantity":1}]}]
+        responses.append(decision(tool=expected))
+    model.side_effect = responses
+    assert asyncio.run(evaluation.evaluate(weixin_doctor.simulate, 0, 200))
+    assert "200/200" in capsys.readouterr().out
+    assert model.await_count == 200 and "杭州张老板" not in str(model.call_args_list)
+    render.assert_not_called()
+    side.assert_not_called()
+
+
+def test_workspace_partial_search_from_inspection_returns_choices(preview, setup, monkeypatch):
+    send, render, side, model = preview
+    first = web_drawing(setup, "台州甲客户", 1700)
+    second = web_drawing(setup, "温州甲客户", 2100)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    model.return_value = decision(inspect=[{"kind":"order","keys":["dw"],"target":{"customer":"甲客户"}}])
+    reply = send("inspect-which", "甲客户那张到底多宽").json()["reply"]
+    assert first["id"] in reply and second["id"] in reply and "请选序号" in reply
+    assert model.await_count == 1
+    model.return_value = decision(tool={"name":"price","target":{"pick":2},"unitPrice":1500})
+    priced = send("price-pick", "第二个按每平1500报价").json()["reply"]
+    assert "待确认" in priced and "1500" in priced and reply.split("2. ERP #")[1].split()[1] in priced
+    assert first["id"] not in str(model.call_args_list) and second["id"] not in str(model.call_args_list)
+    render.assert_not_called()
+    side.assert_not_called()
+
+
+def test_workspace_alignment_preserves_source_and_rejects_injected_or_omitted_text():
+    steps = [{"text":"测试甲,按每平1500报价", "tool":{"name":"price","unitPrice":1500,"target":{"customer":"测试甲"}}},
+             {"text":"测试乙出线稿","tool":{"name":"sheet","target":{"customer":"测试乙"}}}]
+    text = "测试甲，按每平 1500 报价，测试乙出线稿"
+    assert wx.brain.parts(text, steps)[0].text == "测试甲，按每平 1500 报价"
+    for altered in (text.replace("1500","1500.8"), text.replace("出线稿","不要出线稿"), text + "并改原单"):
+        with pytest.raises(ValueError):
+            wx.brain.parts(altered, steps)
+
+
+def test_workspace_shared_dates_without_private_history(preview, setup, monkeypatch):
+    from datetime import timedelta
+    import main
+    send, render, side, model = preview
+    day = (wx.workspace.today() - timedelta(days=1)).isoformat()
+    task = web_drawing(setup)
+    main.task_db.update_task(task["id"], {"created_at":day + "T00:12:00+08:00", "status":"待初审"})
+    bind_colleague(setup, monkeypatch)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    tool_reply(model, "tasks", query={"view":"count", "status":["待初审"], "start":day, "end":day})
+    assert "共 1 单" in send("count", "昨天收进来等初审的几单", peer="b").json()["reply"]
+    tool_reply(model, "tasks", query={"inherit":True, "view":"list"})
+    reply = send("which", "分别是谁的", peer="b").json()["reply"]
+    assert "台州林虹" in reply and "杭州张老板" not in reply and "私人备注" not in reply
+    model.return_value = decision(tool={"name":"lookup", "target":{"pick":1}}, lookup=["dh"])
+    reply = send("pick", "第一单多高", peer="b").json()["reply"]
+    assert "2980" in reply
+    assert dialogue_context(model)["agent"]["lastTasks"]["selectable"] == 1
+    for value in ("台州林虹", task["id"], "私人备注", "raw-only", "杭州张老板"):
+        assert value not in str(model.call_args_list)
+    tool_reply(model, "open", target={"customer":"林虹", "day":"昨天"})
+    assert "台州林虹" in send("exact", "昨天林虹那单给我核一下", peer="b").json()["reply"]
+    render.assert_not_called()
+    side.assert_not_called()
+
+
+def test_workspace_fuzzy_suggest_never_open_and_select_bound_snapshot(preview, setup, monkeypatch):
+    import main
+    send, render, side, model = preview
+    task = web_drawing(setup)
+    bind_colleague(setup, monkeypatch)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "sheet", target={"customer":"林红"})
+    reply = send("similar", "林红线稿看一下").json()["reply"]
+    assert "相近候选" in reply and "台州林虹" in reply and "未切换" in reply
+    tool_reply(model, "open", target={"pick":1})
+    assert "过期" in send("foreign", "第一单", peer="b").json()["reply"]
+    assert "上次列表" not in send("own", "第一个").json()["reply"]
+    assert "台州林虹" in send("own", "第一个").json()["reply"]
+    main.task_db.update_task(task["id"], {"status":"待修改"})
+    assert "已修改或删除" in send("changed", "第一单").json()["reply"]
+    tool_reply(model, "tasks", query={"view":"list","customer":"林虹"})
+    send("again", "重新查林虹所有的单子")
+    main.task_db.delete_task(task["id"])
+    tool_reply(model, "sheet", target={"pick":1})
+    assert "已修改或删除" in send("gone", "第一个出线稿").json()["reply"]
+    send("clear-last", "清空对话记忆")
+    assert "过期" in send("expired", "第一份出线稿").json()["reply"]
+    assert "lastTasks" not in dialogue_context(model)["agent"]
+    render.assert_not_called()
+    side.assert_not_called()
+
+
+def test_workspace_suspended_price_and_multi_action(preview, setup, quotes, monkeypatch):
+    send, render, side, model = preview
+    web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "price")
+    assert "每平方米" in send("ask", "这单怎么算价").json()["reply"]
+    tool_reply(model, "tasks")
+    overview = send("interrupt", "咱车间任务进度如何").json()["reply"]
+    assert "今日新增" in overview and "共 2 单" in overview
+    tool_reply(model, "tasks", query={"view":"list","inherit":True})
+    assert "共 2 单" in send("show-tasks", "具体都有谁").json()["reply"]
+    assert "还是刚才报价" in send("uncertain", "2").json()["reply"]
+    tool_reply(model, "price", unitPrice=1480)
+    reply = send("rate", "1480").json()["reply"]
+    assert "1480" in reply and "杭州张老板" in reply and "待确认" in reply
+    model.return_value = decision(steps=[
+        {"text":"张老板按每平1500报价", "tool":{"name":"price", "unitPrice":1500, "target":{"customer":"张老板"}}},
+        {"text":"林虹的线稿", "tool":{"name":"sheet", "target":{"customer":"林虹"}}},
+        {"text":"还没画的多少", "tool":{"name":"tasks","query":{"view":"count","status":["待绘制"]}}},
+    ])
+    reply = send("multi", "张老板按每平1500报价，林虹的线稿，还没画的多少").json()["reply"]
+    assert "确认报价" in reply and "取线稿" in reply and "待绘制 · 共 2 单" in reply
+    assert not quotes.get_all()
+    render.assert_not_called()
+    side.assert_not_called()
+
+
+def test_workspace_group_filter_horizon_and_page(preview, setup, monkeypatch):
+    import main
+    send, _, _, model = preview
+    task = web_drawing(setup)
+    main.task_db.update_task(task["id"], {"created_at":"2025-12-31T16:01:00Z", "approved_at":"2026-02-01",
+                                         "params":dict(task["params"], dhrq="2026.02.20"), "status":"已通过"})
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    for field, expected in (("created","2026-01-01"), ("due","2026-02-20"), ("approved","2026-02-01")):
+        tool_reply(model, "tasks", query={"view":"group","groupBy":"customer","dateField":field,
+                                          "start":expected,"end":expected, "status":["已通过"]})
+        assert "台州林虹：1 单" in send(field, f"按客户汇总{expected}的已通过任务").json()["reply"]
+    tool_reply(model, "tasks", query={"view":"list", "customer":"林虹"})
+    send("list", "查林虹")
+    with wx.db() as con:
+        con.execute("UPDATE agent_results SET expires=0")
+    tool_reply(model, "open", target={"pick":1})
+    assert "过期" in send("ttl", "看看第一单").json()["reply"]
+    with wx.db() as con:
+        items = {str(i):dict(task, id=str(i)) for i in range(12)}
+        monkeypatch.setattr(wx.weixin_tasks, "catalog", lambda: items)
+        q = wx.workspace.Query(view="list")
+        page = wx.workspace.run(con, "test", q, "")
+        assert len(page.picks) == 8
+        wx.workspace.save(con, "test", page)
+        page2 = wx.workspace.run(con, "test", wx.workspace.Query(inherit=True, page=2), "")
+        assert len(page2.picks) == 4 and not set(r[0] for r in page.picks) & set(r[0] for r in page2.picks)
+        with pytest.raises(wx.workspace.QueryError):
+            wx.workspace.run(con, "test", wx.workspace.Query(start="2026-02-29"), "")
+        with pytest.raises(wx.workspace.QueryError):
+            wx.workspace.run(con, "test", wx.workspace.Query(customer="虚构"), "统计下单量")
+
+
+def test_workspace_repair_after_three_distinct_reads(preview, monkeypatch):
+    send, _, _, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.side_effect = [
+        decision(inspect=[{"kind":"order","keys":["dw"]}]),
+        decision(inspect=[{"kind":"order","keys":["dh"]}]),
+        decision(inspect=[{"kind":"order","keys":["ys"]}]),
+        decision(tool={"name":"tasks","query":{"start":"bad-date"}}),
+        decision(tool={"name":"tasks","query":{"view":"count"}}),
+    ]
+    assert "共 1 单" in send("repair-many", "帮我核对资料，再看看一共几单").json()["reply"]
+    observations = dialogue_context(model)["agent"]["observations"]
+    assert len(observations) == 4 and "日期" in observations[-1]["error"]
+
+
 def test_shared_erp_select_render_and_quote_read_only(preview, setup, quotes):
     import main
     send, render, side, model = preview

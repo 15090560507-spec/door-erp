@@ -72,15 +72,23 @@ def label(row):
     return f"#{row['id'][:8]} " + " · ".join(str(s) for s in details if s) + ("（当前）" if row["active"] else "")
 
 
-def match_drawings(con, uid, generation, target, matches, *, explicit=False, partial=False, door=""):
-    """Combine only this binding's matches with ERP forms, never another user's drafts."""
-    if not explicit and matches and target.startswith("#"):
-        return matches, ""
-    tasks = weixin_tasks.find(target, partial=partial and (explicit or not matches))
+def drawing_choices(target, matches, *, explicit=False, partial=False, door="", day=None):
+    tasks = (list(weixin_tasks.catalog().values()) if not target and day else
+             weixin_tasks.find(target, partial=partial and (explicit or not matches)))
     if not tasks and not matches and target.startswith("客户"):
         tasks = weixin_tasks.find(target[2:].lstrip("：:"), partial=partial)
     if door:
         tasks = [t for t in tasks if t["door_type"] == door]
+    if day:
+        tasks = [t for t in tasks if weixin_tasks.local_day(t.get("created_at")) == day]
+    return tasks
+
+
+def match_drawings(con, uid, generation, target, matches, *, explicit=False, partial=False, choices=None):
+    """Combine only this binding's matches with ERP forms, never another user's drafts."""
+    if not explicit and matches and target.startswith("#"):
+        return matches, ""
+    tasks = choices if choices is not None else drawing_choices(target, matches, explicit=explicit, partial=partial)
     if not tasks:
         return ([] if explicit else matches), ""
     if len(tasks) > 1:

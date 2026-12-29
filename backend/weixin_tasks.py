@@ -5,6 +5,7 @@ import re
 import secrets
 import time
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 
@@ -12,6 +13,16 @@ from fastapi import HTTPException
 
 from config import TASKS_DB_FILE
 from door_intake import FIELDS
+
+CHINA = timezone(timedelta(hours=8))
+
+
+def local_day(value):
+    try:
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return moment.astimezone(CHINA).date() if moment.tzinfo else moment.date()
+    except (ValueError, OverflowError):
+        return None
 
 
 @lru_cache(maxsize=1)
@@ -22,7 +33,7 @@ def _read(path, stamp):
     if not isinstance(rows, list) or any(not isinstance(t, dict) or not t.get("id") for t in rows):
         raise ValueError("Invalid drawing task database")
     keys = ("id", "customer", "project", "door_type", "size", "status", "params", "date",
-            "created_at", "weixin_account", "weixin_locked", "quote_status", "confirm_status")
+            "created_at", "approved_at", "weixin_account", "weixin_locked", "quote_status", "confirm_status")
     tasks = {t["id"]: {**{k: t.get(k) for k in keys}, "edit_count": len(t.get("history") or [])} for t in rows}
     if len(tasks) != len(rows):
         raise ValueError("Duplicate drawing task id")

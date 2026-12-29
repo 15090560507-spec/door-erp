@@ -45,12 +45,15 @@ def local_checks():
     return configured and matched and prices and brain.enabled() and intake.enabled()
 
 
-async def simulate(text, check, *, turns=(), render=None, awaiting="", quote=None, report=print, fail_fast=False):
+async def simulate(text, check, *, turns=(), render=None, awaiting="", quote=None, last_tasks=None,
+                   report=print, fail_fast=False):
     # No live order lookup, tool execution, generated image or raw provider output.
     body = Intake(text=text)
     draft = intake.empty_draft()
     draft.update(erpVersion="synthetic", fields=[{"key":"dhdw","value":"虚构测试客户"}, {"key":"ys","value":"2号色"}])
     context = brain.model_context(list(turns), [], "shared", has_quote=bool(quote), awaiting=awaiting)
+    if last_tasks:
+        context["lastTasks"] = last_tasks
     try:
         result = await asyncio.wait_for(intake.understand(body, draft, render=render, agent=context, quote=quote),
                                         timeout=brain.MODEL_TIMEOUT)
@@ -168,10 +171,20 @@ if __name__ == "__main__":
     probes.add_argument("--probe", action="store_true", help="用虚构资料调用一次对话模型，可能产生文本费用")
     probes.add_argument("--scenarios", action="store_true", help="用虚构对话检查三类决策，可能产生三次文本费用")
     probes.add_argument("--extended", action="store_true", help="九组虚构业务，含报价编辑校验，可能产生九次文本费用")
+    probes.add_argument("--evaluate", type=int, metavar="N", help="抽测 N 条虚构对话，调用已配置模型，可能产生文本费用（最多200条）")
+    parser.add_argument("--offset", type=int, default=0, help="从第几条之后开始抽测，默认0")
     args = parser.parse_args()
+    if args.evaluate is not None:
+        if args.offset < 0 or args.evaluate < 1 or args.offset + args.evaluate > 200:
+            parser.error("测试范围应在 1 到 200 之间")
+    elif args.offset:
+        parser.error("--offset 仅用于 --evaluate")
     ready = local_checks()
     if ready and args.probe:
         ready = asyncio.run(probe())
     elif ready and (args.scenarios or args.extended):
         ready = asyncio.run(scenarios(extended=args.extended))
+    elif ready and args.evaluate:
+        from weixin_evaluation import evaluate
+        ready = asyncio.run(evaluate(simulate, args.offset, args.evaluate))
     raise SystemExit(0 if ready else 1)
