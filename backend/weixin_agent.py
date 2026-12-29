@@ -39,7 +39,7 @@ compare 比较两单，target 和 other 为两个对象，省略二者指当前�
 quote_count 统计本人微信保存的报价份数，target.day 指统计日，省略默认今天；
 quote_info 问以前报多少钱、单价或合计；quote_image 取已保存的报价图片；price 重新按每平单价试算，
 单价用 unitPrice 数字，只能抄本轮明示的每平价格，没说就省略，不能把尺寸当单价；
-紧接价格查询或报价的“那按1200呢”是当前单 price，unitPrice 为 1200。单独数字不要推测为报价。
+在明确等待单价时，数字是当前单的报价回答；其他时候不能把裸数字猜成单价。不要从历史抄单价。
 quote_items 只计列明的门体和配件，可首次报价或重报。“其余不报”只排除其它费用，不是取消整单。
 只输出 target 和 itemNames，按原文摘录每套配件的完整名称，组合价只列一项，不输出数字或计算结果。
 例如“上一单门体每平1500，拉手和指纹锁合计2000一套，其他不需要报价”用
@@ -67,8 +67,9 @@ preview 是单图，front/back/both 是正面/背面/双面效果图订单。fol
 刚发一张图后说“就照这个样子做”是 {"name":"effect","referenceParts":["自动匹配"]}。参考图不是客户名。
 context.render.attached 表示本轮附图数量。渲染参考图不得当作订单资料录入，只有明确要求按颜色配色时才用 colorSample。
 “做张订单效果图，颜色照我后面发的样品”是 front 加 colorSample:true。只给色号或文字颜色不算色板。
-context.render 有 hasSwatch 键时有待确认的渲染要求或暂存的色板，并非生产色号。此时只补充调深、调浅的要求，
-用 darken 或 lighten，例如“这回门板的明度往下压一点”是 darken。只限当前单，不填 fields，不修改生产参数。
+context.render.mode 是待确认方案，此时可用 darken 或 lighten 修改方案明度；previousMode 是已生成的图。
+只有已生成图、没有待确认方案时，所有相对调整都基于已有图，用 {"tool":{"name":"edit"}}。
+原话由系统直接交给修图工具，不要将相对变化当成新的色号、款式或订单参数，不要填写额外参数。
 resize 相对修改门框高度或宽度，axis 用 dh 或 dw，delta 为有符号整数毫米，只填本轮明确的增减量；
 clarify 无法确定指代、多个不相容的操作、越权或没有对应工具时请用户核对。
 例如“张老板那个门按1500重新算一下” → {"name":"price","target":{"customer":"张老板"},"unitPrice":1500}；
@@ -121,6 +122,7 @@ class Plan(NamedTuple):
 
 
 UNCLEAR = "还没确定是哪一单、要做什么，本次没有改动。请说客户和具体要求，或发“最近订单”核对。"
+INVALID_TARGET = "没能核对要处理的订单。是继续当前单，还是换一位客户？"
 DRAWINGS = {"sheet", "effect", "front", "back", "both", "view"}
 RENDER_TOOLS = {"render", "front", "back", "both", "effect"}
 APPEARANCE = {"ys", "texture", "zmks", "fmks", "frame_style", "trim_style_outer", "trim_style_inner",
@@ -186,12 +188,35 @@ def literal_customer(name, text):
     return ""
 
 
+def contextual_reference(ref, text, active):
+    """An echo of the active order is context, not a search for another customer's data."""
+    if ref.previous or ref.day or not (ref.customer or ref.door):
+        return ref
+    known = fields(active) if active else {}
+    name = str(known.get("dhdw") or "")
+    door = known.get("door_type")
+    customer = ref.customer.strip()
+    literal = literal_customer(customer, text) if customer else ""
+    if customer and not literal:
+        # A name omitted this turn can only refer to this binding's current row.
+        if not name or not (customer == name or (len(customer) >= 2 and name.endswith(customer))):
+            return ref
+        if ref.door and ref.door != door:
+            return ref
+        if any(not name.endswith(s) for s in mentioned_customers(text, include_short=True)):
+            return ref
+        return Reference()
+    # Keep the literal short name for ambiguity checks. Never infer a filter on a different order.
+    echoed_door = ref.door == door and ref.door not in text and (not literal or name.endswith(literal))
+    return ref.model_copy(update={"customer": literal, "door": "" if echoed_door else ref.door})
+
+
 def resolve(rows, ref, text, *, shared=None):
     customer = ref.customer.strip()
     if shared and customer:
         customer = literal_customer(customer, text) or customer
     if (customer and customer not in text) or ref.door not in text or ref.day not in text:
-        return None, "客户、门型或日期不在本条消息中，请核对指的是哪一单。"
+        return None, INVALID_TARGET
     if ref.previous:
         if customer or ref.door or ref.day or not re.search(r"上[一个份张次笔单]|刚才|刚刚|之前|前面|两|俩|对比|比较", text):
             return None, UNCLEAR
@@ -401,10 +426,13 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
     rows = con.execute("SELECT d.*, f.rowid AS visited, f.action FROM drafts d LEFT JOIN focus f ON f.draft_id=d.id "
                        "WHERE d.uid=? AND d.generation=? ORDER BY f.rowid DESC, d.updated DESC",
                        (uid, generation)).fetchall()
-    shared = name in {"open", "lookup", "sheet", "front", "back", "both", "effect", "inherit",
+    shared = name in {"open", "lookup", "sheet", "front", "back", "both", "effect", "inherit", "edit",
                       "price", "quote_items", "quote_info", "quote_image", "quote_edit"}
     names = mentioned_customers(text, rows)
-    active_name = next((fields(r).get("dhdw") for r in rows if r["active"]), None)
+    active = next((r for r in rows if r["active"]), None)
+    active_name = fields(active).get("dhdw") if active else None
+    if (shared or name in {"darken", "lighten"}) and name != "sheet" and not unresolved:
+        target = contextual_reference(target, text, active)
     if active_name in names and len(names) > 1 and re.search(
             re.escape(active_name) + r"(?:的?这?单子?)?(?:先|暂时)?(?:放|搁|等一下|暂停|不管)", text):
         names.remove(active_name)
@@ -465,11 +493,13 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
         action = weixin_quote_edit.specified_quote(value, names=tool.itemNames)
         return Plan(row, quote=action or weixin_quote.SpecifiedQuote(question=weixin_quote_edit.ITEM_QUESTION))
     if name == "edit":
-        if not row["active"] or target.previous or target.day or unresolved or not can_edit_image(text):
+        if unresolved or not can_edit_image(text):
             return Plan(reply="没能确定要改的效果图，本次未改图或修改订单。请核对客户和改图要求。")
-        if not render or not render.get("previousMode"):
+        # Resolution establishes the binding and order. Never borrow the former focus's image.
+        image = con.execute("SELECT task_id,back_id FROM effects WHERE draft_id=?", (row["id"],)).fetchone()
+        if not image or not (image["task_id"] or image["back_id"]):
             return Plan(reply="这单还没有可修改的图，请先发“生成效果图”。")
-        if not render.get("followingImage") and not re.search(r"图|渲染|刚才那张|上一?张", text):
+        if not (row["active"] and (render or {}).get("followingImage")) and not re.search(r"图|渲染|刚才那张|上一?张", text):
             return Plan(reply="是想修改上次的效果图，还是改订单参数？本次未改动。")
         return Plan(row, drawing="edit")
     if variant:

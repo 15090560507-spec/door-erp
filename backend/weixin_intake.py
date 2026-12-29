@@ -75,6 +75,8 @@ def db():
                 CREATE TABLE IF NOT EXISTS agent_turns (generation TEXT, scope TEXT, created INTEGER,
                     question TEXT, answer TEXT);
                 CREATE INDEX IF NOT EXISTS turn_scope ON agent_turns(generation,scope);
+                CREATE TABLE IF NOT EXISTS agent_slots (generation TEXT PRIMARY KEY, draft_id TEXT, turn INTEGER,
+                    slot TEXT, expires INTEGER);
                 CREATE TABLE IF NOT EXISTS agent_jobs (generation TEXT, code TEXT, draft_id TEXT, turn INTEGER,
                     kind TEXT, payload TEXT, expires INTEGER, PRIMARY KEY(generation,code));
                 CREATE TABLE IF NOT EXISTS swatches (draft_id TEXT PRIMARY KEY, mode TEXT NOT NULL,
@@ -512,8 +514,11 @@ async def understand(body, draft, recent=(), render=None, quote=None, agent=None
             agent["turns"] = agent["turns"][1:]
         if len(encode()) > 12000:
             raise ValueError("微信业务上下文过长")
+        if agent.get("phase") != "intake":
+            return await brain.converse(body.text, context)
+        context = {key: context[key] for key in ("known", "question")}
     return await extract_fields(Intake(text=body.text, images=body.images, context=encode()),
-                                weixin=True, agent=agent is not None)
+                                weixin=True, entry_only=agent is not None)
 
 
 def empty_draft():
@@ -708,7 +713,9 @@ async def batch_request(binding, body, steps, app, *, rate_job=None, chosen=None
             elif plan.drawing == "sheet":
                 reply = brain.propose(jobs, row, "线稿", None, "可按这份图纸生成线稿。")
             else:
-                effect = await weixin_effect.prepare(plan.drawing, state, report.form, app, variant=plan.variant)
+                effect = await weixin_effect.prepare(plan.drawing, state, report.form, app,
+                                                     edit=step.text if plan.drawing == "edit" else "",
+                                                     variant=plan.variant)
                 reply = (brain.propose(jobs, row, "出图", effect.offer, effect.reply) if effect.offer else
                          "已有可用结果，请切换到这单查看效果图。" if effect.image else effect.reply)
         elif plan.view:
@@ -763,12 +770,17 @@ async def receive(body: Message, request: Request):
             job, chosen, notice = brain.pending_action(con, binding, body)
             if not body.images and body.text == "清空对话记忆":
                 con.execute("DELETE FROM agent_turns WHERE generation=?", (generation,))
+                con.execute("DELETE FROM agent_slots WHERE generation=?", (generation,))
                 notice = "已清空本次绑定的短期对话记忆，订单、报价和待办不变。"
             if notice:
                 con.execute("UPDATE bindings SET revision=revision+1 WHERE generation=?", (generation,))
                 con.execute("INSERT INTO receipts VALUES (?,?,?,?)", (generation, body.mid, int(time.time()), notice))
                 return {"reply": notice}
             active = con.execute("SELECT * FROM drafts WHERE generation=? AND active=1", (generation,)).fetchone()
+            slot = con.execute("SELECT slot FROM agent_slots WHERE generation=?", (generation,)).fetchone()
+            awaiting = slot["slot"] if slot and active and not job else ""
+            supplied_rate = (weixin_quote.rate_answer(body.text) if awaiting == "unitPrice"
+                             and not body.quoted and not body.images else None)
             paired = con.execute("SELECT * FROM paired_renders WHERE generation=?", (generation,)).fetchone()
             approving_pair = paired and not body.images and body.text.strip("。！! ") in {"确认生成效果图", "确认渲染"}
             if paired and not body.images and body.text.strip("。！! ") == "确认":
@@ -805,9 +817,9 @@ async def receive(body: Message, request: Request):
                        or weixin_quote.intent(body.text, True) in {"confirm", "cancel"} and len(body.text) <= 7)
             if brain.enabled() and active and not control:
                 control = weixin_quote.follow_up(con, active["id"], order_state(con, active)[2], body.text)
-            agent_turn = brain.enabled() and not control
+            agent_turn = brain.enabled() and not control and supplied_rate is None
             mixed = not agent_turn and not direct and not body.images and not job and weixin_agent.paired_request(body.text)
-            model_first = bool(direct or mixed or agent_turn)
+            model_first = bool(direct or mixed or agent_turn or supplied_rate is not None)
             specified = not model_first and not body.images and weixin_quote_edit.specified_hint(body.text)
             if specified:
                 body.text = re.sub(r"^(?:\[语音(?:消息|转文字)?\]|【语音(?:消息|转文字)?】|语音转文字[:：])\s*[:：]?\s*", "", body.text)
@@ -982,7 +994,7 @@ async def receive(body: Message, request: Request):
         switch = False
         if inline or model_first:
             view, drawing = False, None
-        quote_action = None
+        quote_action = supplied_rate
         if not model_first and not design and not inline and not body.images and not navigation_reply and not unresolved and not sample_mode:
             if row_reply:
                 quote_action, drawing = row_reply, None
@@ -998,7 +1010,7 @@ async def receive(body: Message, request: Request):
         ask = ((quote_action == "ask" and not re.search(r"\d", body.text) and not re.fullmatch(
             r"(?:生成|出|做)?(?:报价单?|报个价|单价)[。！! ]*", body.text))
             or (isinstance(quote_action, float) and not selection and not weixin_quote.direct_price(body.text)))
-        if ask:
+        if ask and supplied_rate is None:
             quote_action = None
         tool_action = ""
         variant = None
@@ -1041,6 +1053,8 @@ async def receive(body: Message, request: Request):
                 else:
                     context_draft = draft
                 if render and offer:
+                    if offer.count(":") >= 2:
+                        render["pendingEdit"] = brain.snippet(offer.split(":", 2)[2])
                     proposal = weixin_effect.offer_variant(offer)
                     if proposal:
                         render["pendingAppearance"] = proposal["values"]
@@ -1048,6 +1062,7 @@ async def receive(body: Message, request: Request):
                     db, binding, body, turns,
                     lambda context: understand(body, context_draft, history, render, agent=context),
                     has_quote=bool(previous_quote and context_draft is draft), render=render,
+                    awaiting=awaiting if context_draft is draft else "",
                     require_target=context_draft is not draft,
                     access="shared" if context_draft.get("erpVersion") else
                     "draft" if current and context_draft is draft else "none")
@@ -1147,6 +1162,12 @@ async def receive(body: Message, request: Request):
                 elif offer.count(":") >= 2:
                     drawing, edit_text = "edit", offer.split(":", 2)[2]
         elif same_order and sample_mode:
+            tone = weixin_effect.offer_tone(offer)
+        if (agent_turn and drawing == "edit" and current and current["active"] and same_order
+                and offer.count(":") >= 2 and not tone):
+            prior = offer.split(":", 2)[2]
+            if edit_text != prior:
+                edit_text = f"{prior}\n补充要求（冲突时以本次为准）：{edit_text}"
             tone = weixin_effect.offer_tone(offer)
         activate = current is not None and not current["active"] and not job
         sample = None
@@ -1282,6 +1303,9 @@ async def receive(body: Message, request: Request):
                 raise HTTPException(409, "绑定或草稿已变化，请重试")
             if job:
                 brain.claim(con, generation, job, now)
+            aside = agent_turn and chat and not direct and context_draft is draft and result["tool"]["name"] == "chat"
+            if not job and not direct and not aside:
+                con.execute("DELETE FROM agent_slots WHERE generation=?", (generation,))
             if chat or (agent_turn and navigation_reply and not tool_action):
                 if chat:
                     brain.remember(con, generation, scope, direct[1] if direct else utterance, reply)
@@ -1340,6 +1364,9 @@ async def receive(body: Message, request: Request):
                 source = "erp:" + draft["erpVersion"] if draft.get("erpVersion") else task_source(uid, draft_id)
                 quote = weixin_quote.commit(con, draft_id, previous_quote, quote_action, quote,
                                             now, request.app.state, source)
+                if quote.needs_rate and not job:
+                    con.execute("INSERT INTO agent_slots VALUES (?,?,?,?,?)",
+                                (generation, draft_id, draft["turn"], "unitPrice", now + 3600))
                 if not second:
                     reply = quote.reply
                 sheet = quote.image

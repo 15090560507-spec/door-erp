@@ -1,4 +1,5 @@
 fastapi>=0.100.0
+cn2an==0.5.23
 uvicorn>=0.23.0
 ezdxf>=1.1.0
 matplotlib>=3.9.0,<4.0.0

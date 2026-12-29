@@ -599,11 +599,11 @@ def test_visual_followup_after_delivery_reuses_order_image(preview, setup, text,
     assert "杭州张老板" in reply and "修改正面效果图" in reply and text in reply and "确认" in reply, reply
     assert "最近订单" not in reply
     messages = model.call_args.kwargs["json"]["messages"]
-    context = json.loads(json.loads(messages[1]["content"])["context"])
+    context = dialogue_context(model)
     assert context["render"] == {"previousMode": "front", "followingImage": True}
     if needs_revision:
         assert "error" in context["agent"]["observations"][-1]
-    assert "base64" not in messages[1]["content"]
+    assert "base64" not in str(messages)
     render.assert_called_once()
     assert send("accept", "确认").content == b"composite"
     assert render.call_count == 2 and line.call_count == 1
@@ -746,8 +746,17 @@ def decision(**values):
 
 
 def dialogue_context(model):
-    payload = model.call_args.kwargs["json"]["messages"][1]["content"]
-    return json.loads(json.loads(payload)["context"])
+    payload = model.call_args.kwargs["json"]["messages"][-1]["content"]
+    context = json.loads(payload)["context"]
+    return json.loads(context) if isinstance(context, str) else context
+
+
+def dialogue_turns(model):
+    messages = model.call_args.kwargs["json"]["messages"]
+    assert messages[0]["role"] == "system" and messages[-1]["role"] == "user"
+    turns = messages[1:-1]
+    assert [m["role"] for m in turns] == ["user","assistant"] * (len(turns)//2)
+    return turns
 
 
 def test_brain_turn_memory_is_bounded_private_and_clearable(preview, setup, monkeypatch):
@@ -758,13 +767,13 @@ def test_brain_turn_memory_is_bounded_private_and_clearable(preview, setup, monk
     for n in range(6):
         assert "乱纹铜" in send(f"m{n}", f"第{n}版怎么配？").json()["reply"]
     context = dialogue_context(model)
-    turns = context["agent"]["turns"]
-    assert len(turns) == 4 and "第1版" in turns[0]["question"] and "五金" in turns[-1]["answer"]
-    assert not context["history"] and "base64" not in str(context)
+    turns = dialogue_turns(model)
+    assert len(turns) == 8 and "第1版" in turns[0]["content"] and "五金" in turns[-1]["content"]
+    assert "turns" not in context["agent"] and "history" not in context and "base64" not in str(context)
     assert model.await_count == 6
     bind_colleague(setup, monkeypatch)
     send("ask-b", "接着说", peer="b")
-    assert dialogue_context(model)["agent"]["turns"] == [] and "杭州" not in str(dialogue_context(model))
+    assert dialogue_turns(model) == [] and "杭州" not in str(dialogue_context(model))
     send("read", "AI：哪部分要改？")
     assert len(model.call_args.kwargs["json"]["messages"]) == 2
     send("second-read", "AI：继续呢？")
@@ -772,7 +781,7 @@ def test_brain_turn_memory_is_bounded_private_and_clearable(preview, setup, monk
     assert len(messages) == 4 and "哪部分" in messages[1]["content"] and "杭州" not in str(messages)
     assert "清空" in send("forget", "清空对话记忆").json()["reply"]
     send("next", "你还记得吗？")
-    assert not dialogue_context(model)["agent"]["turns"]
+    assert not dialogue_turns(model)
     render.assert_not_called()
 
 
@@ -853,7 +862,7 @@ def test_brain_corrects_missing_target_and_keeps_customers_separate(preview, set
     reply = send("other", "林虹那扇试一下浅灰").json()["reply"]
     assert "台州林虹" in reply and "浅灰" in reply and model.await_count == 2, reply
     context = dialogue_context(model)
-    assert "杭州" not in str(context) and not context["agent"]["turns"] and not context.get("recent")
+    assert "杭州" not in str(context) and not dialogue_turns(model) and not context.get("recent")
     assert "target.customer" in context["agent"]["observations"][-1]["error"]
     render.assert_not_called()
 
@@ -886,6 +895,199 @@ def test_brain_read_must_identify_other_customer_before_access(preview, setup, m
     assert "杭州" not in str(context)
     error, record = context["agent"]["observations"]
     assert "target.customer" in error["error"] and record["values"]["dhdw"] == "台州林虹"
+    render.assert_not_called()
+
+
+@pytest.mark.parametrize("value", ["一千四百八一平", "1480每平方", "1480", "1480/平", "一千四百八十元每平方米"])
+def test_waiting_rate_answers_only_the_bound_question(preview, setup, quotes, monkeypatch, value):
+    send, render, _, model = preview
+    web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "quote_image", target={"customer":"林虹"})
+    question = send("order", "林虹的报价单").json()["reply"]
+    assert "台州林虹" in question and "门体每平方米" in question
+    model.reset_mock()
+    model.side_effect = TimeoutError()
+    reply = send("answer", value).json()["reply"]
+    assert "台州林虹" in reply and "1480 元/㎡" in reply and "待确认" in reply, reply
+    assert send("answer", value).json()["reply"] == reply
+    model.assert_not_awaited()
+    assert not quotes.get_all() and not render.called
+
+
+@pytest.mark.parametrize(("message", "tool", "quoted"), [
+    ("颜色深一点", {"name":"darken"}, False),
+    ("颜色深一点", {"name":"edit","target":{"customer":"台州林虹","door":"对开门"}}, True),
+    ("调整林虹的效果图 颜色深一点!", {"name":"edit","target":{"customer":"台州林虹","door":"对开门"}}, False),
+    ("再压一压明度，五金维持原样", {"name":"darken","target":{"customer":"林虹"}}, False),
+])
+def test_delivered_render_keeps_the_active_subject(preview, setup, monkeypatch, message, tool, quoted):
+    import main
+    send, render, line, model = preview
+    task = web_drawing(setup)
+    before = main.task_db.get_task(task["id"])
+    send("open", "查一下台州林虹的订单")
+    assert "确认" in send("prepare-first", "生成正面效果图订单").json()["reply"]
+    ticket = send("approve", "确认", auto_delivery=True).json()["delivery"]
+    assert send("poll", "", delivery=ticket).content == b"composite"
+    with wx.db() as con:
+        con.execute("UPDATE effects SET started=started-3420")
+        con.execute("UPDATE agent_turns SET created=created-3420")
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.return_value = decision(tool=tool)
+    reply = send("revise", message, quoted=quoted).json()["reply"]
+    assert dialogue_context(model)["agent"]["quoted"] is quoted
+    assert "台州林虹" in reply and "修改正面效果图" in reply and "确认" in reply, reply
+    assert render.call_count == 1
+    assert send("ok", "确认").content == b"composite"
+    req = render.call_args.args[0]
+    assert req.style_reference["role"] == "previous" and message in req.prompt
+    assert line.call_count == 1 and render.call_count == 2
+    assert main.task_db.get_task(task["id"]) == before
+
+
+def test_current_order_echo_is_not_a_new_customer_search(preview, setup, monkeypatch, quotes):
+    send, _, _, model = preview
+    web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "quote_image", target={"customer":"林虹"})
+    assert "门体每平方米" in send("order", "林虹的报价单").json()["reply"]
+    subject = {"customer":"台州林虹", "door":"对开门"}
+    model.side_effect = [
+        decision(inspect=[{"kind":"order", "target":subject, "keys":["dw"]}]),
+        decision(tool={"name":"price", "target":subject, "unitPrice":1480}),
+    ]
+    reply = send("complex", "就按照每平1480帮我核一遍").json()["reply"]
+    assert "台州林虹" in reply and "1480 元/㎡" in reply, reply
+    assert dialogue_context(model)["agent"]["awaiting"] == "unitPrice"
+    assert dialogue_context(model)["agent"]["observations"][-1]["values"]["dw"] == "1800"
+    assert not quotes.get_all()
+
+
+def test_agent_only_loads_field_rules_for_intake_and_never_reuses_other_fields(preview, setup, monkeypatch):
+    send, render, _, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    model.side_effect = [
+        decision(tool={"name":"intake"}),
+        decision(orderIntent="new", fields={"dhdw":{"value":"温州刘工","quote":"温州刘工"},
+                                            "dw":{"value":1890,"quote":"宽1890"}}),
+    ]
+    reply = send("entry", "另外温州刘工还有一樘，宽1890").json()["reply"]
+    assert "已另开" in reply and "温州刘工" in reply
+    planner, intake = [c.kwargs["json"]["messages"][0]["content"] for c in model.await_args_list]
+    assert "开单员" not in planner and "字段字典" not in planner and "quote_edit" in planner
+    assert "字段字典" in intake and "quote_edit" not in intake
+    item = setup[0].get(PATH + "/drafts").json()["items"][0]
+    fields = setup[0].get(PATH + "/drafts/" + item["id"]).json()["fields"]
+    assert {f["key"] for f in fields} == {"dhdw", "dw"}
+    render.assert_not_called()
+
+
+def test_rate_after_a_design_question_and_ignored_model_price(preview, setup, monkeypatch, quotes):
+    send, _, _, model = preview
+    web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "price", target={"customer":"林虹"})
+    assert "门体每平方米" in send("quote", "林虹先算下价").json()["reply"]
+    tool_reply(model, "chat", answer="拉丝的方向感会更明显。")
+    send("side", "拉丝和乱纹的区别呢")
+    assert dialogue_context(model)["agent"]["awaiting"] == "unitPrice"
+    assert "1480 元/㎡" in send("answer", "1480").json()["reply"]
+    tool_reply(model, "price", unitPrice=3000)
+    assert "待确认" not in send("dimension", "门框高度3000").json()["reply"]
+    assert not quotes.get_all()
+
+
+@pytest.mark.parametrize("reset", ["delete", "replace", "switch", "clear", "expire", "cancel"])
+def test_rate_slot_cannot_cross_order_or_outlive_question(preview, setup, quotes, monkeypatch, reset):
+    import main
+    send, _, _, model = preview
+    task = web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "price", target={"customer":"林虹"})
+    assert "门体每平方米" in send("ask", "林虹先算个价").json()["reply"]
+    if reset == "delete":
+        main.delete_task(task["id"], setup[1])
+    elif reset == "replace":
+        main.task_db.update_task(task["id"], {"params": {**task["params"],"dw":2000}})
+    elif reset == "switch":
+        tool_reply(model, "open", target={"customer":"杭州张老板"})
+        send("switch", "看看杭州张老板的单子")
+    elif reset == "expire":
+        with wx.db() as con:
+            con.execute("UPDATE agent_slots SET expires=0")
+    else:
+        send("reset", "清空对话记忆" if reset == "clear" else "取消")
+    tool_reply(model, "clarify", answer="你想调整什么参数？")
+    assert "待确认" not in send("rate", "1480").json()["reply"]
+    assert not dialogue_context(model)["agent"]["awaiting"] and not quotes.get_all()
+
+
+@pytest.mark.parametrize("value", ["负一千", "0", "一千或两千", "宽1480", "1800*2400", "每套1480", "1 480", "2.5号色", "1400到1500"])
+def test_rate_answer_rejects_non_rates(value):
+    assert pricing.rate_answer(value) is None
+
+
+def test_rate_answer_keeps_final_digit():
+    assert pricing.rate_answer("一四八一平") == 1481
+    assert pricing.rate_answer("一千四百八十一元每平") == 1481
+
+
+def test_brain_switch_and_revise_only_the_resolved_image(preview, monkeypatch):
+    send, render, line, model = preview
+    send("start", "生成正面效果图订单")
+    assert send("ok", "确认").content == b"composite"
+    first = render.call_args.args[0]
+    add_single_door(send, model)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "edit", target={"customer":"张老板"})
+    reply = send("switch", "张老板的效果图，竖纹要细腻些").json()["reply"]
+    assert "杭州张老板" in reply and "修改正面效果图" in reply, reply
+    model.side_effect = [decision(tool={"name":"edit", "prompt":"不能使用模型自行添加的内容"}),
+                         decision(tool={"name":"edit"})]
+    reply = send("more", "再把把手上移一点").json()["reply"]
+    assert "竖纹要细腻些" in reply and "把手上移" in reply and "确认" in reply, reply
+    assert "竖纹要细腻些" in dialogue_context(model)["render"]["pendingEdit"]
+    assert render.call_count == 1
+    assert send("save", "确认").content == b"composite"
+    request = render.call_args.args[0]
+    assert "模型自行" not in request.prompt and "竖纹要细腻些" in request.prompt and "把手上移" in request.prompt
+    assert line.call_count == 1 and request.line_art == first.line_art
+    model.side_effect = None
+    tool_reply(model, "edit", target={"customer":"王老板"})
+    assert "没有可修改" in send("not-here", "王老板的效果图也这样调整").json()["reply"]
+    assert render.call_count == 2
+
+
+def test_brain_batch_quote_and_existing_image_have_distinct_subjects(preview, quotes, monkeypatch):
+    send, render, line, model = preview
+    send("start", "生成正面效果图订单")
+    assert send("ok", "确认").content == b"composite"
+    add_single_door(send, model)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    left, right = "王老板按1500每平报价", "张老板的效果图去掉反光"
+    model.return_value = decision(steps=[
+        {"text":left, "tool":{"name":"price","unitPrice":1500,"target":{"customer":"王老板"}}},
+        {"text":right, "tool":{"name":"edit","target":{"customer":"张老板"}}},
+    ])
+    reply = send("both", left + "，" + right).json()["reply"]
+    assert "确认报价" in reply and "修改正面效果图" in reply and "确认生成效果图" in reply, reply
+    assert render.call_count == 1 and not quotes.get_all()
+    assert send("approved", re.search("确认生成效果图 [0-9]{6}", reply)[0]).content == b"composite"
+    request = render.call_args.args[0]
+    assert right in request.prompt and "王老板" not in request.prompt
+    assert line.call_count == 1 and not quotes.get_all()
+
+
+def test_brain_replans_after_unsupported_target_without_exposing_other_data(preview, monkeypatch):
+    send, render, _, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.side_effect = [decision(tool={"name":"open","target":{"customer":"虚构客户"}}),
+                         decision(tool={"name":"open"})]
+    reply = send("current", "我这樘什么情况？").json()["reply"]
+    assert "杭州张老板" in reply and "虚构客户" not in reply, reply
+    assert "target" in dialogue_context(model)["agent"]["observations"][-1]["error"]
     render.assert_not_called()
 
 
@@ -960,6 +1162,18 @@ def test_weixin_doctor_is_synthetic_and_never_runs_tools(preview, monkeypatch, c
     assert not asyncio.run(weixin_doctor.probe())
     output = capsys.readouterr().out
     assert "429" in output and "private-provider-detail" not in output
+    model.reset_mock()
+    model.side_effect = [
+        decision(tool={"name":"edit"}),
+        decision(tool={"name":"chat","answer":"哑光更耐看。"}),
+        decision(steps=[
+            {"text":"给测试甲每平1650报价", "tool":{"name":"price","target":{"customer":"测试甲"},"unitPrice":1650}},
+            {"text":"测试乙出线稿", "tool":{"name":"sheet","target":{"customer":"测试乙"}}},
+        ]),
+    ]
+    assert asyncio.run(weixin_doctor.scenarios())
+    assert model.await_count == 3 and "杭州" not in str(model.call_args_list)
+    assert "门体每平方米" in str(model.call_args_list[1].kwargs["json"]["messages"][2])
     render.assert_not_called()
     line.assert_not_called()
 

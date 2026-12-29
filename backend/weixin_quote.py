@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from cn2an import cn2an
 from fastapi import HTTPException
 from starlette.concurrency import run_in_threadpool
 
@@ -33,6 +34,7 @@ class Result:
     image: bytes | None = None
     quote_id: int | None = None
     row_options: dict | None = None
+    needs_rate: bool = False
 
 
 def init_log(con):
@@ -73,6 +75,33 @@ def follow_up(con, draft_id, previous, text):
         edits = [Edit.model_validate(e) for e in details["edits"]]
         return Revision(question["command"], edits, answer=number)
     return None
+
+
+def rate_answer(text):
+    """A single amount in response to a specific unit-price question, never a new intent."""
+    value = unicodedata.normalize("NFKC", text).lower().strip().rstrip("。!！").strip()
+    if len(value) > 64 or re.search(r"\d\s+\d", value):
+        return None
+    value = re.sub(r"\s+", "", value)
+    match = re.fullmatch(
+        rf"(?:门体)?(?:单价)?(?:每{UNIT})?(?:按|是|为|:)?[¥￥]?"
+        rf"([0-9]{{1,7}}(?:\.[0-9]{{1,2}})?|[零〇一二两三四五六七八九十百千万]+(?:点[零一二三四五六七八九]{{1,2}})?)"
+        rf"元?((?:/|一|每)?{UNIT})?", value)
+    if not match:
+        return None
+    amount, unit = match.groups()
+    if amount.isascii():
+        rate = float(amount)
+    else:
+        # In spoken prices the last 一 may be the classifier in 一平, not a digit.
+        if (unit and unit.startswith(("平", "方"))
+                and re.search(r"[百千万][一二两三四五六七八九]一$", amount)):
+            amount = amount[:-1]
+        try:
+            rate = float(cn2an(amount, "normal"))
+        except (ValueError, KeyError, IndexError):
+            return None
+    return rate if 0 < rate <= 9999999.99 else None
 
 
 def direct_price(text):
@@ -282,7 +311,7 @@ async def prepare(action, previous, draft, review, app, source):
     if action == "custom":
         return Result("微信目前按外围面积单价和 ERP 配件明细报价。其他计价方式请在 ERP 报价系统核对，未保存报价。")
     if action == "ask" and not draft.get("erpVersion"):
-        return Result("请单独发一个明确的每平方单价，例如“单价1000元/平方”。修改尺寸和报价请分开发送。")
+        return Result("门体每平方米报多少钱？直接回复单价即可，先试算，不保存。", needs_rate=True)
     try:
         if action == "confirm" and not previous:
             return Result(EXPIRED)
@@ -309,7 +338,7 @@ async def prepare(action, previous, draft, review, app, source):
             form = report.form
             note = "" if action == "ask" else "本微信还没有可直接取回的报价单。"
             return Result(f"{form['dhdw']} · {form['door_type']} · {form['dw']} × {form['dh']} mm\n"
-                          f"{note}门体每平方米报多少钱？可直接回复“1500元/平”这样的单价，我先给你试算。")
+                          f"{note}门体每平方米报多少钱？直接回复单价即可，先试算，不保存。", needs_rate=True)
         if task_id and not draft.get("erpVersion"):
             explicit_date = any(f["key"] == "dhrq" for f in draft["fields"])
             if not await run_in_threadpool(app.weixin_task_matches, task_id, source, report.form, explicit_date):
@@ -318,7 +347,7 @@ async def prepare(action, previous, draft, review, app, source):
             saved = (await run_in_threadpool(linked_quote, task_id, report.form["dhdw"])
                      if task_id and not draft.get("erpVersion") else None)
             if not saved:
-                return Result("这单没有可直接取回的微信报价单。请发每平方单价，例如“单价1000元/平方”。")
+                return Result("这单没有可直接取回的微信报价单。门体每平方米报多少钱？", needs_rate=True)
             return await run_in_threadpool(saved_result, saved, action)
         return await run_in_threadpool(preview, app, report.form, task_id, action, previous)
     except NeedRow as exc:
