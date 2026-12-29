@@ -1033,6 +1033,16 @@ def _weixin_order(form: dict, images: dict) -> bytes:
         return compose_order(source.decode("utf-8"), result, images)
 
 
+class ErpDrawingExecutor:
+    def export_dxf(self, form):
+        key, source, _ = _cached_cad(CADRequest(**form))
+        return _cached_cad_download(key, source)[0]
+
+    def preview(self, form):
+        return _weixin_sheet(form)
+
+
+app.state.drawing_executor = ErpDrawingExecutor()
 app.state.render_weixin_sheet = _weixin_sheet
 app.state.render_weixin_side = _weixin_side
 app.state.render_weixin_order = _weixin_order

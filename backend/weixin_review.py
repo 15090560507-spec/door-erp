@@ -5,7 +5,6 @@ import time
 from fastapi import HTTPException
 from starlette.concurrency import run_in_threadpool
 
-import weixin_brain as brain
 import weixin_orders as orders
 import weixin_quote as pricing
 import weixin_tasks as tasks
@@ -73,6 +72,8 @@ def quote_checks(form, prior, suspended):
 
 
 async def run(db, binding, body, plan, app, review_order, source, check_user):
+    import weixin_brain as brain
+
     with db() as con:
         brain.stale(con, binding)
         picks, items = subjects(con, binding, plan)

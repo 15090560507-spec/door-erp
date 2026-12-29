@@ -6,7 +6,6 @@ import os
 import re
 import secrets
 import time
-from typing import Literal
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -14,7 +13,8 @@ from starlette.concurrency import run_in_threadpool
 
 import door_intake
 import weixin_agent as agent
-import weixin_effect
+from erp_agent import ToolError
+from weixin_tools import Workbench, SelectionNeeded
 import weixin_orders
 import weixin_workspace as workspace
 import weixin_work as work
@@ -24,7 +24,7 @@ from door_intake import FIELDS, InvalidDecision
 
 logger = logging.getLogger(__name__)
 MODEL_TIMEOUT = 45
-MAX_READS = 4
+MAX_READS = 10
 DECISION_BUDGET = 88  # Leave time for ERP execution before the bridge's 119s deadline.
 
 
@@ -47,8 +47,20 @@ agent.unfinished 是本微信近7天未完成报价的数量和本单进度。�
 或单独 previous:true 表示刚切走的订单，不是上一张图。没有说换单时，按当前任务理解省略主语的后续要求。
 agent.lastTasks 是本微信上次查询条件和可选个数，和当前单独立。指明列表序号时单独用 target.pick（从1开始），
 直接搭配用户要求的工具。区分报价行、尺寸、列表序号。不确定指哪一单就追问，不自行从候选中选人。
-按需只读：{"inspect":[{"kind":"order","keys":["dw","dh"]}]}。每项可带 target；kind 可选 order(所需参数键)、
-quote(本微信报价行)、render(出图记录)、assets(素材名，q 是本条原话中的检索词，无 target)。每轮最多3项。
+根据目的选择工具，不要求用户给口令。按需查询或试做：{"inspect":[{"kind":"order","keys":["dw","dh"]}]}。
+agent.tools 给出本轮可用的只读与试做能力；每轮最多4项。先查事实，再基于返回值决定下一步。不要自行虚构结果。
+涉及前提时，用 audit 或其他查询核实是否满足，再决定后续，不因核对而新增任务。多个方案可并行检查，依赖前一步的另起一轮。
+继续之前交付的 CAD 副本时先查 recent_cad，并用其返回的 ref 接着试做。找不到所指版本就追问，不能静默换回原单。
+只取 CAD 源文件用 {"tool":{"name":"dxf"}}，可带 target、changes；普通线稿图片仍用 sheet。DXF不是DWG。
+临时设计变化用 changes 对象，键为图纸参数：dw/dh门框宽高，light_w/light_h见光宽高，trim_front_in/trim_back_in
+外内套宽，lock_core_height 锁芯高度，mshd 门扇厚度，ys 颜色，zmks/fmks 正反款式等。值直接取原话，
+尺寸统一换算为整数毫米，相对调整用 {"add":有符号毫米数}。只能调整已有参数，不支持任意图元、电脑操作、脚本或新造型时如实说明。
+比较或连续试做方案：draft/estimate 先传 target 指定订单，后续可传本轮 ref 继承相应副本，两者不能混用。
+各次 changes 只在副本生效，不授权修改原单。estimate 按图纸和 ERP 配件重新试算，不复用旧报价，单价必须是本轮明示。
+estimate 参数 unitPrice 为数字，evidence 只摘取本轮单价及每平单位的原话，不能带入尺寸、其他项目或其他客户的金额。
+试算和版本交付用 {"tool":{"name":"deliver","outputs":[{"ref":"版本号","format":"dxf"}]}}，
+format 可为 dxf、estimate(需已试算)、summary。只能用实际返回的 ref。试算不保存不收费，不用聊天代替交付。
+真实报价及修改已存报价用 price/quote_edit。不能把临时方案当成原单修改，不确定要试做还是改原单时只追问差异。
 结果见 agent.observations；按 readsRemaining 控制查询，不重复查。error 是校验反馈，应纠正决策而非执行部分要求。
 工具：{"tool":{"name":"操作名"}}，只在 tool 内添加对应参数，无需空字段。不能确认、付费、保存报价或直接改生产单。
 target 必须是对象，不是客户名字符串。参数与 name 同层，不要包 arguments，不输出解释或空值。
@@ -98,8 +110,8 @@ target 必须是对象，不是客户名字符串。参数与 name 同层，不�
 不得扩展范围，尤其不要用空查询代替指定客户。审核自动检查图纸参数和可用的本微信报价。
 仅当用户还要求合格单出线稿或报价，才按所需结果加 prepare 数组，可选 sheet、price。每项独立待确认。
 报价单价只用本轮明确的统一门体每平金额 unitPrice，没给则省略，不自行套用历史价格。仅核对不传 prepare。
-多件独立事务返回 {"steps":[{"text":"原话片段","tool":{"name":"操作名"}}]}，2至6段按原序完整覆盖本轮，不改写，
-不同客户各自明确 target。只用 tasks/open/lookup/price/quote_items/quote_edit/quote_info/sheet/render/edit。不得丢弃否定条件。
+多件独立事务返回 {"steps":[{"text":"原话片段","tool":{"name":"操作名"}}]}，2至12段按原序完整覆盖本轮，不改写，
+不同客户各自明确 target。只用 tasks/open/lookup/price/quote_items/quote_edit/quote_info/sheet/dxf/render/edit。不得丢弃否定条件。
 每步的 text 和 tool 同层，target 在该步的 tool 内。示例：
 {"steps":[{"text":"甲厂出线稿","tool":{"name":"sheet","target":{"customer":"甲厂"}}},{"text":"乙厂核对","tool":{"name":"open","target":{"customer":"乙厂"}}}]}
 """
@@ -265,14 +277,6 @@ def history(con, generation, scope):
     return [dict(row) for row in reversed(rows)]
 
 
-class Read(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid")
-    kind: Literal["order", "quote", "render", "assets"]
-    target: agent.Reference = Field(default_factory=agent.Reference)
-    keys: list[str] = Field(default_factory=list, max_length=8)
-    q: str = Field(default="", max_length=40)
-
-
 class Step(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     text: str = Field(min_length=1, max_length=2500)
@@ -288,52 +292,6 @@ def stale(con, binding):
 
 TARGET_FEEDBACK = ("订单定位依据不符。继续当前单时省略 target，不要复述历史的客户、门型和日期。"
                    "换单时仅填本轮原话中的 target.customer 简称、门型或日期，不能自行补全。")
-
-
-def observe(db, binding, text, reads):
-    results = []
-    uid, generation = binding["uid"], binding["generation"]
-    with db() as con:
-        stale(con, binding)
-        for call in reads:
-            item = {"request": call.model_dump(exclude_defaults=True)}
-            results.append(item)
-            if call.kind == "assets":
-                if not call.q.strip() or call.q not in text or call.target != agent.Reference() or call.keys:
-                    raise ValueError
-                assets = weixin_effect.render_db.list_assets(q=call.q, limit=5)
-                item["matches"] = [[snippet(a["name"])[:60], snippet(a["category"])[:24]] for a in assets]
-                continue
-            if call.q or (call.keys and call.kind != "order") or any(k not in FIELDS for k in call.keys):
-                raise InvalidDecision("查询订单时只传可查字段的键名，报价和图像记录无需 keys 或 q。")
-            # A normal open plan checks literal evidence, ambiguity and this binding's visibility.
-            active = con.execute("SELECT * FROM drafts WHERE uid=? AND generation=? AND active=1",
-                                 (uid, generation)).fetchone()
-            ref = agent.contextual_reference(call.target, text, active)
-            request = {"fields": [], "questions": [], "tool": {"name": "open", "target": ref.model_dump()}}
-            if ref.customer not in text or ref.door not in text or ref.day not in text:
-                raise InvalidDecision(TARGET_FEEDBACK)
-            plan = agent.plan(con, uid, generation, text if not ref.customer else
-                              " ".join((ref.customer, ref.door, ref.day)), request, FIELDS)
-            if plan.report and len(reads) == 1:
-                return plan
-            if not plan.row:
-                item["error"] = "未唯一定位，请核对客户或门型"
-                continue
-            row = plan.row
-            if call.kind == "order":
-                values = agent.fields(row)
-                keys = call.keys or ("door_type", "dw", "dh")
-                item["values"] = {k: str(values[k])[:100] for k in keys if k in values}
-            elif call.kind == "quote":
-                previous = weixin_quote.previous_for(con, row, json.loads(row["content"]))
-                previous = weixin_quote.editable_for(con, row, previous)
-                context = weixin_quote.context(previous) if previous else None
-                item["rows"] = context["rows"][:12] if context else []
-            else:
-                state = con.execute("SELECT * FROM effects WHERE draft_id=?", (row["id"],)).fetchone()
-                item["previousMode"] = state["display"] if any(weixin_effect.task_ids(state).values()) else None
-    return results
 
 
 def source_fragment(tail, fragment):
@@ -355,7 +313,7 @@ def parts(text, raw):
     if isinstance(raw, list):
         raw = [adapt_call(item, text) for item in raw]
     steps = TypeAdapter(list[Step]).validate_python(raw)
-    if not 2 <= len(steps) <= 6:
+    if not 2 <= len(steps) <= 12:
         raise ValueError
     tail = text.strip()
     for step in steps:
@@ -363,7 +321,7 @@ def parts(text, raw):
         step.text = fragment
         tool = step.tool
         if (tool.name not in {"tasks", "open", "lookup", "price", "quote_items", "quote_edit", "quote_info",
-                              "sheet", "edit", *agent.RENDER_TOOLS} or tool.colorSample or tool.referenceParts
+                              "sheet", "dxf", "edit", *agent.RENDER_TOOLS} or tool.colorSample or tool.referenceParts
                 or not fragment or tool.target.customer not in fragment
                 or bool(step.lookup) != (tool.name == "lookup") or any(k not in FIELDS for k in step.lookup)):
             raise ValueError
@@ -630,17 +588,20 @@ def model_context(turns, observations, access, has_quote=False, index=0, awaitin
 
 
 async def decide(db, binding, body, turns, ask, *, has_quote=False, render=None, access="none",
-                 require_target=False, awaiting="", quote_context=None, last_tasks=None, unfinished=None):
-    observations, seen = [], set()
+                 require_target=False, awaiting="", quote_context=None, last_tasks=None, unfinished=None, services=None):
+    observations = []
     repaired = entry = retry_batch = False
     rejected_quote = None
     batch_guard = None
     prior = turns[-1]["question"] if turns and awaiting == "quoteDetail" else ""
     deadline = time.monotonic() + DECISION_BUDGET
+    session = Workbench(deadline, db, binding, body.text, require_target, stale, snippet, services)
     for index in range(MAX_READS + 2):
         stage = "model"
         try:
             context = model_context(turns, observations, access, has_quote, index, awaiting)
+            context["tools"] = session.catalog()
+            context["readsRemaining"] = min(context["readsRemaining"], session.remaining)
             context["quoted"] = body.quoted
             if last_tasks:
                 context["lastTasks"] = last_tasks
@@ -688,6 +649,11 @@ async def decide(db, binding, body, turns, ask, *, has_quote=False, render=None,
                         continue
                 return {"steps": steps}
             if "inspect" not in result:
+                if isinstance(result.get("tool"), dict) and result["tool"].get("name") == "deliver":
+                    if any(result.get(k) for k in ("fields","questions","drawing","lookup","orderIntent")):
+                        raise InvalidDecision("交付版本不能同时操作订单。")
+                    tool = agent.Tool.model_validate(result["tool"])
+                    return {"outputs": session.outputs(tool)}
                 checked = await run_in_threadpool(check_decision, db, binding, body.text, result, render,
                                                   access, require_target, quote_context, prior)
                 if rejected_quote:
@@ -709,25 +675,19 @@ async def decide(db, binding, body, turns, ask, *, has_quote=False, render=None,
                 if repaired and (checked.get("fields") or (checked.get("_plan") and checked["_plan"].change)):
                     raise InvalidDecision("不能把未完成的工具请求写入原单")
                 return checked
-            try:
-                reads = TypeAdapter(list[Read]).validate_python(result["inspect"])
-            except ValueError:
-                raise InvalidDecision("inspect 需要查询数组，kind 为 order、quote、render 或 assets。") from None
-            if require_target and any(call.kind != "assets" and not call.target.customer.strip() for call in reads):
-                raise InvalidDecision("跨客户查询必须将原文客户称呼写入每项查询的 target.customer，不要读取上一单。")
-            if index >= MAX_READS or not 1 <= len(reads) <= 3:
+            if index >= MAX_READS:
                 raise ValueError
-            for call in reads:
-                key = call.model_dump_json()
-                if key in seen:
-                    raise ValueError
-                seen.add(key)
-            found = await run_in_threadpool(observe, db, binding, body.text, reads)
-            if isinstance(found, agent.Plan):
-                return {"fields": [], "questions": [], "_plan": found}
-            if any("error" in item for item in found):
-                return clarify("没能唯一定位这次所指的订单。能补充客户全名、门型或 ERP 任务编号吗？")
+            found = await run_in_threadpool(session.execute, result["inspect"])
             observations.extend(found)
+            logger.info("weixin.agent stage=inspect round=%d tools=%s", index+1,
+                        ",".join(item["request"]["kind"] for item in found))
+        except SelectionNeeded as exc:
+            return {"fields": [], "questions": [], "tool": {"name": "open"}, "_plan": exc.plan}
+        except ToolError as exc:
+            if repaired or index >= MAX_READS:
+                return clarify(f"这次没能完成核对，未执行操作。{exc}")
+            repaired = True
+            observations.append({"error": str(exc)})
         except InvalidDecision as exc:
             logger.warning("weixin.agent stage=decision invalid round=%d reason=%s", index+1, exc.detail)
             if rejected_quote:

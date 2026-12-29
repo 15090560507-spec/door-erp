@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 import subprocess
+import time
 from functools import partial
 
 from fastapi import HTTPException
@@ -13,6 +14,7 @@ import weixin_brain as brain
 import weixin_intake as intake
 import weixin_materials as materials
 import weixin_quote as pricing
+from weixin_tools import DesignSession, Order, ToolError
 from ai_routing import weixin_config, weixin_options
 from door_intake import Intake, InvalidDecision, ai_config_db
 
@@ -227,6 +229,57 @@ async def scenarios(extended=False):
     return passed
 
 
+async def workbench_probe(report=print):
+    """Closed fixture: no database, stock catalog, renderer, approvals or message transport."""
+    fields = dict(dhdw="虚构测试客户", product_name="不锈钢镀铜门", sl="1", door_type="对开门",
+                  dw=1800, dh=2400, sel_kx="右开", sel_nk="外开", has_outer=False, mshd=90,
+                  ys="2号色", zmks="平板", fmks="平板", zmls="标配", fmls="标配",
+                  st_val="霸王锁体", sel_hys="三维可调合页", fingerprint_lock="无")
+    text = ("这樘照旧和加宽100毫米的两种都按每平1500分别试算给我。"
+            "加宽多花不超过400的话只要加宽版的CAD源文件，否则只要原版源文件。别改原单，别存报价。")
+    draft = intake.empty_draft()
+    draft.update(fields=[{"key": k, "value": v} for k, v in fields.items()])
+    try:
+        base = intake.cad.from_order({"id":"synthetic", "content":json.dumps(draft)}, intake.review_order)
+
+        def current(target):
+            if target != agent.Reference():
+                raise ToolError("只有当前虚构订单。")
+            return base
+
+        deadline = time.monotonic() + brain.DECISION_BUDGET
+        session = DesignSession(deadline)
+        session.register("order", Order, "按 target 读订单，keys 为必需的字段键数组",
+                         lambda args: {"values": {k: current(args.target).form.get(k) for k in
+                                      (args.keys or ["door_type", "dw", "dh"]) if k in fields}})
+        session.enable_design(text, current, intake.review,
+                              lambda form, rate: pricing.preview(None, form, "", rate, simulation=True, accessories=[]))
+        observations = []
+        for i in range(6):
+            context = brain.model_context([], observations, "draft", index=i)
+            context.update(tools=session.catalog(), readsRemaining=5-i)
+            result = await asyncio.wait_for(intake.understand(Intake(text=text), draft, agent=context),
+                                            min(brain.MODEL_TIMEOUT, deadline-time.monotonic()))
+            if "inspect" in result:
+                observations.extend(session.execute(result["inspect"]))
+                continue
+            if result.get("tool", {}).get("name") != "deliver" or result.get("fields") or result.get("questions"):
+                break
+            outputs = session.outputs(agent.Tool.model_validate(result["tool"]))
+            if any(v.form["dh"] != 2400 or set(v.changes()) - {"dw"} for v, _ in outputs):
+                break
+            selected = sorted((kind, v.form["dw"]) for v, kind in outputs)
+            if selected == [("dxf", 1900), ("estimate", 1800), ("estimate", 1900)]:
+                report(f"多步试算通过：{i+1} 轮模型决策，两版差额 360 元，选择加宽版 DXF。未实际出图或保存。")
+                return True
+            break
+    except (HTTPException, OSError, ValueError, InvalidDecision, asyncio.TimeoutError):
+        report("多步试算未完成：请检查模型连通性、工具参数或接单规则构建。")
+        return False
+    report("多步试算未通过：未交付两份试算和指定的唯一版本。未执行实际业务。")
+    return False
+
+
 def case_ids(value):
     result = {}
     for part in value.split(","):
@@ -244,6 +297,7 @@ if __name__ == "__main__":
     probes.add_argument("--scenarios", action="store_true", help="用虚构对话检查三类决策，可能产生三次文本费用")
     probes.add_argument("--extended", action="store_true", help="九组虚构业务，含报价编辑校验，可能产生九次文本费用")
     probes.add_argument("--workflow", action="store_true", help="五组虚构续办和审单决策，不执行业务，可能产生五次文本费用")
+    probes.add_argument("--workbench", action="store_true", help="虚构订单多轮试算与选图，最多六次文本调用，不保存、不出图")
     probes.add_argument("--evaluate", type=int, metavar="N", help="抽测 N 条虚构对话，调用已配置模型，可能产生文本费用（最多200条）")
     probes.add_argument("--cases", type=case_ids, help="只测指定编号或范围，如 2,5,11-20，可能产生文本费用")
     parser.add_argument("--repair", action="store_true", help="对结构校验失败的测评最多再调用一次模型，单独统计首答和重答")
@@ -261,6 +315,8 @@ if __name__ == "__main__":
         ready = asyncio.run(probe())
     elif ready and args.workflow:
         ready = asyncio.run(workflow_scenarios())
+    elif ready and args.workbench:
+        ready = asyncio.run(workbench_probe())
     elif ready and (args.scenarios or args.extended):
         ready = asyncio.run(scenarios(extended=args.extended))
     elif ready and (args.evaluate or args.cases):

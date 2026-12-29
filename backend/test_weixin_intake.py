@@ -32,6 +32,7 @@ def setup(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "task_db", tasks)
     app = FastAPI()
     app.include_router(wx.router)
+    app.state.drawing_executor = main.app.state.drawing_executor
     app.state.sync_weixin_task = main._sync_weixin_task
     app.state.confirm_weixin_revision = main._confirm_weixin_revision
     app.state.validate_weixin_revision = main._validate_task_params
@@ -1796,6 +1797,206 @@ def web_drawing(setup, customer="台州林虹", width=1800):
     form = wx.review(fields, []).form
     form.update(dhdw=customer, dw=width, dh=2980, ddh="WX-081", gdmc="东区大门", customCadDetail="raw-only")
     return main.create_task(main.TaskCreateRequest(params=form, ref_text="私人备注不传微信"), setup[1])
+
+
+def cad_path(reply):
+    token = re.search(r"\?wx=dxf-([0-9a-f]{32})", reply)
+    assert token, reply
+    return PATH + "/cad/" + token[1]
+
+
+def test_workbench_editable_cad_and_owner_scope(preview, setup, monkeypatch):
+    import main
+    client, user, model, send = setup
+    task = web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "dxf", target={"customer":"林虹"}, changes={"dw":{"add":100}})
+    text = "我想自己改林虹的图，宽放大100，给我CAD源文件，先别写回"
+    reply = send("cad", text).json()["reply"]
+    path = cad_path(reply)
+    assert "1900" in reply and send("cad", text).json()["reply"] == reply
+    details = client.get(path + "/details").json()
+    assert details["size"] == "门框 1900 × 2980 mm" and "raw-only" not in str(details)
+    user["uid"] = "B"
+    assert client.get(path + "/dxf").status_code == 404
+    user["uid"] = "A"
+    result = client.get(path + "/dxf")
+    assert result.status_code == 200 and result.content.rstrip().endswith(b"EOF"), result.content[:150]
+    assert b"ENTITIES" in result.content and b"SECTION" in result.content
+    assert "no-store" in result.headers["cache-control"] and "attachment" in result.headers["content-disposition"]
+    from rendering.cad_sheet_jpg import render_dxf_sheet_jpg
+    monkeypatch.setattr(main, "render_dxf_sheet_jpg", lambda src: render_dxf_sheet_jpg(src, output_size=(1188, 840)))
+    preview_response = client.get(path + "/preview")
+    assert preview_response.status_code == 200, preview_response.content[:150]
+    with Image.open(io.BytesIO(preview_response.content)) as image:
+        assert image.format == "JPEG" and image.size == (1188, 840)
+        assert image.convert("L").getextrema()[0] < 160
+    assert main.task_db.get_task(task["id"])["params"] == task["params"]
+    main.task_db.update_task(task["id"], {"params":dict(task["params"], dw=2050)})
+    # Sync can retire the mirror (404) before the version check (409).
+    for kind in ("details", "preview", "dxf"):
+        assert client.get(path + "/" + kind).status_code in {404, 409}
+
+
+@pytest.mark.parametrize("change", ["expired", "deleted", "during_export"])
+def test_workbench_cad_rechecks_before_delivery(preview, setup, monkeypatch, change):
+    import main
+    client, _, model, send = setup
+    task = web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "dxf", target={"customer":"林虹"})
+    path = cad_path(send("export", "给林虹的 DXF").json()["reply"])
+    executor = client.app.state.drawing_executor = Mock()
+    executor.preview.return_value = b"jpeg"
+    assert client.get(path + "/preview").content == b"jpeg"
+    if change == "expired":
+        with wx.db() as con:
+            con.execute("UPDATE cad_links SET expires=0")
+    elif change == "deleted":
+        main.task_db.delete_task(task["id"])
+    else:
+        def export(form):
+            assert form["dw"] == 1800
+            main.task_db.delete_task(task["id"])
+            return b"stale drawing"
+        executor.export_dxf.side_effect = export
+    resp = client.get(path + "/dxf")
+    assert resp.status_code in {404, 409} and b"stale drawing" not in resp.content
+    assert executor.export_dxf.call_count == int(change == "during_export")
+
+
+def test_workbench_branch_try_price_and_deliver_selected_versions(preview, setup, quotes, monkeypatch):
+    client, _, model, send = setup
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    model.side_effect = [
+        decision(inspect=[{"kind":"order","keys":["dw","dh"]}]),
+        decision(inspect=[{"kind":"draft"}]),
+        decision(inspect=[{"kind":"draft","ref":"v1","changes":{"dw":{"add":100}}}]),
+        decision(inspect=[{"kind":"estimate","ref":"v1","unitPrice":1500,"evidence":"每平1500"}]),
+        decision(inspect=[{"kind":"estimate","ref":"v2","unitPrice":1500,"evidence":"每平1500"}]),
+        decision(tool={"name":"deliver","outputs":[{"ref":"v3","format":"estimate"},
+                                                    {"ref":"v4","format":"estimate"},{"ref":"v2","format":"dxf"}]}),
+    ]
+    reply = send("try", "原图跟加宽100的两种都按每平1500算下，宽的给我可编辑图，先别存").json()["reply"]
+    path = cad_path(reply)
+    assert "确认报价" not in reply and reply.count("方案试算") == 2
+    context = dialogue_context(model)["agent"]
+    assert "estimate" in context["tools"] and model.await_count == 6
+    assert [r["total"] for r in context["observations"][-2:]] == [6480, 6840]
+    assert "1900" in client.get(path + "/details").json()["size"]
+    with wx.db() as con:
+        original = json.loads(con.execute("SELECT content FROM drafts WHERE active=1").fetchone()[0])
+        assert wx.review_order(original).form["dw"] == 1800
+        assert not con.execute("SELECT * FROM agent_jobs").fetchall()
+    assert not quotes.get_all()
+    preview[1].assert_not_called()
+
+
+def test_workbench_audit_and_resume_cad_only_on_same_order(preview, setup, quotes, monkeypatch):
+    client, _, model, send = setup
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "dxf", changes={"dw":1950})
+    first = cad_path(send("first-version", "宽度做1950的CAD文件").json()["reply"])
+    model.side_effect = [
+        decision(inspect=[{"kind":"audit"}, {"kind":"recent_cad"}]),
+        decision(inspect=[{"kind":"draft","ref":"v1","changes":{"dh":{"add":-50}}}]),
+        decision(tool={"name":"deliver","outputs":[{"ref":"v2","format":"dxf"}]}),
+    ]
+    output = send("second-version", "先帮忙核对下，没问题就接着上一版CAD减高50").json()["reply"]
+    second = cad_path(output)
+    assert first != second and first.split("/")[-1] not in str(model.call_args)
+    assert client.get(first + "/details").json()["size"] == "门框 1950 × 2400 mm"
+    assert client.get(second + "/details").json()["size"] == "门框 1950 × 2350 mm"
+    observations = dialogue_context(model)["agent"]["observations"]
+    assert observations[0]["issues"] == [] and not observations[0]["hasQuote"]
+    assert len(observations[1]["versions"]) == 1
+    assert not quotes.get_all()
+
+
+@pytest.mark.parametrize("source,fragment,rate,ok", [
+    ("做两版，加宽100，每平1500", "每平1500", 1500, True),
+    ("两种都一千四百八一平", "一千四百八一平", 1480, True),
+    ("每平1500", "每平150", 150, False),
+    ("11500元一平", "1500元一平", 1500, False),
+    ("宽1800，算一下", "1800", 1800, False),
+    ("宽1800，算一下", "每平1800", 1800, False),
+])
+def test_workbench_price_evidence(source, fragment, rate, ok):
+    assert pricing.trial_rate(source, fragment, rate) is ok
+
+
+def test_workbench_dimensions_and_atomic_observations():
+    import time
+    from erp_agent import Session, ToolError
+    from weixin_tools import Subject
+    for expression in ("放大十公分", "多0.1米", "加 100 毫米", "多１０cm"):
+        assert list(wx.cad.dimensions_in(expression)) == [100]
+    assert not list(wx.cad.dimensions_in("2号色，100元，2套"))
+
+    session = Session(time.monotonic() + 5)
+    session.register("make", Subject, "", lambda _: {"ref":session.store("provisional")})
+    session.register("error", Subject, "", lambda _: session.get("missing"))
+    with pytest.raises(ToolError):
+        session.execute([{"kind":"make"}, {"kind":"error"}])
+    with pytest.raises(ToolError):
+        session.get("v1")
+    assert session.execute([{"kind":"make"}])[0]["ref"] == "v1"
+
+
+def test_workbench_batch_dxf_and_independent_quote(preview, setup, quotes, monkeypatch):
+    client, _, model, send = setup
+    web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    left, right = "林虹的图导成CAD", "张老板按1500每平报价"
+    model.return_value = decision(steps=[
+        {"text":left, "tool":{"name":"dxf","target":{"customer":"林虹"}}},
+        {"text":right, "tool":{"name":"price","unitPrice":1500,"target":{"customer":"张老板"}}},
+    ])
+    reply = send("export-pair", left + "，" + right).json()["reply"]
+    path = cad_path(reply)
+    assert client.get(path + "/details").json()["customer"] == "台州林虹"
+    assert "杭州张老板" in reply and "确认报价" in reply and not quotes.get_all()
+    with wx.db() as con:
+        assert "dxf-" not in str([tuple(r) for r in con.execute("SELECT * FROM agent_turns")])
+
+
+@pytest.mark.parametrize("bad", [
+    {"tool":{"name":"deliver","outputs":[{"ref":"v1","format":"dxf"}]}},
+    {"inspect":[{"kind":"draft","changes":{"dw":9900}}]},
+    {"inspect":[{"kind":"estimate","unitPrice":1800}]},
+    {"inspect":[{"kind":"draft","changes":{"dhdw":"林虹"}}]},
+    {"inspect":[{"kind":"draft","ref":"v1","target":{"customer":"林虹"}}]},
+    {"inspect":[{"kind":"shell","cmd":"open"}]},
+    {"tool":{"name":"dxf","changes":{"file":"abc"}}},
+])
+def test_workbench_cannot_forge_inputs_or_run_unregistered_tools(preview, setup, quotes, monkeypatch, bad):
+    _, _, model, send = setup
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.return_value = decision(**bad)
+    reply = send("unsafe", "宽1800，先给我看看").json()["reply"]
+    assert "?wx=dxf-" not in reply and not quotes.get_all()
+    with wx.db() as con:
+        assert not con.execute("SELECT * FROM cad_links").fetchall()
+    preview[1].assert_not_called()
+
+
+@pytest.mark.parametrize("chosen,passed", [("v2", True), ("v1", False)])
+def test_workbench_doctor_grades_delivered_version_without_live_access(setup, monkeypatch, chosen, passed):
+    import asyncio
+    import weixin_doctor as doctor
+    _, _, model, _ = setup
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    monkeypatch.setattr(wx, "db", Mock(side_effect=AssertionError("live data")))
+    monkeypatch.setattr(pricing.accessory_db, "get_all", Mock(side_effect=AssertionError("live catalog")))
+    model.side_effect = [
+        decision(inspect=[{"kind":"estimate","evidence":"每平1500","unitPrice":1500},
+                          {"kind":"estimate","evidence":"每平1500","unitPrice":1500,"changes":{"dw":{"add":100}}}]),
+        decision(tool={"name":"deliver","outputs":[{"ref":"v1","format":"estimate"},
+                                                    {"ref":"v2","format":"estimate"},{"ref":chosen,"format":"dxf"}]}),
+    ]
+    assert asyncio.run(doctor.workbench_probe()) == passed
+    assert [o["total"] for o in dialogue_context(model)["agent"]["observations"]] == [6480,6840]
 
 
 def test_doctor_retest_is_blind_and_separates_repairs(preview, monkeypatch, capsys):

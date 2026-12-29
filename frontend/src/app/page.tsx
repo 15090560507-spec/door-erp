@@ -1,19 +1,23 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/hooks/useAuth";
 import LoginForm from "@/components/LoginForm";
+import WeixinCadFile from "@/components/WeixinCadFile";
 
 export default function Home() {
   const { user, loading, setModule } = useAuth();
   const router = useRouter();
+  const [cadKey, setCadKey] = useState("");
 
   useEffect(() => {
     if (loading || !user) return;
     // Only accept known ERP destinations, never a caller-supplied redirect URL.
     const wx = new URLSearchParams(window.location.search).get("wx") || "";
-    if (wx === "render" || wx === "quote") {
+    if (/^dxf-[a-f0-9]{32}$/.test(wx)) {
+      setCadKey(wx.slice(4));
+    } else if (wx === "render" || wx === "quote") {
       setModule(wx === "render" ? "效果渲染" : "报价系统");
       router.replace(wx === "render" ? "/render" : "/quote");
     } else if (wx === "entry" || wx === "drafts" || /^[a-f0-9]{24}$/.test(wx)) {
@@ -24,7 +28,9 @@ export default function Home() {
     }
   }, [user, loading, router, setModule]);
 
-  if (loading) {
+  if (user && !loading && cadKey) return <WeixinCadFile key={user.uid + cadKey} id={cadKey} />;
+
+  if (loading || user) {
     return (
       <div style={{
         minHeight: "100vh", display: "flex", alignItems: "center",

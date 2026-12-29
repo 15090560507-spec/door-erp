@@ -95,12 +95,20 @@ class Reference(BaseModel):
     pick: int | None = Field(default=None, ge=1, le=workspace.PAGE)
 
 
+class Output(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    ref: str = Field(pattern=r"^v[1-9]\d?$")
+    format: Literal["dxf", "estimate", "summary"]
+
+
 class Tool(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    name: Literal["chat", "quote_and_render", "orders", "tasks", "open", "lookup", "compare", "quote_count", "quote_info", "quote_image", "unfinished", "resume", "review",
+    name: Literal["chat", "quote_and_render", "orders", "tasks", "open", "lookup", "compare", "quote_count", "quote_info", "quote_image", "unfinished", "resume", "review", "dxf", "deliver",
                   "price", "quote_edit", "quote_items", "sheet", "render", "effect", "front", "back", "both", "view", "edit", "resize", "revise", "darken", "lighten", "clarify"]
     target: Reference = Field(default_factory=Reference)
     query: workspace.Query | None = None
+    changes: dict[str, int | str | dict[str, int]] = Field(default_factory=dict, max_length=12)
+    outputs: list[Output] = Field(default_factory=list, max_length=12)
     prepare: list[Literal["sheet", "price"]] = Field(default_factory=list, max_length=2)
     other: Reference | None = None
     unitPrice: float | None = Field(default=None, gt=0, le=9999999.99, allow_inf_nan=False)
@@ -473,6 +481,15 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
     except ValidationError:
         return Plan(reply=UNCLEAR)
     name, target = tool.name, tool.target
+    if tool.outputs or (tool.changes and name != "dxf") or name == "deliver":
+        return Plan(reply=UNCLEAR)
+    if name == "dxf":
+        if (tool.model_dump(exclude_defaults=True).keys() - {"name", "target", "changes"}
+                or any(result.get(k) for k in ("fields", "questions", "drawing", "lookup", "orderIntent"))):
+            return Plan(reply=UNCLEAR)
+        single = {"tool": {"name": "open", "target": target.model_dump()}, "fields": [], "questions": []}
+        resolved = plan(con, uid, generation, text, single, labels, unresolved=unresolved)
+        return Plan(resolved.row, drawing="dxf") if resolved.row else resolved
     if tool.prepare and name != "review":
         return Plan(reply=UNCLEAR)
     if name == "review":

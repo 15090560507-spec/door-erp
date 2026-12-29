@@ -44,6 +44,7 @@ class Result:
     quote_id: int | None = None
     row_options: dict | None = None
     needs_rate: bool = False
+    total: int | None = None
 
 
 def init_log(con):
@@ -122,6 +123,15 @@ def rate_answer(text):
         except (ValueError, KeyError, IndexError):
             return None
     return rate if 0 < rate <= 9999999.99 else None
+
+
+def trial_rate(text, evidence, price):
+    """The supplied fragment may disambiguate a price, never crop a number or use a bare dimension."""
+    numbers = r"[\d.零〇一二两三四五六七八九十百千万点]"
+    if not evidence.strip() or not re.search(r"(?<!" + numbers + ")" + re.escape(evidence) + "(?!" + numbers + ")", text):
+        return False
+    unit = re.search(UNIT, unicodedata.normalize("NFKC", evidence).lower())
+    return bool(unit and (intent(evidence) == price or rate_answer(evidence) == price))
 
 
 def direct_price(text):
@@ -208,7 +218,7 @@ def preflight(previous, revision):
     return None
 
 
-def preview(app, form, task_id, price, previous=None):
+def preview(app, form, task_id, price, previous=None, *, simulation=False, accessories=None):
     update = {}
     quote = None
     revision = price if isinstance(price, Revision) and price.semantic else None
@@ -237,7 +247,9 @@ def preview(app, form, task_id, price, previous=None):
         "has_outer", "has_outer_portal", "has_outer_portal2", "has_outer_landscape"
     ))):
         metrics = app.weixin_trim_metrics(form)
-    request = {"form": form, "accessories": [] if quote or specified else accessory_db.get_all(),
+    if accessories is None:
+        accessories = [] if quote or specified else accessory_db.get_all()
+    request = {"form": form, "accessories": accessories,
                "metrics": metrics, "price": price, **update}
     raw = subprocess.run(["node", str(RULES)], input=json.dumps(request), capture_output=True,
                          encoding="utf8", check=True, timeout=10)
@@ -249,6 +261,7 @@ def preview(app, form, task_id, price, previous=None):
                         noticeText=quote["noticeText"] if quote else calculated["notice"], doorGroups=[group]).model_dump()
     calculated["revised"] = "edited" in update
     calculated["specified"] = specified
+    calculated["simulation"] = simulation
     if resuming:
         calculated["changes"] = ["续办上次未保存的明细，已重新核算，请重新核对后确认。"]
     if revision:
@@ -272,7 +285,8 @@ def preview(app, form, task_id, price, previous=None):
         if isinstance(previous, Resume):
             changes.insert(0, "接续上次未保存的明细，已重新核算。")
         calculated["changes"] = changes
-    return Result(format_preview(form, quote, calculated), {"payload": quote, "key": secrets.token_hex(16)})
+    offer = None if simulation else {"payload": quote, "key": secrets.token_hex(16)}
+    return Result(format_preview(form, quote, calculated), offer, total=calculated["total"])
 
 
 def audit_items(form, group, *, specified=False):
@@ -312,7 +326,7 @@ def format_preview(form, quote, calculated):
     door = next(row for row in group["items"] if row.get("pricingRole") == "mainDoor")
     product = " ".join(str(v) for v in (form.get("material"), form.get("product_name") or form.get("zzcl")) if v)
     lines = [
-        "【产品报价单 · 待确认】",
+        "【方案试算 · 不保存】" if calculated.get("simulation") else "【产品报价单 · 待确认】",
         f"客户名称：{quote['customerName']}",
         *calculated.get("changes", []),
         f"项目名称：{quote['projectName'] or '未填写'}",
@@ -356,6 +370,10 @@ def format_preview(form, quote, calculated):
         "",
         quote["noticeText"],
         *("提醒：" + warning for warning in audit_items(form, group, specified=calculated.get("specified", False))),
+    ])
+    if calculated.get("simulation"):
+        return "\n".join(lines)
+    lines.extend([
         "仅修改报价，原图纸和已保存报价不变。确认后另存新版。" if calculated.get("revised") else "仅计以上明细，尚未保存。",
         "需要调整时，直接说明要改的行号或项目和新数值。",
         "",
