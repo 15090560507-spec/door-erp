@@ -266,13 +266,13 @@ def test_ai_analysis_parses_openai_compatible_response():
         "baseUrl": "https://api.example.test/v1",
         "endpointPath": "/chat/completions",
         "apiKey": "sk-test",
-        "model": "kimi-k2.6",
+        "model": "selected-vision-model",
         "prompt": "Return JSON only.",
     }
 
     def fake_urlopen(req, timeout):
         payload = json.loads(req.data.decode("utf-8"))
-        globals()["check"]("AI request maps Kimi text model to vision model", payload["model"] == "moonshot-v1-8k-vision-preview", str(payload))
+        globals()["check"]("AI request preserves selected model", payload["model"] == "selected-vision-model", str(payload))
         globals()["check"]("AI request uses model-compatible temperature", payload["temperature"] == 1, str(payload))
         globals()["check"]("AI request limits output length", payload["max_tokens"] == 1200, str(payload))
         image_part = payload["messages"][1]["content"][1]["image_url"]["url"]

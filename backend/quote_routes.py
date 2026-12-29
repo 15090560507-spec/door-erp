@@ -31,11 +31,6 @@ from auth import ENTRY_ROLES, get_current_user, require_roles, require_business_
 
 quote_router = APIRouter()
 logger = logging.getLogger(__name__)
-AI_MODEL_ALIASES = {
-    "kimi-k2.5": "moonshot-v1-8k-vision-preview",
-    "kimi-k2.6": "moonshot-v1-8k-vision-preview",
-    "kimi-k2.65": "moonshot-v1-8k-vision-preview",
-}
 
 # 实例化管理器
 accessory_db = AccessoryDatabaseManager()
@@ -75,6 +70,7 @@ def valid_speech_url(url: str) -> bool:
 
 def _public_ai_config(config: dict) -> dict:
     public = with_vision(config)
+    public["hasWeixinKey"] = bool((public.pop("weixinKey", "") or "").strip())
     public["hasVisionKey"] = bool((public.pop("visionKey", "") or "").strip())
     api_key = (public.pop("apiKey", "") or "").strip()
     public["hasApiKey"] = bool(api_key)
@@ -91,7 +87,7 @@ def _extract_json_payload(text: str) -> dict:
     if not cleaned:
         raise HTTPException(
             status_code=502,
-            detail="AI 返回内容为空；请检查模型是否支持图片识别，建议使用 moonshot-v1-8k-vision-preview。",
+            detail="AI 返回内容为空，请检查「模型配置」中的图片理解模型和接口。",
         )
     fence_match = re.search(r"```(?:json)?\s*(.*?)```", cleaned, re.S | re.I)
     if fence_match:
@@ -161,8 +157,7 @@ def _normalize_analysis(data: dict) -> dict:
 
 
 def _normalize_ai_model(model: str) -> str:
-    normalized = (model or "").strip()
-    return AI_MODEL_ALIASES.get(normalized, normalized)
+    return (model or "").strip()
 
 
 def _prepare_ai_image(image_bytes: bytes, content_type: str) -> tuple[bytes, str]:
@@ -765,15 +760,32 @@ async def analyze_drawing(file: UploadFile = File(...), current_user: dict = Dep
 def update_ai_config(data: AiConfigUpdate, current_user: dict = Depends(require_business_admin)):
     """更新 AI 识别配置"""
     patch = data.model_dump(exclude_unset=True)
-    for field in ("visionBaseUrl", "speechUrl", "baseUrl"):
+    for field in ("visionBaseUrl", "speechUrl", "baseUrl", "weixinBaseUrl"):
         if patch.get(field) and not valid_speech_url(patch[field]):
             raise HTTPException(400, "请提供有效的 HTTPS 模型接口地址")
+    if patch.get("weixinRenderId"):
+        from weixin_effect import available_models
+        if not any(c["id"] == patch["weixinRenderId"] for c in available_models()):
+            raise HTTPException(400, "请选择已启用、已配置密钥且支持图生图的模型")
     config = ai_config_db.update(patch, prepare=prepare_update)
     return {"config": _public_ai_config(config)}
 
 
 @quote_router.post("/api/ai-config/test/{kind}")
-async def test_connection(kind: str, image_id: str = "", current_user: dict = Depends(require_business_admin)):
+async def test_connection(kind: str, image_id: str = "", scenario: int = 0,
+                          current_user: dict = Depends(require_business_admin)):
+    if kind == "weixin":
+        from weixin_doctor import probe, scenario_cases
+        messages = []
+        if not scenario:
+            await probe(report=messages.append)
+            return {"message": messages[0]}
+        cases = list(scenario_cases())
+        if not 1 <= scenario <= len(cases):
+            raise HTTPException(400, "无效的测试场景")
+        label, run = cases[scenario - 1]
+        passed = await run(report=messages.append, fail_fast=True)
+        return {"label": label, "passed": passed, "message": messages[0] if messages else ""}
     if kind == "image":
         from rendering.database import render_db
         config = render_db.get_model_config(image_id, include_secret=True)

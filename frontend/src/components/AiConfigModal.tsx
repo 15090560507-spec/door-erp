@@ -7,7 +7,7 @@ import type { AiConfig } from "@/lib/quoteTypes";
 import { createRenderModelConfig, discoverRenderModels, updateRenderModelConfig, type CatalogModel, type RenderModelConfig } from "@/lib/renderApi";
 
 export type ModelEditor =
-  | { kind: "chat" | "vision" | "speech"; config: AiConfig }
+  | { kind: "chat" | "vision" | "speech" | "weixin"; config: AiConfig }
   | { kind: "image"; config?: RenderModelConfig };
 
 interface Props {
@@ -20,7 +20,7 @@ interface Props {
 const field = "mt-1 block w-full rounded-md border border-zinc-300 px-3 py-2 text-sm font-normal text-zinc-900 focus:border-blue-600 focus:outline-blue-600";
 
 const asrUrl = "https://api.deepseek.com/v1/tools/asr";
-const deepSeek = (url?: string) => ["https://api.deepseek.com", "https://api.deepseek.com/v1"].includes(url?.replace(/\/+$/, "") || "");
+export const deepSeek = (url?: string) => ["https://api.deepseek.com", "https://api.deepseek.com/v1"].includes(url?.trim().replace(/\/+$/, "") || "");
 
 function KeyField({ saved, canCopy }: { saved?: boolean; canCopy?: boolean }) {
   const [copy, setCopy] = useState(false);
@@ -73,10 +73,14 @@ export default function AiConfigModal({ editor, onClose, onAiSaved, onImageSaved
   const path = endpoint.replace(/^\/v1\//, "/");
   const ai = editor.kind === "image" ? undefined : editor.config;
   const vision = editor.kind === "vision";
-  const [base, setBase] = useState(vision ? ai?.visionBaseUrl || "https://api.deepseek.com" : editor.config?.baseUrl || "");
+  const weixin = editor.kind === "weixin";
+  const [custom, setCustom] = useState(ai?.weixinMode === "custom");
+  const [base, setBase] = useState(weixin ? ai?.weixinBaseUrl || ai?.baseUrl || ""
+    : vision ? ai?.visionBaseUrl || "https://api.deepseek.com" : editor.config?.baseUrl || "");
+  const wxDeepSeek = deepSeek(custom ? base : ai?.baseUrl);
   const [asr, setAsr] = useState(!ai?.speechUrl || ai.speechUrl === asrUrl);
   const canCopy = ai?.hasApiKey && deepSeek(ai.baseUrl);
-  const title = editor.kind === "chat" ? "对话" : vision ? "图片理解" : editor.kind === "speech" ? "语音输入"
+  const title = weixin ? "微信助手" : editor.kind === "chat" ? "ERP 对话" : vision ? "图片理解" : editor.kind === "speech" ? "语音输入"
     : image ? "编辑生图模型" : "新增生图模型";
 
   useEffect(() => {
@@ -121,7 +125,12 @@ export default function AiConfigModal({ editor, onClose, onAiSaved, onImageSaved
         onImageSaved(saved);
       } else {
         const copy = data.has("copyKey");
-        const patch = editor.kind === "speech"
+        const patch: Partial<AiConfig> = weixin
+          ? { weixinMode: custom ? "custom" : "inherit",
+              weixinThinking: wxDeepSeek ? value("thinking") as AiConfig["weixinThinking"] : "auto",
+              ...(custom ? { weixinBaseUrl: baseUrl, weixinEndpointPath: value("endpointPath"),
+                weixinModel: model, weixinKey: apiKey, weixinUseChatKey: copy } : {}) }
+          : editor.kind === "speech"
           ? { speechUrl: baseUrl, speechKey: apiKey, speechModel: model, speechUseChatKey: copy }
           : vision ? { visionBaseUrl: baseUrl, visionKey: apiKey, visionModel: model,
               visionEndpointPath: value("endpointPath"), visionUseChatKey: copy, prompt: String(data.get("prompt") ?? "") }
@@ -151,7 +160,24 @@ export default function AiConfigModal({ editor, onClose, onAiSaved, onImageSaved
         </div>
         <div className="ui-dialog__body">
           <fieldset disabled={saving} className="grid min-w-0 gap-4 text-[13px] font-medium text-zinc-700">
-            {editor.kind === "speech" ? <>
+            {weixin ? <>
+              <label>对话服务<select className={field} value={custom ? "custom" : "inherit"}
+                onChange={e => setCustom(e.target.value === "custom")}>
+                <option value="inherit">跟随 ERP 对话 · {ai?.model || "未配置"}</option>
+                <option value="custom">独立配置</option>
+              </select></label>
+              {custom && <>
+                <label>Base URL<input type="url" required name="baseUrl" className={field} value={base} onChange={e => setBase(e.target.value)} /></label>
+                <label>接口路径<input name="endpointPath" className={field} defaultValue={ai?.weixinEndpointPath || ai?.endpointPath || "/chat/completions"} /></label>
+                <label>模型名<input name="model" required pattern=".*\S.*" className={field} defaultValue={ai?.weixinModel || ai?.model} /></label>
+                <KeyField saved={ai?.hasWeixinKey} canCopy={wxDeepSeek && canCopy} />
+              </>}
+              {wxDeepSeek && <label>思考模式<select name="thinking" className={field} defaultValue={ai?.weixinThinking || "auto"}>
+                <option value="auto">服务商默认</option>
+                <option value="enabled">开启</option>
+                <option value="disabled">关闭</option>
+              </select></label>}
+            </> : editor.kind === "speech" ? <>
               <label>语音服务<select className={field} value={asr ? "deepseek" : "custom"} onChange={e => setAsr(e.target.value === "deepseek")}>
                 <option value="deepseek">DeepSeek ASR · 每段最多 120 秒</option>
                 <option value="custom">兼容音频转写接口</option>

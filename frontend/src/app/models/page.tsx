@@ -1,9 +1,9 @@
 "use client";
 
-import { useEffect, useState, type ReactNode } from "react";
-import { ImageIcon, ScanLine, Plug, MessageSquareText, Mic, Pencil, Plus, RefreshCw } from "lucide-react";
-import AiConfigModal, { type ModelEditor } from "@/components/AiConfigModal";
-import { getAiConfig, testModelConnection } from "@/lib/quoteApi";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { ClipboardCheck, ImageIcon, ScanLine, Plug, MessageSquareText, MessagesSquare, Mic, Pencil, Plus, RefreshCw, Square } from "lucide-react";
+import AiConfigModal, { deepSeek, type ModelEditor } from "@/components/AiConfigModal";
+import { getAiConfig, testModelConnection, testWeixinScenario, updateAiConfig } from "@/lib/quoteApi";
 import type { AiConfig } from "@/lib/quoteTypes";
 import { listRenderModelConfigs, updateRenderModelConfig, type RenderModelConfig } from "@/lib/renderApi";
 
@@ -13,8 +13,43 @@ function ModelRow({ kind, imageId, name, address, ready, disabled, edit, childre
 }) {
   const [testing, setTesting] = useState(false);
   const [status, setStatus] = useState("");
+  const [checking, setChecking] = useState(false);
+  const controller = useRef<AbortController | null>(null);
+  useEffect(() => () => controller.current?.abort(), []);
+
+  async function checkScenarios() {
+    if (checking) {
+      controller.current?.abort();
+      return;
+    }
+    if (!window.confirm("用 9 组虚构业务测试当前微信模型，最多产生 9 次文本费用。不读取真实订单、不保存报价、不生图。继续吗？")) return;
+    const run = new AbortController();
+    controller.current = run;
+    setChecking(true);
+    const missed: string[] = [];
+    let completed = 0;
+    try {
+      for (let i = 1; i <= 9; i++) {
+        setStatus("场景自测 " + i + " / 9");
+        const result = await testWeixinScenario(i, run.signal);
+        if (!result.label || run.signal.aborted) throw new Error();
+        if (!result.passed) missed.push(result.label);
+        completed++;
+      }
+      setStatus("首轮决策通过 " + (completed - missed.length) + " / 9" +
+        (missed.length ? "，未通过或需查询：" + missed.join("、") : ""));
+    } catch (err) {
+      const reason = (err as { userMessage?: string }).userMessage || "自测中断，请检查连接";
+      setStatus((run.signal.aborted ? "自测已停止" : reason) + "，已完成 " + completed + " / 9");
+    } finally {
+      controller.current = null;
+      setChecking(false);
+    }
+  }
   async function test() {
-    if (testing || (kind !== "image" && !window.confirm("将发送一条测试请求，可能产生少量费用。继续吗？"))) return;
+    const notice = kind === "weixin" ? "用一条虚构订单测试微信助手，可能产生文本费用。不读取真实订单、不生图。继续吗？"
+      : "将发送一条测试请求，可能产生少量费用。继续吗？";
+    if (testing || (kind !== "image" && !window.confirm(notice))) return;
     setTesting(true);
     setStatus("");
     try {
@@ -38,9 +73,13 @@ function ModelRow({ kind, imageId, name, address, ready, disabled, edit, childre
           {disabled ? "已停用" : ready ? "已配置" : "待配置"}
         </span>
         {children}
-        <button type="button" disabled={!ready || testing || disabled} onClick={test}
+        {kind === "weixin" && <button type="button" disabled={!ready || testing} onClick={checkScenarios}
+          className="ui-button ui-button--secondary">
+          {checking ? <><Square size={14} />停止</> : <><ClipboardCheck size={14} />场景自测</>}
+        </button>}
+        <button type="button" disabled={!ready || testing || checking || disabled} onClick={test}
           className="ui-button ui-button--secondary"><Plug size={14} />{testing ? "检查中…" : kind === "image" ? "查模型" : "测试"}</button>
-        <button type="button" onClick={edit} className="ui-button ui-button--secondary"><Pencil size={14} />编辑</button>
+        <button type="button" disabled={checking || testing} onClick={edit} className="ui-button ui-button--secondary"><Pencil size={14} />编辑</button>
       </div>
       {status && <p role="status" className="w-full text-sm text-zinc-700">{status}</p>}
     </div>
@@ -88,9 +127,25 @@ export default function ModelsPage() {
     }
   }
 
-  // Match the ERP WeChat renderer: most recently updated image-editing connection.
-  const weixin = images.filter(c => c.enabled && c.hasApiKey && c.apiType !== "openai_images_generations" && c.capabilities?.imageToImage !== false)
-    .sort((a, b) => (b.updatedAt || b.createdAt || "").localeCompare(a.updatedAt || a.createdAt || ""))[0];
+  async function chooseRenderer(weixinRenderId: string) {
+    setChanging(true);
+    setError("");
+    try {
+      setAi(await updateAiConfig({ weixinRenderId }));
+    } catch {
+      setError("微信效果图模型保存失败，请检查模型是否可用。");
+    } finally {
+      setChanging(false);
+    }
+  }
+
+  const available = images.filter(c => c.enabled && c.hasApiKey && c.apiType !== "openai_images_generations" && c.capabilities?.imageToImage !== false)
+    .sort((a, b) => (b.updatedAt || b.createdAt || "").localeCompare(a.updatedAt || a.createdAt || ""));
+  const missing = ai?.weixinRenderId && !available.some(c => c.id === ai.weixinRenderId);
+  const custom = ai?.weixinMode === "custom";
+  const wxBase = custom ? ai?.weixinBaseUrl : ai?.baseUrl;
+  const wxModel = custom ? ai?.weixinModel : ai?.model;
+  const thinking = { auto: "服务商默认", enabled: "开启", disabled: "关闭" }[ai?.weixinThinking || "auto"];
 
   return (
     <div className="workspace-page">
@@ -106,10 +161,27 @@ export default function ModelsPage() {
         {error && <p role="alert" className="py-4 text-sm text-red-700">{error}</p>}
         {!loading && ai && <fieldset disabled={changing} className="min-w-0 border-0 p-0">
           <section className="pt-7">
-            <h2 className="flex items-center gap-2 font-semibold"><MessageSquareText size={18} className="text-blue-700" />对话</h2>
-            <p className="mt-1.5 text-[13px] text-zinc-600">渲染问答、网页开单、微信接单、转写文字整理</p>
+            <h2 className="flex items-center gap-2 font-semibold"><MessageSquareText size={18} className="text-blue-700" />ERP 对话</h2>
+            <p className="mt-1.5 text-[13px] text-zinc-600">渲染问答、网页开单、转写文字整理</p>
             <ModelRow kind="chat" key={ai.updatedAt} name={ai.model} address={ai.baseUrl} ready={Boolean(ai.hasApiKey && ai.model && ai.baseUrl)}
               edit={() => setEditor({ kind: "chat", config: ai })} />
+          </section>
+          <section className="pt-7">
+            <h2 className="flex items-center gap-2 font-semibold"><MessagesSquare size={18} className="text-blue-700" />微信助手</h2>
+            <p className="mt-1.5 text-[13px] text-zinc-600">接单、查单、线稿、效果图与报价对话</p>
+            <ModelRow kind="weixin" key={ai.updatedAt} name={wxModel}
+              address={[custom ? "独立配置" : "跟随 ERP 对话", wxBase, deepSeek(wxBase) && "思考模式：" + thinking].filter(Boolean).join(" · ")}
+              ready={Boolean(wxBase && wxModel && (custom ? ai.hasWeixinKey : ai.hasApiKey))}
+              edit={() => setEditor({ kind: "weixin", config: ai })} />
+            <label className="flex flex-wrap items-center gap-3 border-b border-zinc-200 py-3 text-sm font-medium">微信效果图
+              <select className="min-w-0 max-w-full rounded-md border border-zinc-300 bg-white px-2 py-2 text-sm font-normal"
+                value={ai.weixinRenderId || ""} onChange={e => chooseRenderer(e.target.value)}>
+                <option value="">自动 · {available[0]?.name || "无可用模型"}</option>
+                {missing && <option disabled value={ai.weixinRenderId}>已选模型不可用</option>}
+                {available.map(c => <option key={c.id} value={c.id}>{c.name} · {c.model}</option>)}
+              </select>
+              {missing && <span className="text-xs text-red-700">请重新选择，微信生图已暂停</span>}
+            </label>
           </section>
           <section className="pt-7">
             <h2 className="flex items-center gap-2 font-semibold"><ScanLine size={18} className="text-blue-700" />图片理解</h2>
@@ -129,7 +201,6 @@ export default function ModelsPage() {
               <h2 className="flex items-center gap-2 font-semibold"><ImageIcon size={18} className="text-blue-700" />图片生成</h2>
               <button className="ui-button ui-button--primary" onClick={() => setEditor({ kind: "image" })}><Plus size={16} />新增生图模型</button>
             </div>
-            <p className="mt-1.5 break-all text-[13px] text-zinc-600">效果渲染 · 微信效果图：{weixin?.name || "无可用图生图模型"}</p>
             {!images.length && <p className="border-b border-zinc-200 py-4 text-sm text-zinc-500">暂无生图模型</p>}
             {images.map(image => (
               <ModelRow kind="image" imageId={image.id} key={image.id + (image.updatedAt || "")} name={image.name}

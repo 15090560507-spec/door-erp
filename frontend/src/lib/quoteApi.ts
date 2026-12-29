@@ -121,9 +121,15 @@ export async function getQuoteTrimMetrics(params: DoorFormData): Promise<QuoteTr
 
 export async function testModelConnection(kind: string, imageId?: string) {
   const { data } = await api.post<{ message: string }>("/ai-config/test/" + kind, null, {
-    params: { image_id: imageId }, timeout: 35000,
+    params: { image_id: imageId }, timeout: kind === "weixin" ? 55000 : 35000,
   });
   return data.message;
+}
+
+export async function testWeixinScenario(scenario: number, signal: AbortSignal) {
+  const { data } = await api.post<{ label: string; passed: boolean; message: string }>("/ai-config/test/weixin",
+    null, { params: { scenario }, timeout: 55000, signal });
+  return data;
 }
 
 export async function getAiConfig(): Promise<AiConfig> {

@@ -13,6 +13,25 @@ ASR_URL = "https://api.deepseek.com/v1/tools/asr"
 DEEPSEEK_BASES = {"https://api.deepseek.com", "https://api.deepseek.com/v1"}
 VISION = {"visionModel": "model", "visionBaseUrl": "baseUrl",
           "visionEndpointPath": "endpointPath", "visionKey": "apiKey"}
+WEIXIN = {"weixinModel": "model", "weixinBaseUrl": "baseUrl",
+          "weixinEndpointPath": "endpointPath", "weixinKey": "apiKey"}
+
+
+def weixin_config(config):
+    """Pick one complete connection. Never borrow a key or silently fall back across providers."""
+    if config.get("weixinMode") == "custom":
+        cfg = {dest: config.get(src, "") for src, dest in WEIXIN.items()}
+    else:
+        cfg = {dest: config.get(dest, "") for dest in WEIXIN.values()}
+    cfg["weixinThinking"] = config.get("weixinThinking", "auto")
+    return cfg
+
+
+def weixin_options(config):
+    mode = config.get("weixinThinking")
+    if config.get("baseUrl", "").strip().rstrip("/") in DEEPSEEK_BASES and mode in ("enabled", "disabled"):
+        return {"thinking": {"type": mode}}
+    return {}
 
 
 def with_vision(config):
@@ -34,14 +53,14 @@ def prepare_update(old, patch):
     legacy = "visionModel" not in old
     old = with_vision(old)
     patch = {k: v.strip() if isinstance(v, str) and k != "prompt" else v for k, v in patch.items()}
-    for secret in ("apiKey", "visionKey", "speechKey"):
+    for secret in ("apiKey", "visionKey", "speechKey", "weixinKey"):
         if not patch.get(secret):
             patch.pop(secret, None)
     merged = {**old, **patch}
     if old.get("apiKey") and "baseUrl" in patch and not patch.get("apiKey"):
         if urlsplit(old.get("baseUrl", "")).netloc != urlsplit(patch["baseUrl"]).netloc:
             raise HTTPException(400, "更换对话服务时，请同时填写对应的密钥")
-    for kind, url_key in (("vision", "visionBaseUrl"), ("speech", "speechUrl")):
+    for kind, url_key in (("vision", "visionBaseUrl"), ("speech", "speechUrl"), ("weixin", "weixinBaseUrl")):
         secret = kind + "Key"
         url = merged.get(url_key, "")
         if patch.pop(kind + "UseChatKey", False):
@@ -51,6 +70,10 @@ def prepare_update(old, patch):
             patch[secret] = merged["apiKey"]
         elif old.get(secret) and url != old.get(url_key, "") and secret not in patch:
             raise HTTPException(400, "更换服务地址时，请同时填写对应的密钥")
+    if merged.get("weixinMode") == "custom" and ("weixinMode" in patch or WEIXIN.keys() & patch.keys()):
+        cfg = weixin_config({**old, **patch})
+        if not all(cfg[k] for k in ("baseUrl", "model", "apiKey")):
+            raise HTTPException(400, "请完整填写微信助手的服务地址、模型名和密钥")
     if merged.get("visionModel", "").lower() == "deepseek-v4-pro" and any(k in patch for k in VISION):
         raise HTTPException(400, "DeepSeek V4 Pro 不支持图片理解，请使用 deepseek-flash")
     if "speechModel" in patch and patch["speechModel"].lower() in {"deepseek-v4-pro", "deepseek-flash"}:

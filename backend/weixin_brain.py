@@ -17,9 +17,12 @@ import weixin_agent as agent
 import weixin_effect
 import weixin_orders
 import weixin_quote
+from ai_routing import weixin_config
 from door_intake import FIELDS, InvalidDecision
 
 logger = logging.getLogger(__name__)
+MODEL_TIMEOUT = 45
+DECISION_BUDGET = 88  # Leave time for ERP execution before the bridge's 119s deadline.
 
 
 PROMPT = """
@@ -78,7 +81,8 @@ async def converse(text, context):
             messages.extend([{"role":"user", "content":pair["question"]},
                              {"role":"assistant", "content":pair["answer"]}])
     messages.append({"role":"user", "content":json.dumps({"text": text, "context": current}, ensure_ascii=False)})
-    value = await door_intake._complete(door_intake.ai_config_db.get(), messages, "对话", structured=True, weixin=True)
+    value = await door_intake._complete(weixin_config(door_intake.ai_config_db.get()), messages, "对话",
+                                        structured=True, weixin=True)
     return door_intake.review_result(value, text, weixin=True)
 
 
@@ -413,6 +417,7 @@ async def decide(db, binding, body, turns, ask, *, has_quote=False, render=None,
     repaired = entry = retry_batch = False
     rejected_quote = None
     prior = turns[-1]["question"] if turns and awaiting == "quoteDetail" else ""
+    deadline = time.monotonic() + DECISION_BUDGET
     for index in range(3):
         stage = "model"
         try:
@@ -420,7 +425,10 @@ async def decide(db, binding, body, turns, ask, *, has_quote=False, render=None,
             context["quoted"] = body.quoted
             if entry:
                 context["phase"] = "intake"
-            result = await asyncio.wait_for(ask(context), timeout=18)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            result = await asyncio.wait_for(ask(context), timeout=min(MODEL_TIMEOUT, remaining))
             stage = "tools"
             if rejected_quote and not (isinstance(result.get("tool"), dict)
                                        and result["tool"].get("name") in {"quote_edit", "clarify"}):

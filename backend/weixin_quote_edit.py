@@ -236,8 +236,9 @@ def unit(value):
     return "m2" if compact(value) in ("平", "平方", "平米", "平方米", "m2") else value
 
 
-def numeric_evidence(revision):
+def numeric_evidence(revision, units=()):
     """Separate identifiers and operation counts from billable values, preserving multiplicity."""
+    classifiers = "|".join([UNIT, *(re.escape(u) for u in units if u)])
     raw = unicodedata.normalize("NFKC", revision.text).lower()
     # A space between two amounts must not create a new number.
     raw = re.sub(r"(?<=\d)\s+(?=\d)", ",", raw)
@@ -255,7 +256,8 @@ def numeric_evidence(revision):
     def spoken(match):
         value = match[0]
         # The trailing classifier in a spoken rate is not part of the amount.
-        if re.search(r"[百千万][一二两三四五六七八九]一$", value) and re.match(UNIT, raw[match.end():]):
+        if (re.search(r"[百千万][一二两三四五六七八九]?一$", value)
+                and re.match(classifiers, raw[match.end():])):
             value = value[:-1]
         try:
             return " " + str(cn2an(value, "normal")) + " "
@@ -272,7 +274,7 @@ def numeric_evidence(revision):
     additions = sum(e.op == "add" for e in revision.edits)
     # Never compact the sentence again: adjacent numerals can belong to different roles.
     evidence = re.sub(r"m2(?!\d)", " ", raw)
-    for token in re.finditer(rf"{NUM}|[一二两三四五六七八九](?={UNIT})", evidence):
+    for token in re.finditer(rf"{NUM}|[一二两三四五六七八九](?={classifiers})", evidence):
         suffix = evidence[token.end():].lstrip()
         if not token[0].isdigit() and "." not in token[0]:
             n = int(normalize_count(token))
@@ -290,13 +292,17 @@ def numeric_evidence(revision):
     return values
 
 
-def check(revision):
+def check(revision, rows=()):
     s = compact(revision.text)
     if not revision.edits or len(revision.edits) > 12 or len(s) > 600:
         raise NeedDetail("请说明要改哪一项和改后的值。")
     if not revision.semantic and BAD.search(s):
         raise NeedDetail("请说明要改哪一项和改后的值。")
-    numbers = numeric_evidence(revision)
+    # The quote is authoritative for existing billing units. New units must also occur in the message.
+    units = {row.get("unit") for row in rows if row.get("unit")}
+    units.update(e.unit for e in revision.edits if e.op == "add" and e.unit in s
+                 and re.fullmatch(r"[\u4e00-\u9fff]{1,4}", e.unit))
+    numbers = numeric_evidence(revision, units)
     words = s + "\n" + compact(revision.prior)
     if revision.semantic and re.search(r"(?:不要|不用|别|先不|暂不)(?:再)?(?:删|加|去掉|拿掉)|负\d", s):
         raise NeedDetail("涉及不执行的要求，请核对哪些项目保持原样。")
@@ -312,8 +318,7 @@ def check(revision):
         if op == "add" and change.label and change.price is None:
             raise NeedDetail(f"“{change.label}”的单价是多少？")
         required = allowed - ({"quantity", "unit"} if op == "add" else {"price", "quantity", "unit"} if op == "set" else set())
-        custom_unit = (revision.semantic and op == "add" and change.unit in s
-                       and re.fullmatch(r"[\u4e00-\u9fff]{1,4}", change.unit))
+        custom_unit = revision.semantic and change.unit in units and change.unit in s
         if (not required <= args <= allowed or (op == "set" and not args.intersection({"price", "quantity"}))
                 or compact(change.label) not in (words if op == "add" else s) or compact(change.target) not in words
                 or (change.unit and not custom_unit and (not re.fullmatch(UNIT, change.unit) or
@@ -395,7 +400,7 @@ def row_answer(text, options):
 
 def resolve_edits(revision, rows):
     """Validate the original numbers first. A follow-up may only select a compatible row."""
-    check(revision)
+    check(revision, rows)
     edits = []
     for edit in revision.edits:
         if edit.row is not None:

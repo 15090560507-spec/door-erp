@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 import subprocess
+from functools import partial
 
 from fastapi import HTTPException
 
@@ -12,15 +13,23 @@ import weixin_brain as brain
 import weixin_intake as intake
 import weixin_materials as materials
 import weixin_quote as pricing
+from ai_routing import weixin_config, weixin_options
 from door_intake import Intake, InvalidDecision, ai_config_db
 
 
 def local_checks():
-    config = ai_config_db.get()
+    saved = ai_config_db.get()
+    config = weixin_config(saved)
     configured = all(str(config.get(k) or "").strip() for k in ("baseUrl", "model", "apiKey"))
     print("微信接单：" + ("已配置" if intake.enabled() else "未配置接入令牌"))
     print("消息路由：" + ("AI 主导" if brain.enabled() else "旧版规则优先，请检查 WEIXIN_AGENT_MODE"))
     print("对话配置：" + ("必需项齐全" if configured else "缺少接口地址、模型或密钥"))
+    model = config.get("model", "").strip()
+    source = "独立配置" if saved.get("weixinMode") == "custom" else "跟随 ERP 对话"
+    mode = weixin_options(config).get("thinking", {}).get("type")
+    label = {"enabled": "开启", "disabled": "关闭"}.get(mode, "服务商默认")
+    name = model if re.fullmatch(r"[\w./:-]{1,100}", model) and not model.startswith("sk-") else "请在 ERP 查看"
+    print(f"微信对话：{name}（{source}，思考模式：{label}）")
     sample = {"form":{"ys":"2.5号色"}, "sides":["front"],
               "assets":[{"category":"颜色","id":"sample","name":"2.5"}]}
     try:
@@ -36,16 +45,17 @@ def local_checks():
     return configured and matched and prices and brain.enabled() and intake.enabled()
 
 
-async def simulate(text, check, *, turns=(), render=None, awaiting=""):
+async def simulate(text, check, *, turns=(), render=None, awaiting="", quote=None, report=print, fail_fast=False):
     # No live order lookup, tool execution, generated image or raw provider output.
     body = Intake(text=text)
     draft = intake.empty_draft()
     draft.update(erpVersion="synthetic", fields=[{"key":"dhdw","value":"虚构测试客户"}, {"key":"ys","value":"2号色"}])
-    context = brain.model_context(list(turns), [], "shared", awaiting=awaiting)
+    context = brain.model_context(list(turns), [], "shared", has_quote=bool(quote), awaiting=awaiting)
     try:
-        result = await asyncio.wait_for(intake.understand(body, draft, render=render, agent=context), timeout=18)
+        result = await asyncio.wait_for(intake.understand(body, draft, render=render, agent=context, quote=quote),
+                                        timeout=brain.MODEL_TIMEOUT)
         if "inspect" in result:
-            print("模型请求查询，自检不读取业务数据，未验证后续步骤。")
+            report("模型请求查询，自检不读取业务数据，未验证后续步骤。")
             return False
         if "steps" in result:
             tools = [step.tool for step in brain.parts(text, result["steps"])]
@@ -54,18 +64,20 @@ async def simulate(text, check, *, turns=(), render=None, awaiting=""):
             tools = [agent.Tool.model_validate(parsed.get("tool"))]
         return check(tools)
     except (InvalidDecision, ValueError):
-        print("对话接口有响应，但返回的结构或工具参数不合规。")
+        report("对话接口有响应，但返回的结构或工具参数不合规。")
         return False
     except HTTPException as exc:
         code = re.match(r"模型服务返回 (\d{3})", str(exc.detail))
-        print("对话接口失败，状态码：" + (code[1] if code else str(exc.status_code)))
-        return False
+        error = "对话接口失败，状态码：" + (code[1] if code else str(exc.status_code))
     except (asyncio.TimeoutError, OSError):
-        print("对话接口超时或无法连接。")
-        return False
+        error = "对话接口超时或无法连接"
+    if fail_fast:
+        raise HTTPException(502, error)
+    report(error)
+    return False
 
 
-async def probe():
+async def probe(report=print):
     def complete(tools):
         tool = tools[0]
         return (len(tools) == 1 and tool.name == "render" and tool.layout in {"inherit","front"}
@@ -73,12 +85,44 @@ async def probe():
                 and tool.appearance == {"ys":"7号色", "zmls":"长拉手"})
 
     ok = await simulate("沿用刚才那份正面效果图订单，这版用7号色配长拉手，其他照旧。", complete,
-                        render={"previousMode":"front", "followingImage":True})
-    print("模拟对话：" + ("通过，保留版式并识别两项临时外观" if ok else "接口已响应，但方案解析不完整"))
+                        render={"previousMode":"front", "followingImage":True}, report=report)
+    report("模拟对话：" + ("通过，保留版式并识别两项临时外观" if ok else "未通过，请检查接口或模型决策"))
     return ok
 
 
-async def scenarios():
+def quote_cases():
+    # Ground each proposal against a fresh, disposable quote, just as in the live editor.
+    rows = [[1, "门体", "m2", None, 1600], [2, "隔音条", "套", 1, 220], [3, "上楼", "趟", 1, 130]]
+    quote = {"doors": 1, "mode": "outerArea", "rows": rows}
+    base = [(name, unit, qty, price) for _, name, unit, qty, price in rows]
+
+    def verify(text, tools, expected):
+        if len(tools) != 1 or tools[0].target != agent.Reference():
+            return False
+        tool = tools[0]
+        if expected is None:
+            return tool.name == "clarify" and tool.about == "quote_edit" and bool(tool.answer.strip())
+        if tool.name != "quote_edit" or any(edit.op not in {"set", "remove", "add"} for edit in tool.edits):
+            return False
+        group = {"items": [dict(productName=name, unit=unit, quantity=qty, unitPrice=price,
+                                pricingRole="mainDoor" if i == 1 else "") for i, name, unit, qty, price in rows]}
+        revision = pricing.Revision(text, tool.edits, semantic=True, visible_rows=tuple(r[1] for r in rows))
+        pricing.apply_changes({"doorGroups":[group]}, pricing.resolve_edits(revision, group["items"]))
+        return [(r["productName"], r["unit"], r["quantity"], r["unitPrice"]) for r in group["items"]] == expected
+
+    cases = [
+        ("口语追加", "对了，别漏掉防撞条，三百一套。", base + [("防撞条","套",1,300)]),
+        ("组合修改", "隔音条不要了，上楼就收一百吧。", [base[0], ("上楼","趟",1,100)]),
+        ("按位置指代", "最后那个按两趟算，单价不变。", base[:2] + [("上楼","趟",2,130)]),
+        ("缺价追问", "额外的吊装费也给我放进去。", None),
+    ]
+    for label, text, expected in cases:
+        check = partial(verify, text, expected=expected)
+        yield label, partial(simulate, text, check, quote=quote,
+                             turns=[{"question":"这单给个报价", "answer":"门体、隔音条、上楼共三项，等你核对。"}])
+
+
+def scenario_cases(extended=True):
     cases = [
         ("接着改图", "再柔和一点，其他不要动。",
          [{"question":"给正面做一张效果图", "answer":"正面效果图已发出。"}],
@@ -91,9 +135,28 @@ async def scenarios():
          lambda tools: [(t.name, t.target.customer, t.unitPrice) for t in tools]
          == [("price", "测试甲", 1650), ("sheet", "测试乙", None)]),
     ]
-    passed = True
+    if extended:
+        cases.extend([
+            ("中断后续答", "门的价就按一千四百八一平吧。",
+             [{"question":"这单帮我算一下", "answer":"门体每平方米报多少钱？"},
+              {"question":"这种颜色耐看吗", "answer":"哑光更柔和。"}], None, "unitPrice",
+             lambda tools: len(tools) == 1 and tools[0].name == "price" and tools[0].unitPrice == 1480
+             and tools[0].target == agent.Reference()),
+            ("只讨论不改图", "先别做图，只聊一下，换成窄边会不会显得更高？",
+             [{"question":"帮我做张图", "answer":"正面效果图已发出。"}],
+             {"previousMode":"front", "followingImage":True}, "",
+             lambda tools: len(tools) == 1 and tools[0].name == "chat" and bool(tools[0].answer.strip())),
+        ])
     for label, text, history, render, awaiting, check in cases:
-        ok = await simulate(text, check, turns=history, render=render, awaiting=awaiting)
+        yield label, partial(simulate, text, check, turns=history, render=render, awaiting=awaiting)
+    if extended:
+        yield from quote_cases()
+
+
+async def scenarios(extended=False):
+    passed = True
+    for label, run in scenario_cases(extended):
+        ok = await run()
         print(label + ("：通过" if ok else "：未通过或需查询，未执行业务"))
         passed = passed and ok
     return passed
@@ -104,10 +167,11 @@ if __name__ == "__main__":
     probes = parser.add_mutually_exclusive_group()
     probes.add_argument("--probe", action="store_true", help="用虚构资料调用一次对话模型，可能产生文本费用")
     probes.add_argument("--scenarios", action="store_true", help="用虚构对话检查三类决策，可能产生三次文本费用")
+    probes.add_argument("--extended", action="store_true", help="九组虚构业务，含报价编辑校验，可能产生九次文本费用")
     args = parser.parse_args()
     ready = local_checks()
     if ready and args.probe:
         ready = asyncio.run(probe())
-    elif ready and args.scenarios:
-        ready = asyncio.run(scenarios())
+    elif ready and (args.scenarios or args.extended):
+        ready = asyncio.run(scenarios(extended=args.extended))
     raise SystemExit(0 if ready else 1)

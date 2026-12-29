@@ -59,6 +59,94 @@ def test_upgrade_and_isolated_keys(intake):
     assert "visionUseChatKey" not in config.get() and "speechUseChatKey" not in config.get()
 
 
+@pytest.mark.parametrize("mode", ["auto", "enabled", "disabled"])
+def test_weixin_connection_probe_and_consult_use_same_saved_model(intake, mode):
+    import asyncio
+    client, user, provider, config = intake
+    root = "/api/ai-config"
+    patch = dict(weixinMode="custom", weixinModel="deepseek-v4-pro", weixinBaseUrl="https://api.deepseek.com/v1",
+                 weixinEndpointPath="/chat/completions", weixinKey="wx-secret", weixinThinking=mode)
+    assert client.post(root, json=patch).status_code == 403
+    assert client.post(root + "/test/weixin").status_code == 403
+    provider.assert_not_called()
+    user.update(uid="A")
+    saved = client.post(root, json=patch)
+    assert saved.status_code == 200 and "secret" not in saved.text
+    assert "secret" not in client.get(root).text and saved.json()["config"]["hasWeixinKey"]
+    assert client.post(root, json={"weixinKey": ""}).status_code == 200
+    assert config.get()["weixinKey"] == "wx-secret" and config.get()["model"] == "text-model"
+    provider.return_value = {"choices":[{"message":{"content":json.dumps({"tool":{
+        "name":"render", "layout":"front", "appearance":{"ys":"7号色","zmls":"长拉手"}}})}}]}
+    result = client.post(root + "/test/weixin")
+    assert "通过，保留版式" in result.json()["message"]
+    asyncio.run(door_intake.weixin_chat("测试咨询"))
+    provider.return_value = {"choices":[{"message":{"content":'{"fields":{}}'}}]}
+    asyncio.run(door_intake.extract_fields(door_intake.Intake(text="测试开单"), weixin=True))
+    assert provider.await_count == 3
+    for call in provider.call_args_list:
+        assert call.args == ("https://api.deepseek.com/v1/chat/completions", "wx-secret")
+        payload = call.kwargs["json"]
+        assert payload["model"] == "deepseek-v4-pro"
+        assert payload.get("thinking") == (None if mode == "auto" else {"type":mode})
+    assert client.post(root, json={"weixinMode":"inherit"}).status_code == 200
+    asyncio.run(door_intake.weixin_chat("跟随对话"))
+    assert provider.call_args.args == ("https://example.invalid/v1/chat/completions", "quote-secret")
+    assert provider.call_args.kwargs["json"]["model"] == "text-model"
+    assert "thinking" not in provider.call_args.kwargs["json"]
+
+
+def test_weixin_does_not_reuse_secret_on_provider_change(intake):
+    client, user, _, config = intake
+    user.update(uid="A")
+    root = "/api/ai-config"
+    assert client.post(root, json={"weixinMode":"custom"}).status_code == 400
+    config.update({"baseUrl":"https://api.deepseek.com", "model":"deepseek-v4-pro"})
+    patch = {"weixinBaseUrl":"https://api.deepseek.com", "weixinMode":"custom",
+             "weixinModel":"test-text", "weixinUseChatKey":True}
+    assert client.post(root, json=patch).status_code == 200
+    assert config.get()["weixinKey"] == "quote-secret"
+    for bad in [{"weixinBaseUrl":"https://other.invalid"}, {"weixinBaseUrl":"http://other.invalid","weixinKey":"x"},
+                {"weixinBaseUrl":"https://api.deepseek.com.other.invalid", "weixinUseChatKey":True}]:
+        assert client.post(root, json=bad).status_code == 400
+    assert config.get()["weixinBaseUrl"] == patch["weixinBaseUrl"]
+
+
+def test_admin_scenario_uses_only_synthetic_data_and_one_call(intake):
+    client, user, provider, _ = intake
+    url = "/api/ai-config/test/weixin"
+    assert client.post(url, params={"scenario":1}).status_code == 403
+    user.update(uid="A")
+    assert client.post(url, params={"scenario":10}).status_code == 400
+    provider.assert_not_awaited()
+    provider.return_value = {"choices":[{"message":{"content":'{"tool":{"name":"edit"}}'}}]}
+    assert client.post(url, params={"scenario":1}).json() == {"label":"接着改图","passed":True,"message":""}
+    provider.assert_awaited_once()
+    assert "虚构测试客户" in str(provider.call_args.kwargs)
+    assert client.post(url, params={"scenario":6}).json()["passed"] is False
+    provider.side_effect = quote_routes.HTTPException(502, "模型服务返回 429：private-details")
+    failed = client.post(url, params={"scenario":3})
+    assert failed.status_code == 502 and "429" in failed.text and "private-details" not in failed.text
+
+
+def test_weixin_pinned_renderer_does_not_silently_switch(intake, monkeypatch):
+    import weixin_effect
+    client, user, _, config = intake
+    user.update(uid="A")
+    monkeypatch.setattr(weixin_effect, "ai_config_db", config)
+    images = [dict(id="first", hasApiKey=True, updatedAt="2026-01-01"),
+              dict(id="later", hasApiKey=True, updatedAt="2026-03-01"),
+              dict(id="text", hasApiKey=True, apiType="openai_images_generations")]
+    monkeypatch.setattr(weixin_effect.render_db, "list_model_configs", lambda: images)
+    assert weixin_effect._model()["id"] == "later"
+    def select(id):
+        return client.post("/api/ai-config", json={"weixinRenderId":id}).status_code
+    assert select("text") == 400 and select("missing") == 400
+    assert select("first") == 200 and weixin_effect._model()["id"] == "first"
+    images[0]["enabled"] = False
+    assert weixin_effect._model() is None
+    assert select("") == 200 and weixin_effect._model()["id"] == "later"
+
+
 def test_visual_evidence_is_not_rewritten_by_chat(intake):
     client, _, provider, config = intake
     config.update({"visionBaseUrl": "https://vision.invalid", "visionKey": "vision-secret", "visionModel": "flash"})

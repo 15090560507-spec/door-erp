@@ -127,7 +127,7 @@ def test_new_customer_in_one_turn_preserves_original_order(setup, monkeypatch, p
     assert "上一单已保留" in reply and "1970 × 2930" in reply and "选填项" in reply
     assert "2号色" not in reply and "未合并" not in reply
     payload = model.call_args.kwargs["json"]
-    assert payload["model"] == "deepseek-v4-pro" and payload["thinking"] == {"type": "disabled"}
+    assert payload["model"] == "deepseek-v4-pro" and "thinking" not in payload
     assert "orderIntent" in payload["messages"][0]["content"]
     context = json.loads(json.loads(payload["messages"][1]["content"])["context"])
     assert bool(context["known"]) == (prefix == "画图，")
@@ -1178,6 +1178,33 @@ def test_weixin_doctor_is_synthetic_and_never_runs_tools(preview, monkeypatch, c
     line.assert_not_called()
 
 
+def test_extended_scenarios_validate_final_rows_without_real_orders(preview, monkeypatch):
+    import asyncio
+    import weixin_doctor
+    _, render, line, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    model.side_effect = [
+        decision(tool={"name":"edit"}),
+        decision(tool={"name":"chat", "answer":"哑光更耐看。"}),
+        decision(steps=[
+            {"text":"给测试甲每平1650报价", "tool":{"name":"price","target":{"customer":"测试甲"},"unitPrice":1650}},
+            {"text":"测试乙出线稿", "tool":{"name":"sheet","target":{"customer":"测试乙"}}},
+        ]),
+        decision(tool={"name":"price","unitPrice":1480}),
+        decision(tool={"name":"chat","answer":"窄边通常显高。"}),
+        decision(tool={"name":"quote_edit","edits":[{"op":"add","label":"防撞条","price":300,"unit":"套"}]}),
+        decision(tool={"name":"quote_edit","edits":[{"op":"remove","target":"隔音条"},
+                                                    {"op":"set","target":"上楼","price":100}]}),
+        decision(tool={"name":"quote_edit","edits":[{"op":"set","target":"最后那个","row":3,"quantity":2}]}),
+        decision(tool={"name":"clarify","about":"quote_edit","answer":"吊装费是多少？"}),
+    ]
+    assert asyncio.run(weixin_doctor.scenarios(extended=True))
+    assert model.await_count == 9 and "杭州" not in str(model.call_args_list)
+    render.assert_not_called()
+    line.assert_not_called()
+
+
 def test_brain_model_reads_then_decides_without_sending_directory(preview, setup, quotes, monkeypatch):
     send, render, _, model = preview
     web_drawing(setup)
@@ -1329,6 +1356,32 @@ def test_quote_evidence_rejects_spliced_or_omitted_values(text, price, quantity)
     edit = pricing.Edit(op="add", label="搬运", price=price, quantity=quantity)
     with pytest.raises(pricing.NeedDetail):
         pricing.resolve_edits(pricing.Revision(text, [edit], semantic=True), [])
+
+
+@pytest.mark.parametrize("amount,expected", [
+    ("三百一套", 300), ("一千二百一套", 1200), ("三百零一元", 301), ("三百一十元", 310),
+    ("一千二一套", 1200), ("一千一元", 1100), ("三十一元", 31),
+])
+def test_spoken_rate_classifier_is_not_a_price_digit(amount, expected):
+    for price in (expected, expected + 10):
+        edit = pricing.Edit(op="add", label="补漆", price=price)
+        revision = pricing.Revision("补漆" + amount, [edit], semantic=True)
+        if price == expected:
+            assert pricing.resolve_edits(revision, []) == [edit]
+        else:
+            with pytest.raises(pricing.NeedDetail):
+                pricing.resolve_edits(revision, [])
+
+
+@pytest.mark.parametrize("unit", ["趟", "车", "工日", "箱"])
+def test_quote_uses_existing_units_for_spoken_quantity(unit):
+    rows = [{"productName":"调整项","unit":unit}]
+    text = "调整项就按两" + unit
+    edit = pricing.Edit(op="set", target="调整项", quantity=2, unit=unit)
+    assert pricing.resolve_edits(pricing.Revision(text, [edit], semantic=True), rows) == [edit]
+    wrong = pricing.Edit(op="set", target="调整项", price=2)
+    with pytest.raises(pricing.NeedDetail):
+        pricing.resolve_edits(pricing.Revision(text, [wrong], semantic=True), rows)
 
 
 def test_agent_quote_repair_sees_the_issue_and_keeps_all_charges(numbered_quote, quotes, monkeypatch):

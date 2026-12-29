@@ -144,6 +144,14 @@ class QuoteMemoryRequest(BaseModel):
 # ===================== AI 配置模型 =====================
 class AiConfigUpdate(BaseModel):
     """更新 AI 配置"""
+    weixinMode: Literal["inherit", "custom"] = "inherit"
+    weixinBaseUrl: str = ""
+    weixinEndpointPath: str = "/chat/completions"
+    weixinModel: str = ""
+    weixinKey: str = ""
+    weixinUseChatKey: bool = False
+    weixinThinking: Literal["auto", "enabled", "disabled"] = "auto"
+    weixinRenderId: str = ""
     baseUrl: str = ""
     endpointPath: str = "/chat/completions"
     apiKey: str = ""
@@ -162,6 +170,13 @@ class AiConfigUpdate(BaseModel):
 
 class AiConfigResponse(BaseModel):
     """AI 配置响应"""
+    weixinMode: Literal["inherit", "custom"] = "inherit"
+    weixinBaseUrl: str = ""
+    weixinEndpointPath: str = "/chat/completions"
+    weixinModel: str = ""
+    hasWeixinKey: bool = False
+    weixinThinking: Literal["auto", "enabled", "disabled"] = "auto"
+    weixinRenderId: str = ""
     id: int = 1
     baseUrl: str = ""
     endpointPath: str = "/chat/completions"

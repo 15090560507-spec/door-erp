@@ -19,6 +19,7 @@ from starlette.datastructures import Headers
 from rendering.database import render_db
 from rendering.service import create_render_task_request, execute_render_task
 from rendering.storage import RESULTS_DIR
+from quote_routes import ai_config_db
 import weixin_materials as materials
 from weixin_agent import APPEARANCE
 
@@ -78,10 +79,17 @@ def task_ids(state):
     return {"front": state["task_id"], "back": state["back_id"]}
 
 
+def available_models():
+    return [c for c in render_db.list_model_configs()
+            if c.get("enabled", True) and c.get("hasApiKey") and c.get("apiType") != "openai_images_generations"
+            and (c.get("capabilities") or {}).get("imageToImage", True)]
+
+
 def _model():
-    configs = [c for c in render_db.list_model_configs()
-               if c.get("hasApiKey") and c.get("apiType") != "openai_images_generations"
-               and (c.get("capabilities") or {}).get("imageToImage", True)]
+    configs = available_models()
+    selected = ai_config_db.get().get("weixinRenderId")
+    if selected:
+        return next((c for c in configs if c["id"] == selected), None)
     return max(configs, key=lambda c: c.get("updatedAt") or c.get("createdAt") or "", default=None)
 
 
@@ -284,7 +292,7 @@ async def prepare(action, state, form, app, edit="", *, swatch=None, tone="", de
 
     config = _model()
     if not config:
-        return Effect("没有可用的图生图模型。请管理员在 ERP「模型配置」中启用图片编辑模型。")
+        return Effect("没有可用的图生图模型。请管理员在 ERP「模型配置」中检查微信效果图模型。")
     parents = {s: ids[s] for s in SIDES[mode]}
     signature = _signature(base_form, config, mode, missing, edit, parents, swatch, tone, design, plans, variant)
     if action != "confirm":

@@ -134,6 +134,15 @@ export interface QuoteListResponse {
 }
 
 export interface AiConfig {
+  weixinMode?: "inherit" | "custom";
+  weixinBaseUrl?: string;
+  weixinEndpointPath?: string;
+  weixinModel?: string;
+  weixinKey?: string;
+  hasWeixinKey?: boolean;
+  weixinUseChatKey?: boolean;
+  weixinThinking?: "auto" | "enabled" | "disabled";
+  weixinRenderId?: string;
   visionBaseUrl?: string;
   visionEndpointPath?: string;
   visionModel?: string;
