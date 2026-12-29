@@ -248,6 +248,7 @@ export interface DoorFormData {
 // ===================== 任务 =====================
 export interface ChangeEntry {
   field: string;
+  label?: string;
   old: string;
   new: string;
 }

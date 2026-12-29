@@ -1247,8 +1247,8 @@ export default function DashboardPage() {
                         {h.modified_by} · {h.modified_at}
                       </div>
                       {h.changes.map((c, j) => (
-                        <div key={j} className="text-[13px] text-[#48484A] leading-relaxed">
-                          <span className="font-medium">{c.field}</span>: <span className="text-[#FF3B30] line-through">{c.old}</span> → <span className="text-[#248A3D]">{c.new}</span>
+                        <div key={j} className="text-[13px] text-[#48484A] leading-relaxed whitespace-pre-wrap break-words">
+                          <span className="font-medium">{c.label || c.field}</span>：<span className="text-[#FF3B30] line-through">{c.old || "空"}</span> → <span className="text-[#248A3D]">{c.new || "空"}</span>
                         </div>
                       ))}
                     </div>

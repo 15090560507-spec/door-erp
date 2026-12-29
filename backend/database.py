@@ -619,7 +619,7 @@ class TaskDatabaseManager:
                         and task["status"] == "待绘制" and task.get("confirm_status") == "未确认"
                         and self._same_weixin_form(task, form, explicit_date))
 
-    def save_weixin_task(self, new_task: Dict, source: str, expected_id: str, history=None, *, explicit_date=True):
+    def save_weixin_task(self, new_task: Dict, source: str, expected_id: str, *, automatic=False, explicit_date=True):
         """Link one private draft to one task, including retries after a SQLite rollback."""
         self._validate_task(new_task)
         with self._lock:
@@ -632,27 +632,18 @@ class TaskDatabaseManager:
             if not existing:
                 if any(t["id"] == new_task["id"] for t in tasks):
                     raise ValueError("任务编号冲突，请重试")
-                task = dict(new_task, from_weixin=True, weixin_source=source, weixin_locked=history is None)
+                task = dict(new_task, from_weixin=True, weixin_source=source, weixin_locked=not automatic)
                 tasks.insert(0, self.image_store.save_from_task(task))
                 self._atomic_save(tasks)
                 return task["id"], ""
             task_id = existing["id"]
-            if history is None:
+            if not automatic:
                 return task_id, "这份草稿已有任务，请打开原任务核对。"
             if (not existing.get("weixin_locked") and existing["status"] == "待绘制"
                     and existing.get("confirm_status") == "未确认"
                     and self._same_weixin_form(existing, new_task["params"], explicit_date)):
                 return task_id, ""
-            if (existing.get("weixin_locked") or existing["status"] != "待绘制"
-                    or existing.get("quote_status") != "未报价" or existing.get("confirm_status") != "未确认"):
-                return task_id, "ERP 已处理，微信修改未覆盖原任务，请在网页核对。"
-            changes = history(existing["params"], new_task["params"])
-            if changes["changes"]:
-                for key in ("params", "customer", "door_type", "size", "project", "date"):
-                    existing[key] = new_task[key]
-                existing.setdefault("history", []).append(changes)
-                self._atomic_save(tasks)
-            return task_id, ""
+            return task_id, "已有 ERP 原单，未覆盖原任务。请核对后单独确认修改。"
 
     def quote_weixin_task(self, task_id, source, save, *, read_only_match=None):
         """Keep a linked drawing stable while saving the confirmed price."""
@@ -672,13 +663,16 @@ class TaskDatabaseManager:
                 self._atomic_save(tasks)
             return saved
 
-    def update_task(self, task_id: str, updated_data: Dict):
+    def update_task(self, task_id: str, updated_data: Dict, *, prepare=None):
         """原子操作：持锁完成读-改-写，并处理图片字段"""
         with self._lock:
             tasks = self._load_unlocked()
             found = False
             for i, task in enumerate(tasks):
                 if task["id"] == task_id:
+                    # Build the diff against the locked row so concurrent edits cannot lose audit entries.
+                    if prepare is not None:
+                        updated_data = {**updated_data, **prepare(task)}
                     if task.get("from_weixin") and any(task.get(k) != v for k, v in updated_data.items()):
                         task["weixin_locked"] = True
                     tasks[i].update(updated_data)

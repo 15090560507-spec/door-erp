@@ -20,7 +20,7 @@ from quote_models import QuoteCreate
 from quote_routes import accessory_db, quote_db
 from quote_template_renderer import render_quote_template_artifacts
 from weixin_quote_edit import (Edit, Revision, SpecifiedQuote, NeedDetail, NeedRow, HINT, apply_changes,
-                               display_name, resolve_edits, row_answer, row_index)
+                               display_name, resolve_edits, row_answer, row_index, source_index)
 
 RULES = Path(__file__).with_name("weixin_quote.cjs")
 UNIT = r"(?:平方米|平方|平米|m2|[平方](?!板|开|移|管|格|钢|柱|形|面|门))"
@@ -231,7 +231,11 @@ def preview(app, form, task_id, price, previous=None):
         before = update["before"]["items"]
         changes = []
         for original, edit in zip(revision.edits, edits, strict=True):
-            if edit.op == "add":
+            if edit.op == "regroup":
+                indices = [source_index(source, before) for source in edit.sources]
+                sources = "、".join(f"{i+1:02d} {display_name(before[i])}" for i in indices)
+                changes.append(f"重组：原 {sources} → {len(edit.items)} 项")
+            elif edit.op == "add":
                 for n, item in enumerate(group["items"], 1):
                     if item["productName"] == edit.label:
                         changes.append(f"新增：{n:02d} {edit.label}")

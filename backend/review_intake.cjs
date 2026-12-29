@@ -3,11 +3,36 @@ const { readFileSync } = require("node:fs");
 const { reviewIntake, simpleProducts } = require("./dist/intakeRules.js");
 const { inspectDoor } = require("./dist/doorChecks.js");
 const { DEFAULT_FORM_DATA } = require("./dist/types.js");
-const { patch } = JSON.parse(readFileSync(0, "utf8"));
+const { patch, base } = JSON.parse(readFileSync(0, "utf8"));
+function reviewed(data) {
+  // An explicitly chosen default width must survive the detachable-hinge recommendation.
+  const manual = Object.keys(patch).filter(k => k.startsWith("overlap_"));
+  if (manual.length) {
+    data = { ...data, trim_manual_fields: [...new Set([...(data.trim_manual_fields || []), ...manual])],
+      trim_auto_fields: (data.trim_auto_fields || []).filter(k => !manual.includes(k)) };
+  }
+  const result = reviewIntake(data, patch);
+  for (const [face, side, label] of [["front", "outer", "外"], ["back", "inner", "内"]]) {
+    const fields = ["lr", "top"].map(k => "overlap_" + face + "_" + k);
+    if (fields.some(k => Object.hasOwn(patch, k)) && !result.proposed["has_" + side]) {
+      result.conflicts.push(label + "包套压框需要同时启用" + label + "包套");
+    }
+  }
+  return result;
+}
+if (base) {
+  // Run the same linked changes as the web form without backfilling defaults into older orders.
+  const original = { ...DEFAULT_FORM_DATA, ...base };
+  const { proposed, conflicts } = reviewed(original);
+  const delta = Object.fromEntries(Object.entries(proposed).filter(([k, v]) => v !== original[k]));
+  const issues = Object.fromEntries(inspectDoor(proposed).filter(i => !i.warning).map(i => [i.key, i.message]));
+  process.stdout.write(JSON.stringify({ proposed: { ...base, ...delta }, issues, checks: conflicts, optional: {}, defaults: [] }));
+  return;
+}
 // Even a partial clear opening should ask for the other dimension, not both frame dimensions.
 const simple = simpleProducts.includes(patch.product_name);
 const light = !simple && (patch.light_w != null || patch.light_h != null);
-const { proposed, conflicts } = reviewIntake({ ...DEFAULT_FORM_DATA, use_light_size: light }, patch);
+const { proposed, conflicts } = reviewed({ ...DEFAULT_FORM_DATA, use_light_size: light });
 const issues = new Map();
 const defaults = [];
 
@@ -42,6 +67,7 @@ ask("ddh", "订单号");
 ask("gdmc", "项目名称");
 ask("dhrq", "交货日期");
 ask("material", "材料厚度", "");
+ask("sm", "车间生产批注（可跳过）");
 if (!simple) {
   ask("qh", "墙厚");
   ask("handle_size", "拉手尺寸");

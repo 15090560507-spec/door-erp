@@ -33,6 +33,9 @@ FIELDS = {
     "has_outer": "有外包套", "has_inner": "有内包套", "trim_front_in": "外包套宽",
     "trim_back_in": "内包套宽", "trim_style_outer": "外包套款式", "trim_style_inner": "内包套款式",
     "frame_assembly": "框套是否分体", "installation_method": "安装方式",
+    "sm": "车间生产批注",
+    "overlap_front_lr": "外包套左右压框", "overlap_front_top": "外包套上压框",
+    "overlap_back_lr": "内包套左右压框", "overlap_back_top": "内包套上压框",
 }
 CHOICES = {
     **PANEL_CHOICES,
@@ -74,6 +77,10 @@ def image_part(data_url: str):
 def clean_value(key, value):
     if key in FLAGS:
         return value if isinstance(value, bool) else None
+    if key.startswith("overlap_"):
+        return int(value) if re.fullmatch(r"\d{1,4}", str(value)) else None
+    if key == "sm":
+        return value.strip() if isinstance(value, str) and 0 < len(value.strip()) <= 500 else None
     if key in DIMENSIONS:
         if not re.fullmatch(r"\d{1,6}(?:\.0+)?", str(value)) or float(value) <= 0:
             return None
@@ -137,12 +144,16 @@ def review_result(content, source, image_count=0, *, weixin=False):
             continue
         value = clean_value(key, raw_value)
         image = item.get("image") if isinstance(item, dict) else None
-        grounded = (isinstance(evidence, str) and 0 < len(evidence.strip()) and len(evidence) <= 200
+        grounded = (isinstance(evidence, str) and 0 < len(evidence.strip()) and len(evidence) <= (600 if key == "sm" else 200)
                     and (evidence in source if image is None else type(image) is int and 1 <= image <= image_count))
+        if key == "sm" and grounded:
+            grounded = bool(value and value in evidence and item.get("mode", "append") in ("append", "replace", "clear"))
         if value is None or not grounded:
             questions.append(f"{FIELDS[key]}的依据不清楚，可以再确认一下吗？")
             continue
         field = {"key": key, "label": FIELDS[key], "value": value, "quote": evidence}
+        if key == "sm":
+            field["mode"] = item.get("mode", "append")
         if image is not None:
             field["image"] = image
         fields.append(field)
@@ -196,6 +207,9 @@ async def extract_fields(body: Intake, *, weixin=False, entry_only=False):
 {{"fields":{{"dw":{{"value":1800,"quote":"宽1800"}}}},"reply":"收到，门框宽 1800 毫米。","questions":[]}}。
 context 是前几轮与待核对参数，仅供消歧，例如根据上轮追问理解单个数字，不可从中提取旧值或把问题当作回答。
 只提取本轮 text 和图片中明确新增或修改的字段。文字依据 quote 必须逐字摘取 text 连续短句。
+sm 是图纸的手写车间生产批注，仅逐字摘录额外加工要求，不能混入报价、聊天指令或自动生成的包套、玻璃、安装等参数。
+sm 项另带 mode，补充用 append，整段更换用 replace，明确清空用 clear（value 摘录清空要求原文）；跳过不用提取。
+包套压框按内外和左右、上分开，零也是有效值。压墙由宽度减左右压框计算，不要把压墙值当作压框。
 仅当依据来自本轮图片时，该字段必须额外提供 image（从 1 开始的整数序号），quote 摘录清晰可见的标注。
 看不清就追问，不从外观估算尺寸。缺项不填，不能猜测或补默认值。
 若上轮列了多项，可一次回答多项，也可只答一部分。数字无法唯一对应某项时不要猜。不要把预填值当成客户回答。

@@ -56,6 +56,8 @@ from reference_pattern_routes import router as reference_pattern_router
 from door_intake import router as door_intake_router
 import weixin_intake
 import weixin_tasks
+from weixin_revision import LABELS as ORDER_FIELD_LABELS
+from workshop_notes import LENGTH_PRODUCT_NAMES, SIMPLE_PRODUCT_NAMES, combined_notes, overlaps
 from render_routes import render_router
 from fulfillment_routes import (
     configure_sales_order_repository as configure_fulfillment_sales_orders,
@@ -165,8 +167,6 @@ def normalize_task_date(value: Optional[str]) -> str:
     return text.replace("-", ".").replace("/", ".")
 
 
-SIMPLE_PRODUCT_NAMES = {"牌匾", "铝艺栅栏", "雨棚", "其他"}
-LENGTH_PRODUCT_NAMES = {"牌匾", "雨棚", "其他"}
 LEFT_RIGHT_OPENINGS = {"左开", "右开", "左右开"}
 INNER_OUTER_OPENINGS = {"内开", "外开", "内外开"}
 
@@ -488,91 +488,8 @@ def build_cad_params(req: CADRequest):
     is_spring_door = is_floor_spring_door or is_top_spring_door
     front_only = is_sliding_door or is_spring_door
 
-    # --- 包套批注 ---
-    def _format_handle_size(value: str):
-        normalized = (value or "").lower().replace("×", "*").replace("x", "*")
-        parts = [part.strip() for part in normalized.split("*") if part.strip()]
-        if len(parts) != 2:
-            return value.strip(), None
-        try:
-            a = float(parts[0])
-            b = float(parts[1])
-        except ValueError:
-            return value.strip(), None
-        width, height = min(a, b), max(a, b)
-        def fmt(num: float):
-            return str(int(num)) if num.is_integer() else str(num)
-        return f"{fmt(width)}mm*{fmt(height)}mm", (width, height)
-
-    overlap_front = req.overlap_front if req.overlap_front is not None else req.overlap
-    overlap_back = req.overlap_back if req.overlap_back is not None else req.overlap
-    overlap_front_lr = req.overlap_front_lr if req.overlap_front_lr is not None else overlap_front
-    overlap_front_top = req.overlap_front_top if req.overlap_front_top is not None else overlap_front
-    overlap_back_lr = req.overlap_back_lr if req.overlap_back_lr is not None else overlap_back
-    overlap_back_top = req.overlap_back_top if req.overlap_back_top is not None else overlap_back
-    current_note = req.sm
-    frame_notes = []
-
-    if req.has_outer:
-        outer_w = req.trim_front_in
-        frame_notes.append(
-            f"外门套宽/压墙/左右压框/上压框={outer_w}/{outer_w - overlap_front_lr}/"
-            f"{overlap_front_lr}/{overlap_front_top}mm"
-        )
-    elif req.has_outer_portal:
-        pillar_w = req.outer_portal_pillar_width
-        header_h = req.outer_portal_header_height
-        frame_notes.append(
-            "外门头门柱："
-            f"门柱宽/门头高/左右压框/上压框={pillar_w}/{header_h}/{overlap_front_lr}/{overlap_front_top}mm"
-        )
-    elif req.has_outer_portal2:
-        frame_notes.append(
-            "外门头门柱："
-            f"门柱宽/门头高/左右压框/上压框={req.outer_portal2_pillar_width}/"
-            f"{req.outer_portal2_header_height}/{req.outer_portal2_lr_overlap}/"
-            f"{req.outer_portal2_top_overlap}mm"
-        )
-    elif req.has_outer_landscape:
-        frame_notes.append(
-            "外门套一门一景："
-            f"左景宽/压框={req.outer_landscape_left_width}/{req.outer_landscape_left_overlap}mm，"
-            f"右景宽/压框={req.outer_landscape_right_width}/{req.outer_landscape_right_overlap}mm，"
-            f"上景高/压框={req.outer_landscape_top_height}/{req.outer_landscape_top_overlap}mm"
-        )
-
-    if req.has_inner:
-        inner_w = req.trim_back_in
-        frame_notes.append(
-            f"内门套宽/压墙/左右压框/上压框={inner_w}/{inner_w - overlap_back_lr}/"
-            f"{overlap_back_lr}/{overlap_back_top}mm"
-        )
-
-    if req.handle_size.strip():
-        handle_label, _handle_pair = _format_handle_size(req.handle_size)
-        if req.zmls == "自制长拉手":
-            frame_notes.append(f"自制长拉手尺寸为：{handle_label}")
-        else:
-            frame_notes.append(f"拉手尺寸={handle_label}")
-
-    if req.glass_spec.strip():
-        frame_notes.append(f"玻璃规格={req.glass_spec.strip()}")
-
-    if req.frame_assembly:
-        frame_notes.append(req.frame_assembly)
-    if req.installation_method:
-        frame_notes.append(req.installation_method)
-
-    if is_simple_product:
-        second_dimension = "长" if product_name in LENGTH_PRODUCT_NAMES else "高"
-        frame_notes.append(f"产品规格：宽{req.dw}mm × {second_dimension}{req.dh}mm")
-
-    if frame_notes:
-        existing_lines = {line.strip() for line in current_note.splitlines()}
-        note_line = "\n".join(dict.fromkeys(line for line in frame_notes if line not in existing_lines))
-        final_note = "\n".join(part for part in (current_note, note_line) if part.strip())
-    else:
-        final_note = current_note
+    overlap_front, overlap_back, overlap_front_lr, overlap_front_top, overlap_back_lr, overlap_back_top = overlaps(req)
+    final_note = combined_notes(req)
     door_type = "四开门" if req.door_type == "折叠四开门" else req.door_type
     resolved_mid_door_width = _resolve_mid_door_width(req, door_type)
 
@@ -1482,11 +1399,12 @@ def copy_task(task_id: str, current_user: Dict = Depends(require_roles(*TASK_ROL
 def _build_history(old_params: Dict, new_params: Dict, user_name: str) -> Dict:
     """对比新旧params，生成单条修改记录"""
     changes = []
-    for key in set(list(old_params.keys()) + list(new_params.keys())):
+    for key in sorted(old_params.keys() | new_params.keys()):
         old_val = old_params.get(key, "")
         new_val = new_params.get(key, "")
         if str(old_val) != str(new_val):
-            changes.append({"field": key, "old": str(old_val), "new": str(new_val)})
+            changes.append({"field": key, "label": ORDER_FIELD_LABELS.get(key, key),
+                            "old": str(old_val), "new": str(new_val)})
     return {
         "modified_by": user_name,
         "modified_at": shanghai_now().strftime("%Y.%m.%d %H:%M:%S"),
@@ -1497,12 +1415,35 @@ def _build_history(old_params: Dict, new_params: Dict, user_name: str) -> Dict:
 def _sync_weixin_task(form, source, task_id, account, *, explicit_date=True):
     task = _new_drawing_task(TaskCreateRequest(params=form))
     task["weixin_account"] = account
-    return task_db.save_weixin_task(task, source, task_id,
-                                    lambda old, new: _build_history(old, new, "微信接单 · " + account),
-                                    explicit_date=explicit_date)
+    return task_db.save_weixin_task(task, source, task_id, automatic=True, explicit_date=explicit_date)
 
 
 app.state.sync_weixin_task = _sync_weixin_task
+
+
+def _parameter_update(task, params, actor):
+    _validate_task_params(params)
+    update = {"params": params, **_task_summary_from_params(params)}
+    entry = _build_history(task.get("params", {}), params, actor)
+    if entry["changes"]:
+        update["history"] = [*task.get("history", []), entry]
+    return update
+
+
+def _confirm_weixin_revision(task_id, expected, patch, uid):
+    def prepare(task):
+        actor = weixin_intake.check_user(uid)
+        if weixin_tasks.edit_version(task) != expected or weixin_tasks.edit_block(task):
+            raise HTTPException(409, "原单已变更，请重新核对。")
+        update = _parameter_update(task, {**task["params"], **patch}, "微信确认修改 · " + actor)
+        if "history" not in update:
+            raise HTTPException(409, "未发现有效修改。")
+        return update
+    task_db.update_task(task_id, {}, prepare=prepare)
+
+
+app.state.confirm_weixin_revision = _confirm_weixin_revision
+app.state.validate_weixin_revision = _validate_task_params
 
 
 def _weixin_task_matches(task_id, source, form, explicit_date):
@@ -1538,17 +1479,10 @@ def update_task(task_id: str, req: TaskUpdateRequest, current_user: Dict = Depen
         update_data["status"] = req.status
         if req.status == "已通过" and existing.get("status") != "已通过" and not existing.get("approved_at"):
             update_data["approved_at"] = shanghai_now().isoformat()
+    prepare = None
     if req.params is not None:
-        _validate_task_params(req.params)
-        update_data["params"] = req.params
-        # 表单修改后同步刷新汇总表字段（时间/客户/项目/门型/尺寸），避免汇总表停留旧值
-        update_data.update(_task_summary_from_params(req.params))
-        # 生成修改记录
-        old_params = existing.get("params", {})
-        history_entry = _build_history(old_params, req.params, current_user.get("name", current_user.get("uid", "")))
-        if history_entry["changes"]:
-            old_history = existing.get("history", [])
-            update_data["history"] = old_history + [history_entry]
+        actor = current_user.get("name", current_user.get("uid", ""))
+        prepare = lambda task: _parameter_update(task, req.params, actor)
     if req.drawing_img_b64 is not None:
         update_data["drawing_img_b64"] = req.drawing_img_b64
     if req.review_feedback is not None:
@@ -1567,7 +1501,7 @@ def update_task(task_id: str, req: TaskUpdateRequest, current_user: Dict = Depen
         update_data["confirm_status"] = req.confirm_status
 
     try:
-        task_db.update_task(task_id, update_data)
+        task_db.update_task(task_id, update_data, prepare=prepare)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return task_db.get_task(task_id)

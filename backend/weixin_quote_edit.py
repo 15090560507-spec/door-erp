@@ -1,16 +1,27 @@
 """Bounded edits to one quotation snapshot, never to the production order."""
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Literal
 
 from cn2an import cn2an
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 
+class NewLine(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    label: str = Field(default="", max_length=180)
+    price: float = Field(ge=0, le=9999999.99)
+    quantity: float | None = Field(default=None, gt=0, le=99999)
+    unit: str = Field(min_length=1, max_length=4)
+
+
 class Edit(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
-    op: Literal["set", "add", "remove", "doors", "size", "area", "framePlusTrim", "outerArea", "rename", "notice"]
+    op: Literal["set", "add", "remove", "doors", "size", "area", "framePlusTrim", "outerArea", "rename", "notice", "regroup"]
+    sources: list[str | int] | None = Field(default=None, min_length=1, max_length=12)
+    items: list[NewLine] | None = Field(default=None, min_length=1, max_length=12)
     target: str = Field(default="", max_length=80)
     price: float | None = Field(default=None, ge=0, le=9999999.99)
     quantity: float | None = Field(default=None, gt=0, le=99999)
@@ -292,7 +303,7 @@ def numeric_evidence(revision, units=()):
     return values
 
 
-def check(revision, rows=()):
+def check(revision, rows=(), *, inherited=None):
     s = compact(revision.text)
     if not revision.edits or len(revision.edits) > 12 or len(s) > 600:
         raise NeedDetail("请说明要改哪一项和改后的值。")
@@ -306,8 +317,10 @@ def check(revision, rows=()):
     words = s + "\n" + compact(revision.prior)
     if revision.semantic and re.search(r"(?:不要|不用|别|先不|暂不)(?:再)?(?:删|加|去掉|拿掉)|负\d", s):
         raise NeedDetail("涉及不执行的要求，请核对哪些项目保持原样。")
-    for change in revision.edits:
+    for index, change in enumerate(revision.edits):
         op = change.op
+        if op == "regroup":
+            raise NeedDetail("请用智能对话核对重组项目。")
         allowed = {"add": {"price", "label", "quantity", "unit"}, "set": {"target", "price", "quantity", "unit"},
                    "remove": {"target"}, "doors": {"quantity"}, "area": {"quantity"},
                    "size": {"width", "height"}, "framePlusTrim": {"price"}, "outerArea": set(),
@@ -318,7 +331,10 @@ def check(revision, rows=()):
         if op == "add" and change.label and change.price is None:
             raise NeedDetail(f"“{change.label}”的单价是多少？")
         required = allowed - ({"quantity", "unit"} if op == "add" else {"price", "quantity", "unit"} if op == "set" else set())
-        custom_unit = revision.semantic and change.unit in units and change.unit in s
+        from_rows = (inherited or {}).get(index, ())
+        if "label" in from_rows:
+            required = required - {"label"}
+        custom_unit = revision.semantic and change.unit in units and (change.unit in s or "unit" in from_rows)
         if (not required <= args <= allowed or (op == "set" and not args.intersection({"price", "quantity"}))
                 or compact(change.label) not in (words if op == "add" else s) or compact(change.target) not in words
                 or (change.unit and not custom_unit and (not re.fullmatch(UNIT, change.unit) or
@@ -398,9 +414,116 @@ def row_answer(text, options):
     return None
 
 
+# A copied line is evidence of which row the user means, never of a new price.
+_FORMULA = re.compile(
+    rf"(?<![\d.])(?P<qty>{NUM})\s*(?P<unit>[\u4e00-\u9fffA-Za-z²0-9]{{1,4}})\s*[×*xX]\s*"
+    rf"(?P<rate>{NUM})\s*元\s*/\s*(?P<per>[\u4e00-\u9fffA-Za-z²0-9]{{1,4}})\s*=\s*(?P<amount>{NUM})\s*元")
+
+
+def _check_formula(match):
+    qty, rate, amount = (Decimal(match[k]) for k in ("qty", "rate", "amount"))
+    if (unit(match["unit"]) != unit(match["per"]) or qty > 99999 or rate > 9999999.99
+            or (qty * rate).quantize(Decimal("1"), rounding=ROUND_HALF_UP) != amount):
+        raise NeedDetail("数量、单位、单价和小计对不上，请核对这一行。")
+    return qty, rate
+
+
+def source_index(source, rows):
+    target = str(source)
+    if len(target) > 80:
+        raise NeedDetail("原项目名称过长，请用行号指定。")
+    if target.isdigit():
+        if len(target) > 3:
+            raise NeedDetail("请核对原明细的行号。")
+        target = f"第{int(target)}项"
+    return row_index(target, rows)
+
+
+def _verified_input(revision, rows):
+    """Reduce a regroup to its evidence obligations, keeping originals for atomic application."""
+    text = unicodedata.normalize("NFKC", revision.text)
+    copied = set()
+    if _FORMULA.search(text):
+        for i, row in enumerate(rows, 1):
+            name = re.escape(unicodedata.normalize("NFKC", row["productName"]))
+            prefix = re.compile(rf"(?<!\d){i:02d}\s+{name}\s+")
+            header = prefix.search(text)
+            formula = header and _FORMULA.match(text, header.end())
+            if not formula:
+                continue
+            qty, rate = _check_formula(formula)
+            if (qty != Decimal(str(row.get("quantity") or 1)) or rate != Decimal(str(row["unitPrice"]))
+                    or unit(formula["unit"]) != unit(row["unit"])):
+                raise NeedDetail(f"粘贴的 {i:02d} 与当前报价不一致，请核对最新明细。")
+            copied.add(i - 1)
+            text = text[:header.start()] + " " + text[formula.end():]
+
+    grouped, ordinary, checks, inherited = set(), set(), [], {}
+    for edit in revision.edits:
+        if edit.op != "regroup":
+            if edit.target and (copied or any(e.op == "regroup" for e in revision.edits)):
+                index = row_index(edit.target, rows)
+                ordinary.add(index)
+                if index in copied:
+                    # Reinsert only the row reference for the existing evidence validator.
+                    text = edit.target + "，" + text
+            checks.append(edit)
+            continue
+        if (set(edit.model_dump(exclude_defaults=True)) != {"op", "sources", "items"}
+                or not edit.sources or not edit.items):
+            raise NeedDetail("重组明细需给出原项目和新的计价项目。")
+        original_units = set()
+        for source in edit.sources:
+            i = source_index(source, rows)
+            row = rows[i]
+            if i in grouped or row.get("pricingRole"):
+                raise NeedDetail("仅可重组不同的配件或费用行，门体和联动计价行请单独核对。")
+            grouped.add(i)
+            original_units.add(row.get("unit"))
+            if i in copied:
+                continue
+            literal = str(source)
+            if literal.isdigit():
+                search = re.sub(r"(?<![十百千万])[一二两三四五六七八九十](?=项|条|行)", normalize_count, text)
+                match = re.search(rf"(?<![\d.a-zA-Z*-])(?:第\s*)?0?{i+1}(?![\d.]|套|元|每|/)(?:项|行|条)?", search)
+                if not match:
+                    raise NeedDetail("请核对要重组的原明细行号或品名。")
+                literal = match[0]
+            checks.append(Edit(op="remove", target=literal))
+        for item in edit.items:
+            if not item.label and len(edit.items) != 1:
+                raise NeedDetail("拆分后的每一项需要品名和单价。")
+            # An omitted combined name is constructed only from verified live row names.
+            from_rows = set()
+            if not item.label:
+                from_rows.add("label")
+            if original_units == {item.unit}:
+                from_rows.add("unit")
+            inherited[len(checks)] = from_rows
+            checks.append(Edit(op="add", **item.model_dump()))
+    if grouped & ordinary or copied - (ordinary | grouped):
+        raise NeedDetail("有原明细未处理或被重复调整，请核对需要保留的项目。")
+
+    formulas = list(_FORMULA.finditer(text))
+    eligible = [e for e in checks if e.op in {"add","set"} and e.price is not None]
+    for match in reversed(formulas):
+        qty, rate = _check_formula(match)
+        candidate = next((e for e in eligible if Decimal(str(e.price)) == rate
+                          and Decimal(str(e.quantity or 1)) == qty and unit(e.unit) == unit(match["unit"])), None)
+        if not candidate:
+            raise NeedDetail("新明细的数量、单价或单位与原话不符，请核对。")
+        eligible.remove(candidate)
+        count = str(qty) if candidate.quantity is not None else ""
+        text = text[:match.start()] + f" {count} {match['unit']}，{rate}元 " + text[match.end():]
+    check(replace(revision, text=text, edits=checks), rows, inherited=inherited)
+
+
 def resolve_edits(revision, rows):
     """Validate the original numbers first. A follow-up may only select a compatible row."""
-    check(revision, rows)
+    if revision.semantic and (any(e.op == "regroup" for e in revision.edits) or "=" in revision.text or "＝" in revision.text):
+        _verified_input(revision, rows)
+    else:
+        check(revision, rows)
     edits = []
     for edit in revision.edits:
         if edit.row is not None:
@@ -490,6 +613,7 @@ def apply_changes(quote, edits):
     rows = group["items"]
     door, = [r for r in rows if r.get("pricingRole") == "mainDoor"]
     pending = []
+    replacements = {}
     removed, touched = set(), set()
     basis = ""
     for e in edits:
@@ -508,6 +632,13 @@ def apply_changes(quote, edits):
             group["doorQuantity"] = int(e.quantity)
         elif e.op == "notice":
             quote["noticeText"] = e.label
+        elif e.op == "regroup":
+            indices = [source_index(source, rows) for source in e.sources]
+            removed.update(indices)
+            combined = "+".join(rows[i]["productName"] for i in indices)
+            replacements[min(indices)] = [
+                dict(productName=item.label or combined, quantity=item.quantity or 1, unit=unit(item.unit),
+                     unitPrice=item.price, pricingRole="", category="配件") for item in e.items]
         elif e.op == "add":
             if any(compact(e.label) == compact(row["productName"]) for row in rows + pending):
                 raise NeedDetail(f"已有“{e.label}”，请改数量或单价，避免重复收费。")
@@ -536,5 +667,15 @@ def apply_changes(quote, edits):
                     if row is door and e.price <= 0:
                         raise NeedDetail("门体单价必须大于零。")
                     row["unitPrice"] = e.price
-    group["items"] = [r for i, r in enumerate(rows) if i not in removed] + pending
+    retained = [r for i, r in enumerate(rows) if i not in removed] + pending
+    names = {compact(r["productName"]) for r in retained}
+    for index, items in sorted(replacements.items(), reverse=True):
+        for row in items:
+            name = compact(row["productName"])
+            if not name or name in names or len(name) > 180 or name.startswith(("=", "+", "@")):
+                raise NeedDetail("重组后的品名重复、过长或无效，请核对。")
+            names.add(name)
+        position = sum(i not in removed for i in range(index))
+        retained[position:position] = items
+    group["items"] = retained
     return basis

@@ -33,6 +33,8 @@ def setup(tmp_path, monkeypatch):
     app = FastAPI()
     app.include_router(wx.router)
     app.state.sync_weixin_task = main._sync_weixin_task
+    app.state.confirm_weixin_revision = main._confirm_weixin_revision
+    app.state.validate_weixin_revision = main._validate_task_params
     app.state.render_weixin_sheet = Mock(return_value=b"jpg")
     user = {"uid": "A", "name": "测试销售", "role": "录入员"}
     app.dependency_overrides[auth.get_current_user] = lambda: user
@@ -189,6 +191,18 @@ def test_erp_menu_and_private_links(setup):
     assert link not in send("after", "菜单").json()["reply"]
 
 
+def approval(reply):
+    command = re.search(r"确认修改原单 \d{6}", reply)
+    assert command, reply
+    return command[0]
+
+
+def confirm_change(send, mid, text):
+    reply = send(mid, text).json()["reply"]
+    assert "修改记录已保存" in send("confirm-" + mid, approval(reply)).json()["reply"]
+    return reply
+
+
 def test_print_bound_draft_links_one_pending_drawing(setup):
     import main
     client, _, model, send = setup
@@ -235,7 +249,10 @@ def test_print_bound_draft_links_one_pending_drawing(setup):
     assert main.task_db.load_all_tasks() == [task]
     assert model.await_count == 2
     answer(model, "改成1850", dw=1850)
-    assert task["id"] in send("8", "改成1850").json()["reply"]
+    proposal = send("8", "改成1850").json()["reply"]
+    assert task["id"] in proposal and "1800 → 1850" in proposal
+    assert main.task_db.load_all_tasks() == [task]
+    assert "修改记录已保存" in send("apply", approval(proposal)).json()["reply"]
     updated, = main.task_db.load_all_tasks()
     assert updated["id"] == task["id"] and updated["params"]["dw"] == 1850
     assert len(updated["history"]) == 1 and updated["status"] == "待绘制"
@@ -343,8 +360,9 @@ def test_never_replace_erp_changes(preview, change):
     main.task_db.update_task(task_id, change)
     original = main.task_db.load_all_tasks()
     answer(model, "改成1850", dw=1850)
-    assert "未覆盖" in send("edit", "改成1850").json()["reply"]
-    assert send("sheet2", "生成线稿").headers["x-door-sync"] == "check"
+    reply = send("edit", "改成1850").json()["reply"]
+    assert ("不能覆盖" in reply if "status" in change else "待确认" in reply), reply
+    assert send("sheet2", "生成线稿").headers["x-door-sync"] == "ok"
     assert main.task_db.load_all_tasks() == original
     send("new", "新单：改成1850")
     assert task_id not in send("view", "查看草稿").json()["reply"]
@@ -491,7 +509,7 @@ def test_order_material_color_reaches_provider_and_matches_only_exact_code(previ
     color = material(tmp_path, "颜色", "2.5")
     handle = material(tmp_path, "拉手", "新标配拉手", ["标配"])
     answer(model, "颜色改为2.5号色", ys="2.5号色")
-    send("color", "颜色改为2.5号色")
+    confirm_change(send, "color", "颜色改为2.5号色")
     monkeypatch.delenv("WEIXIN_AGENT_MODE")
     tool_reply(model, "effect")
     offer = send("offer", "生成效果图").json()["reply"]
@@ -1569,6 +1587,7 @@ def test_agent_previous_compare_date_and_dimension_change(preview, setup):
     reply = send("adjust", "其他不变，高度增加100").json()["reply"]
     assert "2120 → 2220 mm" in reply
     assert send("adjust", "其他不变，高度增加100").json()["reply"] == reply
+    assert "修改记录已保存" in send("confirm-height", approval(reply)).json()["reply"]
     assert "870 × 2220" in setup[0].get(PATH + "/drafts").json()["items"][0]["dimensions"]
     tool_reply(model, "resize", axis="dh", delta=-50)
     assert "2220 → 2170" in send("minus", "再把门框高度减少50毫米").json()["reply"]
@@ -1695,7 +1714,7 @@ def test_quote_preview_labels_different_styles_and_project(preview, quotes):
     send, _, _, model = preview
     text = "项目名称湖畔花园，正面拼接模压竖条，反面平板"
     answer(model, text, gdmc="湖畔花园", zmks="拼接模压竖条", fmks="平板")
-    send("edit", text)
+    confirm_change(send, "edit", text)
     info = send("price", "单价1000/平方").json()["reply"]
     assert "项目名称：湖畔花园" in info
     assert "正面款式：拼接模压竖条\n反面款式：平板" in info
@@ -1815,13 +1834,122 @@ def test_auto_shared_without_print_and_live_edit(preview, setup, quotes, monkeyp
     assert "台州林虹" not in send("own", "最近草稿", peer="b").json()["reply"]
     assert "3000 元" in send("offer", "给台州林虹报价 单价1500", peer="b").json()["reply"]
     answer(model, "宽改成1100", dw=1100)
-    assert task["id"] in send("change", "宽改成1100").json()["reply"]
+    proposal = send("change", "宽改成1100").json()["reply"]
+    assert task["id"] in proposal and main.task_db.get_task(task["id"]) == task
+    assert "修改记录已保存" in send("approve-change", approval(proposal)).json()["reply"]
     assert "没有有效" in send("stale", "确认报价", peer="b").json()["reply"]
     assert "1100" in send("live", "查看台州林虹的信息", peer="b").json()["reply"]
     assert not quotes.get_all()
     assert len(main.task_db.load_all_tasks()) == 2 and main.task_db.get_task(task["id"])["params"]["dw"] == 1100
     render.assert_not_called()
     setup[0].app.state.render_weixin_sheet.assert_not_called()
+
+
+def test_explicit_revision_is_private_preview_with_audit(preview, setup, monkeypatch):
+    import main
+    send, _, _, model = preview
+    task, = main.task_db.load_all_tasks()
+    bind_colleague(setup, monkeypatch)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    text = "把杭州张老板这单宽改成1900，给车间留个话：门内侧预留两处走线孔"
+    model.side_effect = [
+        decision(tool={"name": "revise", "target": {"customer": "杭州张老板"}}),
+        decision(fields={"dw": {"value": 1900, "quote": "宽改成1900"},
+                         "sm": {"value": "门内侧预留两处走线孔", "quote": "门内侧预留两处走线孔"}})]
+    reply = send("suggest", text, peer="b").json()["reply"]
+    command = approval(reply)
+    assert "1800 → 1900" in reply and "车间生产批注" in reply
+    assert "未修改" in send("wrong", command, peer="a").json()["reply"]
+    assert "未修改" in send("plain", "确认", peer="b").json()["reply"]
+    assert "未修改" in send("quoted", command, peer="b", quoted=True).json()["reply"]
+    assert send("preview", "预览修改稿", peer="b").content == b"jpg"
+    form = setup[0].app.state.render_weixin_sheet.call_args.args[0]
+    assert form["dw"] == 1900 and form["sm"] == "门内侧预留两处走线孔"
+    assert main.task_db.load_all_tasks() == [task]
+    saved = send("accept", command, peer="b").json()["reply"]
+    assert "修改记录已保存" in saved
+    assert send("accept", command, peer="b").json()["reply"] == saved
+    assert "未修改" in send("repeat", command, peer="b").json()["reply"]
+    updated, = main.task_db.load_all_tasks()
+    assert updated["params"] == form and updated["weixin_account"] == task["weixin_account"]
+    log, = updated["history"]
+    assert "微信" in log["modified_by"] and "销售乙（B）" in log["modified_by"] and log["modified_at"]
+    assert {"field":"dw", "label":"门框总宽", "old":"1800", "new":"1900"} in log["changes"]
+    assert {"field":"sm", "label":"车间生产批注", "old":"", "new":"门内侧预留两处走线孔"} in log["changes"]
+    assert "门内侧预留两处走线孔" in send("check", "查看草稿").json()["reply"]
+
+
+@pytest.mark.parametrize("reason", ["cancel", "time", "switch", "web", "role", "delete"])
+def test_revision_cannot_survive_context_change(preview, setup, monkeypatch, reason):
+    import main
+    send, _, _, model = preview
+    task, = main.task_db.load_all_tasks()
+    answer(model, "总宽加到1990", dw=1990)
+    command = approval(send("suggest", "总宽加到1990").json()["reply"])
+    if reason == "time":
+        with wx.db() as con:
+            con.execute("UPDATE order_revisions SET expires=0")
+    elif reason == "web":
+        main.task_db.update_task(task["id"], {"params": {**task["params"], "dh": 2410}})
+    elif reason == "delete":
+        main.task_db.delete_task(task["id"])
+    elif reason == "role":
+        monkeypatch.setattr(wx.user_db, "load_all_users", lambda: {"A": {"role": "初审员"}})
+    else:
+        send("leave", "新单" if reason == "switch" else "取消修改")
+    before = main.task_db.load_all_tasks()
+    response = send("confirm", command)
+    assert response.status_code == 403 if reason == "role" else "未修改" in response.json()["reply"]
+    assert main.task_db.load_all_tasks() == before
+
+
+def test_workshop_notes_and_revised_offer(preview, monkeypatch):
+    import main
+    send, _, _, model = preview
+    text = "内包套80，内左右压框0上压框0，内套工字形，批注：下口留槽"
+    answer(model, text, sm="下口留槽", has_inner=True, trim_back_in=80, trim_style_inner="工字形包套",
+           overlap_back_lr=0, overlap_back_top=0)
+    first = send("first-edit", text).json()["reply"]
+    original = approval(first)
+    assert "80/80/0/0mm" in first, first
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.side_effect = [decision(tool={"name":"revise"}),
+                         decision(fields={"sm":{"value":"内侧打胶", "quote":"内侧打胶", "mode":"append"}})]
+    second = send("second-edit", "批注再加一条：内侧打胶").json()["reply"]
+    assert "下口留槽\n内侧打胶" in second, second
+    assert "未修改" in send("wrong", original).json()["reply"]
+    assert "修改记录已保存" in send("right", approval(second)).json()["reply"]
+    task, = main.task_db.load_all_tasks()
+    assert task["params"]["sm"] == "下口留槽\n内侧打胶"
+    assert "80/80/0/0mm" in send("after", "查看草稿").json()["reply"]
+
+
+def test_revision_rechecks_under_task_lock(preview, setup):
+    import main
+    send, _, _, model = preview
+    task, = main.task_db.load_all_tasks()
+    answer(model, "总宽改到1960", dw=1960)
+    cmd = approval(send("request", "总宽改到1960").json()["reply"])
+    def interleave(*args):
+        main.task_db.update_task(task["id"], {"confirm_status": "已确认"})
+        main._confirm_weixin_revision(*args)
+    setup[0].app.state.confirm_weixin_revision = interleave
+    assert "未修改" in send("accept", cmd).json()["reply"]
+    current = main.task_db.get_task(task["id"])
+    assert current["params"] == task["params"] and not current["history"]
+
+
+def test_workshop_notes_only_ask_once_and_keep_manual_width(setup):
+    client, _, model, send = setup
+    send("bind", client.post(PATH + "/code").json()["command"])
+    answer(model, "上海张老板", dhdw="上海张老板")
+    assert "车间生产批注（可跳过）" in send("cust", "上海张老板").json()["reply"]
+    answer(model, "车间预留插销孔", sm="预留插销孔")
+    assert "车间生产批注（可跳过）" not in send("note", "车间预留插销孔").json()["reply"]
+    assert "车间生产批注（手填）：预留插销孔" in send("check", "查看草稿").json()["reply"]
+    reviewed = wx.review([{"key": k, "value": v} for k, v in dict(
+        has_outer=True, sel_hys="可拆卸合页", sel_nk="外开", overlap_front_top=20).items()], [])
+    assert reviewed.form["overlap_front_top"] == 20 and reviewed.form["overlap_front_lr"] == 10
 
 
 def test_chat_dialogue_does_not_write_order_or_leak(preview, setup, quotes, monkeypatch):
@@ -2276,6 +2404,58 @@ def test_wx_revision_mismatched_name_cancel_and_switch(numbered_quote, quotes):
     assert not quotes.get_all()
 
 
+def test_quote_regroup_pasted_detail_and_split(preview, quotes, monkeypatch):
+    send, _, _, model = preview
+    send("rate", "单价1500/平方")
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    lock, handle = "安志杰AF-12", "铝雕滑盖拉手150*300"
+    package = handle + "+" + lock
+    tool_reply(model, "quote_edit", edits=[{"op":"add", "label":name, "unit":"套", "price":price}
+                                          for name, price in [(lock,680),(handle,1999),("墙厚超宽",1000)]])
+    before = send("items", f"加{lock} 680元/套，{handle} 1999元/套，墙厚超宽 1000元/套").json()["reply"]
+    assert "04　墙厚超宽" in before, before
+    text = (f"02　{lock}\n1 套 × 680 元/套 = 680 元\n03　{handle}\n"
+            f"1 套 × 1999 元/套 = 1999 元 改成一项 {package} 1 套 × 1680 元/套 = 1680 元")
+    tool_reply(model, "quote_edit", edits=[{"op":"regroup", "sources":[2,3],
+               "items":[{"label":package,"unit":"套","price":1680,"quantity":1}]}])
+    reply = send("regroup", text).json()["reply"]
+    assert "02　" + package in reply and "03　墙厚超宽" in reply and "04　" not in reply, reply
+    assert "1 套 × 1680 元/套 = 1680 元" in reply and "报价合计：9160 元" in reply
+    assert not quotes.get_all()
+    assert send("accept", "确认报价").headers["x-door-quote"] == "1"
+    tool_reply(model, "quote_edit", edits=[{"op":"regroup", "sources":[2],
+               "items":[{"label":"拉手","unit":"套","price":1200},{"label":"锁具","unit":"套","price":480}]}])
+    reply = send("split", "02拆成两项，拉手1200元/套，锁具480元/套").json()["reply"]
+    assert "02　拉手" in reply and "03　锁具" in reply and "04　墙厚超宽" in reply, reply
+    assert quotes.get_by_id(1)["doorGroups"][0]["items"][1]["productName"] == package
+
+
+@pytest.mark.parametrize("source,price,total", [
+    ([2, 2],680,1680), ([1, 3],680,1680), ([2, 3],660,1680), ([2, 3],680,1600),
+])
+def test_regroup_never_drops_stale_prices_or_other_rows(source, price, total):
+    rows = [{"productName":"门体","pricingRole":"mainDoor"},
+            {"productName":"锁具","quantity":1,"unit":"套","unitPrice":680},
+            {"productName":"拉手","quantity":1,"unit":"套","unitPrice":1999}]
+    text = (f"02 锁具\n1套×{price}元/套={price}元\n03 拉手\n1套×1999元/套=1999元\n"
+            f"合一项 锁具+拉手 1套×1680元/套={total}元")
+    edit = pricing.Edit(op="regroup", sources=source, items=[{"label":"锁具+拉手","price":1680,"unit":"套"}])
+    with pytest.raises(pricing.NeedDetail):
+        pricing.resolve_edits(pricing.Revision(text, [edit], semantic=True), rows)
+
+
+def test_regroup_spoken_row_numbers_inherit_verified_names_and_unit():
+    rows = [{"productName":"门体","pricingRole":"mainDoor"},
+            {"productName":"锁具","quantity":1,"unit":"套","unitPrice":680},
+            {"productName":"拉手","quantity":1,"unit":"套","unitPrice":1999}]
+    group = {"items":rows}
+    edit = pricing.Edit(op="regroup", sources=[2,3], items=[{"price":1380,"unit":"套"}])
+    change = pricing.Revision("第二项和第三项合一项，算1380元", [edit], semantic=True)
+    pricing.apply_changes({"doorGroups":[group]}, pricing.resolve_edits(change, rows))
+    assert [r["productName"] for r in group["items"]] == ["门体", "锁具+拉手"]
+    assert group["items"][1]["unitPrice"] == 1380
+
+
 def test_wx_revision_multiple_edits_follow_up_and_version(preview, quotes, monkeypatch):
     send, render, _, model = preview
     send("line", "生成线稿")
@@ -2306,7 +2486,7 @@ def test_wx_revision_uses_web_pricing_modes_without_changing_cad(preview, quotes
     text = "外包套160工字形，内包套60斜包套"
     answer(model, text, has_outer=True, trim_front_in=160, trim_style_outer="工字形",
            has_inner=True, trim_back_in=60, trim_style_inner="斜包套")
-    send("trim", text)
+    confirm_change(send, "trim", text)
     send("price", "单价1000/平方")
     changed = send("frame", "改按门框面积，门套另算每平500").json()["reply"]
     assert "门体（门框面积）" in changed and "外包套" in changed and "内包套" in changed and "× 500 元" in changed
@@ -2380,15 +2560,15 @@ def test_quote_uses_actual_outer_size_minimum_and_count(preview, quotes):
     text = "改为单门，宽870高2120，内包套60斜包套，2樘"
     answer(model, text, door_type="单门", dw=870, dh=2120, has_inner=True,
            trim_back_in=60, trim_style_inner="斜包套", sl="2")
-    send("edit", text)
+    confirm_change(send, "edit", text)
     info = send("price", "每平1000，帮我算一下").json()["reply"]
     assert "950 × 2160" in info and "2.0520 ㎡" in info and "4104 元" in info
     answer(model, "改为内开，可拆卸合页", sel_nk="内开", sel_hys="可拆卸合页")
-    send("hinge", "改为内开，可拆卸合页")
+    confirm_change(send, "hinge", "改为内开，可拆卸合页")
     info = send("detachable", "单价1000/平方").json()["reply"]
     assert "970 × 2170" in info and "2.1049 ㎡" in info and "4210 元" in info
     answer(model, "不要内包套", has_inner=False)
-    send("edit2", "不要内包套")
+    confirm_change(send, "edit2", "不要内包套")
     assert "没有有效" in send("stale", "确认报价").json()["reply"]
     info = send("price2", "改成1100元/㎡").json()["reply"]
     assert "2 ㎡起算" in info and "4400 元" in info
@@ -2401,7 +2581,7 @@ def test_quote_dual_trim_uses_cad_contours_and_linked_price(preview, quotes):
     text = "外包套160工字形，内包套60斜包套"
     answer(model, text, has_outer=True, trim_front_in=160, trim_style_outer="工字形",
            has_inner=True, trim_back_in=60, trim_style_inner="斜包套")
-    send("trim", text)
+    confirm_change(send, "trim", text)
     info = send("offer", "单价1000/平方").json()["reply"]
     assert "内门套（另计）" in info and "× 700 元" in info
     assert send("ok", "确认报价").content == b"quote-jpeg"
@@ -2562,7 +2742,7 @@ def test_upgrade_keeps_existing_front_for_order(preview, setup):
 def test_pre_fix_trim_render_is_not_reused_or_billed_without_confirmation(preview):
     send, render, _, model = preview
     answer(model, "外包套160工字形", has_outer=True, trim_front_in=160, trim_style_outer="工字形")
-    send("trim", "外包套160工字形")
+    confirm_change(send, "trim", "外包套160工字形")
     send("preview", "生成效果图")
     send("ok", "确认")
     task = effect.render_db.list_tasks()[0]
@@ -2618,7 +2798,7 @@ def test_back_only_cancel_expiry_and_edits(preview, setup):
     assert line.call_args.args[1] == "back"
     assert set(setup[0].app.state.render_weixin_order.call_args.args[1]) == {"back"}
     answer(model, "改宽1850", dw=1850)
-    send("8", "改宽1850")
+    confirm_change(send, "8", "改宽1850")
     assert "2 张" in send("9", "生成双面效果图订单").json()["reply"]
     render.assert_called_once()
     assert wx.drawing_request("宽改1850再生成正面效果图订单") is None
@@ -2673,7 +2853,10 @@ def test_delivery_invalidated_by_order_change_or_manual_retrieval(preview, actio
         wx.unbind({"uid": "A"})
     else:
         answer(model, action, dw=1850)
-        send("next", action)
+        if action == "改宽1850":
+            confirm_change(send, "next", action)
+        else:
+            send("next", action)
     assert send("poll", "", delivery=ticket).json() == {"status": "stale"}
     render.assert_called_once()
 
@@ -2722,7 +2905,7 @@ def test_real_order_plot_preserves_other_view_and_annotation_area(preview, setup
 
     render.side_effect = fake_render
     answer(model, "外包套160工字形", has_outer=True, trim_front_in=160, trim_style_outer="工字形")
-    send("trim", "外包套160工字形")
+    confirm_change(send, "trim", "外包套160工字形")
     assert "2 张" in send("both", "生成正面、反面效果图订单").json()["reply"]
     response = send("ok", "确认")
     assert response.headers["content-type"] == "image/jpeg", response.text[:150]
@@ -2767,7 +2950,8 @@ def test_panel_message_draws_two_real_back_stripes_not_title_text(preview, setup
     send, _, _, model = preview
     text = "反面款式：品借款，背面门板设置：三列式，锁边180mm 中间板子100mm竖条款  指纹锁：无"
     answer(model, text, fmks="品借款，三列式，锁边180mm 中间板子100mm竖条款", fingerprint_lock="无")
-    reply = send("panel", text).json()["reply"]
+    confirm_change(send, "panel", text)
+    reply = send("panel-result", "查看草稿").json()["reply"]
     assert "反面款式：品借款" in reply and "反面门板B区填充：竖条" in reply
     plot = setup[0].app.state.render_weixin_sheet = Mock(wraps=main._weixin_sheet)
     response = send("print", "生成线稿图！")
@@ -2805,7 +2989,7 @@ def test_panel_edit_does_not_replace_product_name_and_old_fields_block_print(pre
     send, _, _, model = preview
     text = "正面门板设置：三列式，锁边160毫米，中间区宽80mm竖条"
     answer(model, text, zmks="竖条款")
-    send("panel", text)
+    confirm_change(send, "panel", text)
     plot = setup[0].app.state.render_weixin_sheet = Mock(return_value=b"jpg")
     send("print", "生成线稿")
     form = plot.call_args.args[0]
@@ -3187,7 +3371,10 @@ def test_effect_rejects_cancel_expiry_changes_and_ambiguous_replies(preview):
             effect.render_db.update_model_config(config["id"], {"name": "新配置"})
         else:
             answer(model, step, **({"dw": 1850} if "1850" in step else {}))
-            send(step, step)
+            if "1850" in step:
+                confirm_change(send, step, step)
+            else:
+                send(step, step)
         assert "未调用" in send("approve" + step, "确认生成效果图").json()["reply"]
     assert "1850" in send("last", "生成效果图").json()["reply"]
     effect.render_db.model_configs.save([])

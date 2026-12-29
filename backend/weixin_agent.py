@@ -55,6 +55,8 @@ set 可只改 price 或 quantity；add 可加 unit 和 quantity；remove 只给 
 doors 用 quantity 改订购樘数；size 用 width 和 height 改计价毫米尺寸；area 用 quantity 改门体计价面积；
 framePlusTrim 用 price 写门套每平单价，门框和门套分算；outerArea 切回外围面积；
 rename 用 target 和 label 改明细品名；notice 用 label 替换报价备注。不要补默认值、计算金额或写部分修改，信息不足 edits 传 []。
+重组配件用 regroup，sources 列出原行号或原品名，items 列出新项目（label、price、unit、quantity）。
+合并或拆分后未涉及的项目保持不动，复制的旧明细不是新费用，等号后是小计，不是另一笔单价。
 sheet 黑白线稿，effect 单张效果图，front/back/both 带正面/背面/双面效果图的订单，view 取效果图或查进度；
 edit 在上一张图上做局部调整，不是从头生成。context.render.previousMode 表示本单上次渲染的版式，
 preview 是单图，front/back/both 是正面/背面/双面效果图订单。followingImage 为真表示正在接着讨论上一次出图。
@@ -93,7 +95,7 @@ class Reference(BaseModel):
 class Tool(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     name: Literal["chat", "quote_and_render", "orders", "open", "lookup", "compare", "quote_count", "quote_info", "quote_image",
-                  "price", "quote_edit", "quote_items", "sheet", "render", "effect", "front", "back", "both", "view", "edit", "resize", "darken", "lighten", "clarify"]
+                  "price", "quote_edit", "quote_items", "sheet", "render", "effect", "front", "back", "both", "view", "edit", "resize", "revise", "darken", "lighten", "clarify"]
     target: Reference = Field(default_factory=Reference)
     other: Reference | None = None
     unitPrice: float | None = Field(default=None, gt=0, le=9999999.99, allow_inf_nan=False)
@@ -429,7 +431,7 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
     rows = con.execute("SELECT d.*, f.rowid AS visited, f.action FROM drafts d LEFT JOIN focus f ON f.draft_id=d.id "
                        "WHERE d.uid=? AND d.generation=? ORDER BY f.rowid DESC, d.updated DESC",
                        (uid, generation)).fetchall()
-    shared = name in {"open", "lookup", "sheet", "front", "back", "both", "effect", "inherit", "edit",
+    shared = name in {"open", "lookup", "sheet", "front", "back", "both", "effect", "inherit", "edit", "revise", "resize",
                       "price", "quote_items", "quote_info", "quote_image", "quote_edit"}
     names = mentioned_customers(text, rows)
     active = next((r for r in rows if r["active"]), None)
@@ -480,6 +482,8 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
         return Plan(row, view=True)
     if name == "lookup":
         return Plan(row) if result.get("lookup") else Plan(reply=UNCLEAR)
+    if name == "revise":
+        return Plan(row)
     if name == "resize":
         return resize(tool, text, row, labels)
     if name == "quote_edit":

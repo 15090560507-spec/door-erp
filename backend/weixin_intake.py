@@ -27,6 +27,7 @@ import weixin_design
 import weixin_effect
 import weixin_orders
 import weixin_tasks
+import weixin_revision as revision
 import weixin_quote
 import weixin_quote_edit
 
@@ -72,6 +73,9 @@ def db():
                 CREATE INDEX IF NOT EXISTS inbox ON drafts(uid,updated);
                 CREATE TABLE IF NOT EXISTS retired_drafts AS SELECT * FROM drafts WHERE 0;
                 CREATE TABLE IF NOT EXISTS focus (draft_id TEXT PRIMARY KEY, action TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS order_revisions (
+                    generation TEXT PRIMARY KEY, draft_id TEXT, task_id TEXT, version TEXT,
+                    patch TEXT, code TEXT, expires INTEGER);
                 CREATE TABLE IF NOT EXISTS agent_turns (generation TEXT, scope TEXT, created INTEGER,
                     question TEXT, answer TEXT);
                 CREATE INDEX IF NOT EXISTS turn_scope ON agent_turns(generation,scope);
@@ -113,6 +117,10 @@ def db():
             con.execute("DELETE FROM drafts WHERE updated < ?", (cutoff,))
             con.execute("DELETE FROM retired_drafts WHERE updated < ?", (cutoff,))
             weixin_tasks.reconcile(con)
+            con.execute("DELETE FROM order_revisions WHERE expires<=? OR NOT EXISTS "
+                        "(SELECT 1 FROM drafts d JOIN bindings b ON d.generation=b.generation AND d.uid=b.uid "
+                        "WHERE d.id=order_revisions.draft_id AND d.active=1 AND b.generation=order_revisions.generation "
+                        "AND json_extract(d.content,'$.taskId')=order_revisions.task_id)", (int(time.time()),))
             brain.cleanup(con)
             con.execute("DELETE FROM paired_renders WHERE expires<=? OR generation NOT IN (SELECT generation FROM bindings) "
                         "OR source_id NOT IN (SELECT id FROM drafts WHERE active=1) OR NOT EXISTS "
@@ -319,6 +327,7 @@ OPTIONAL_GROUPS = {
     "五金": ("handle_size", "hysl", "lock_core_height"),
     "结构": ("sel_qc", "glass_spec", "has_pillar", "has_outer", "has_inner"),
     "安装": ("frame_assembly", "installation_method"),
+    "车间": ("sm",),
 }
 
 
@@ -329,10 +338,10 @@ class Review(NamedTuple):
     form: dict
 
 
-def review(fields, questions, asked=()):
+def review(fields, questions, asked=(), *, base=None):
     patch = {f["key"]: f["value"] for f in fields}
     try:
-        result = subprocess.run(["node", str(RULES)], input=json.dumps({"patch": patch}),
+        result = subprocess.run(["node", str(RULES)], input=json.dumps({"patch": patch, "base": base}),
                                 capture_output=True, encoding="utf8", check=True, timeout=8)
         report = json.loads(result.stdout)
         issues, defaults, checks = report["issues"], report["defaults"], report["checks"]
@@ -392,10 +401,18 @@ def print_hint():
     return "可发“生成线稿”、“生成正面效果图订单”，或发单价报价。"
 
 
-def summary(draft):
+def summary(draft, form=None):
+    details = describe([f for f in draft["fields"] if f["key"] != "sm"])
     if draft.get("erpVersion"):
-        return "【ERP 绘图任务】\n" + describe(draft["fields"])
-    return (describe(draft["fields"]) or "尚未识别到明确参数。") + "\n" + (
+        return "【ERP 绘图任务】\n" + details + "\n" + revision.notes(weixin_tasks.live_form(draft))
+    if not draft["question"]:
+        task = weixin_tasks.catalog().get(draft["taskId"]) if draft.get("taskId") else None
+        if task:
+            form = task["params"]
+        details += "\n" + revision.notes(form or {f["key"]: f["value"] for f in draft["fields"]})
+    else:
+        details += "\n车间生产批注（手填）：" + str(next((f["value"] for f in draft["fields"] if f["key"] == "sm"), "") or "未填写")
+    return details + "\n" + (
         draft["question"] or "必填项已齐。" + print_hint())
 
 
@@ -554,9 +571,11 @@ async def advance(body, draft, result):
         answers = [describe([fields[k]]) if k in fields else f"{FIELDS[k]}：未填写" for k in result["lookup"]]
         prefix = f"ERP 任务 {draft['taskId']}：" if draft.get("erpVersion") else "当前草稿："
         return None, prefix + "，".join(answers) + "。", None
-    if draft.get("erpVersion"):
-        return None, "当前查看的是 ERP 原单，未修改图纸。可出线稿、生成效果图或报价。另开请发“新单：客户和参数”。", None
+    if draft.get("taskId"):
+        return None, "当前查看的是 ERP 原单，这条消息没有改动订单。请说明要核对的参数或修改要求。", None
     updates = {f["key"]: f for f in result["fields"]}
+    if "sm" in updates:
+        updates["sm"]["value"] = revision.note_value(updates["sm"], fields.get("sm", {}).get("value"))
     old = fields.get("dhdw", {}).get("value")
     name = updates.get("dhdw", {}).get("value")
     if draft["turn"] and (result.get("orderIntent") in ("new", "clarify") or (old and name and name != old)):
@@ -611,7 +630,7 @@ async def advance(body, draft, result):
         if draft["turn"] and not draft["question"] and updates:
             return data, "\n\n".join(filter(None, (
                 "已更新：" + describe(updates.values()) + "。" + print_hint(), note))), report.form
-        return data, "\n\n".join(filter(None, (summary(data), note))), report.form
+        return data, "\n\n".join(filter(None, (summary(data, report.form), note))), report.form
     return data, received(updates.values()) + "\n" + prompt, None
 
 
@@ -746,6 +765,9 @@ async def receive(body: Message, request: Request):
         await run_in_threadpool(review, [], [])
         return {"reply": "西州 ERP 接单服务已连接，表单规则可用。"}
     async with locks[int(body.peer[:2], 16) % len(locks)]:
+        handled = await revision.control(db, body, request.app.state, check_user)
+        if handled is not None:
+            return handled
         with db() as con:
             binding = con.execute("SELECT * FROM bindings WHERE peer=?", (body.peer,)).fetchone()
             code = re.fullmatch(r"绑定\s*([0-9a-fA-F]{12})", body.text)
@@ -767,6 +789,7 @@ async def receive(body: Message, request: Request):
             if receipt:
                 return {"reply": receipt["reply"]}
             utterance = body.text
+            prior_revision = revision.pending(con, generation)
             job, chosen, notice = brain.pending_action(con, binding, body)
             if not body.images and body.text == "清空对话记忆":
                 con.execute("DELETE FROM agent_turns WHERE generation=?", (generation,))
@@ -1138,6 +1161,10 @@ async def receive(body: Message, request: Request):
                     quote_action = weixin_quote.Revision(body.text, [])
                 if plan.change:
                     result = {"fields": [plan.change], "questions": []}
+                elif tool_action == "revise":
+                    result = await understand(body, draft, agent={"phase": "intake", "turns": []})
+                    if result.get("drawing") or result.get("tool") or result.get("orderIntent") in ("new", "clarify"):
+                        navigation_reply = "请核对是修改当前单还是另开新单。原单未修改。"
             elif unresolved:
                 navigation_reply = unresolved
             elif ask and not result.get("lookup"):
@@ -1208,11 +1235,16 @@ async def receive(body: Message, request: Request):
         data = None
         sheet = None
         sync_form = None
+        proposal = None
         sheet_headers = {"Cache-Control": "no-store"}
         effect = None
         quote = None
+        pending_price = (prior_revision and current and prior_revision["draft_id"] == current["id"]
+                         and not job and quote_action and quote_action not in {"cancel", "confirm", "view"})
         if navigation_reply:
             reply = navigation_reply
+        elif pending_price:
+            reply = "修改稿与 ERP 原单不一致，暂未报价。请先按上条提示确认修改，或发「取消修改」后按原单报价。"
         elif quote_action:
             if quote_action in {"confirm", "view"} and "image/jpeg" not in request.headers.get("accept", ""):
                 return {"reply": "请先更新微信接单插件，再获取报价单图片。"}
@@ -1237,6 +1269,7 @@ async def receive(body: Message, request: Request):
                      "\n改图示例：修改效果图：铜色再深一点"
                      "\n切单：最近订单、切换到客户名。可直接发“生成客户名的报价单，单价1500”。"
                      "\n共享绘图：资料填齐自动同步。可发“查看客户名的订单”“生成客户名的报价”或“ERP #任务编号 生成线稿”。"
+                     "\n改原单：先核对差异，可发「预览修改稿」。只有单独回复本次专用确认码指令才会写入并留记录。"
                      "\n报价示例：给这单报价，单价1000元/平方。核对后发“确认报价”，取图发“查看报价单”。"
                      "\n指定明细：门体每平1500，拉手和锁合计2000元一套，其他不报。"
                      "\n改报价：第2项单价改为100，数量改为2套。也可发“修改单樘明细”查看可改项目。"
@@ -1291,6 +1324,12 @@ async def receive(body: Message, request: Request):
         else:
             if switch and not result["fields"]:
                 reply = "还没识别到新单参数，原草稿没有改动。请把客户和门的要求一起发来。"
+            elif draft.get("taskId") and result["fields"] and not result.get("lookup"):
+                if result.get("orderIntent") in ("new", "clarify"):
+                    reply = "请核对是否另开新单。原单未修改。"
+                else:
+                    prior = prior_revision if prior_revision and current and prior_revision["draft_id"] == current["id"] else None
+                    proposal, reply = await run_in_threadpool(revision.propose, request.app.state, draft, result, prior, review)
             else:
                 data, reply, sync_form = await advance(body, draft, result)
                 if data and tool_action == "resize":
@@ -1307,6 +1346,10 @@ async def receive(body: Message, request: Request):
                                   (generation, binding["revision"]))
             if not changed.rowcount:
                 raise HTTPException(409, "绑定或草稿已变化，请重试")
+            if pending_price and not navigation_reply:
+                con.execute("INSERT INTO receipts VALUES (?,?,?,?)", (generation, body.mid, now, reply))
+                return {"reply": reply}
+            con.execute("DELETE FROM order_revisions WHERE generation=?", (generation,))
             if job:
                 brain.claim(con, generation, job, now)
             aside = (agent_turn and chat and not direct and context_draft is draft and result["tool"]["name"] == "chat"
@@ -1372,6 +1415,9 @@ async def receive(body: Message, request: Request):
                                        (draft_id, uid, generation))
                 if not selected.rowcount:
                     raise HTTPException(409, "所选订单已变化，请重新选择")
+            if proposal:
+                con.execute("INSERT INTO order_revisions VALUES (?,?,?,?,?,?,?)",
+                            (generation, draft_id, *proposal, now + 300))
             if draft_id and quote:
                 source = "erp:" + draft["erpVersion"] if draft.get("erpVersion") else task_source(uid, draft_id)
                 quote = weixin_quote.commit(con, draft_id, previous_quote, quote_action, quote,
@@ -1423,7 +1469,7 @@ async def receive(body: Message, request: Request):
             if publish and sync_form is not None:
                 data = draft
             elif drawing == "sheet" and sheet is not None:
-                if draft.get("erpVersion"):
+                if draft.get("taskId"):
                     sheet_headers.update({"X-Door-Task": draft["taskId"], "X-Door-Sync": "ok"})
                 else:
                     data = draft
@@ -1448,7 +1494,8 @@ async def receive(body: Message, request: Request):
             elif view and current and not draft["question"]:
                 reply += "\n旧草稿尚未同步。核对后可发“同步到ERP”。"
             if not menu and not new and not job and not second and (data or drawing or quote or view or tool_action):
-                brain.remember(con, generation, draft_id or "", utterance, reply)
+                memory = "已提出修改预览，原单尚未修改。" if proposal else reply
+                brain.remember(con, generation, draft_id or "", utterance, memory)
             if not menu and sheet is None and needs_entry(con, generation, now):
                 reply = f"西州 ERP（发“菜单”查看快捷入口）\n{ERP_HOME}\n\n" + reply
             if draft_id and not (data or draft).get("erpVersion") and (view or menu or (data and not data["question"])):

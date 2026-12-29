@@ -22,8 +22,8 @@ def _read(path, stamp):
     if not isinstance(rows, list) or any(not isinstance(t, dict) or not t.get("id") for t in rows):
         raise ValueError("Invalid drawing task database")
     keys = ("id", "customer", "project", "door_type", "size", "status", "params", "date",
-            "created_at", "weixin_account", "weixin_locked")
-    tasks = {t["id"]: {k: t.get(k) for k in keys} for t in rows}
+            "created_at", "weixin_account", "weixin_locked", "quote_status", "confirm_status")
+    tasks = {t["id"]: {**{k: t.get(k) for k in keys}, "edit_count": len(t.get("history") or [])} for t in rows}
     if len(tasks) != len(rows):
         raise ValueError("Duplicate drawing task id")
     return tasks
@@ -42,6 +42,18 @@ def version(task):
     payload = json.dumps([task["id"], task.get("created_at"), task.get("params")],
                          ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def edit_version(task):
+    count = len(task.get("history") or []) if "history" in task else task.get("edit_count", 0)
+    keys = ("customer", "project", "door_type", "size", "date", "status", "quote_status", "confirm_status")
+    return json.dumps([version(task), count, *(task.get(k) for k in keys)])
+
+
+def edit_block(task):
+    if task["status"] not in {"待绘制", "待修改"} or task.get("confirm_status") == "已确认":
+        return "这单已进入审核或确认流程，微信不能覆盖原单，本次未修改。请在 ERP 核对。"
+    return ""
 
 
 def snapshot(task, turn=1):
@@ -63,7 +75,7 @@ def live_form(draft):
 
 
 def open_task(con, uid, generation, task):
-    # A private, read-only conversation cursor. Never join a colleague's actual draft.
+    # A private conversation cursor. Never join a colleague's actual draft.
     row = con.execute("SELECT * FROM drafts WHERE uid=? AND generation=? "
                       "AND json_extract(content,'$.taskId')=? AND json_extract(content,'$.erpVersion') IS NOT NULL",
                       (uid, generation, task["id"])).fetchone()
