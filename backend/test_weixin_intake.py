@@ -1285,6 +1285,101 @@ def test_brain_batch_missing_price_keeps_target_and_existing_offer(preview, setu
     render.assert_not_called()
 
 
+@pytest.mark.parametrize(("text", "label", "price", "qty"), [
+    ("加一项 墙厚超宽 1000/套", "墙厚超宽", 1000, None),
+    ("加1项 墙厚超宽 1000/套", "墙厚超宽", 1000, 1),
+    ("搬运也放进去吧，一千二一套", "搬运", 1200, None),
+    ("玻璃贴膜也算进去，1000一套", "玻璃贴膜", 1000, None),
+    ("另外还有一套手工花饰，900块钱", "手工花饰", 900, 1),
+    ("还差个 AF-12 备用锁 760/套", "AF-12 备用锁", 760, None),
+    ("别漏了上楼服务，2套，单套280", "上楼服务", 280, 2),
+])
+def test_agent_quote_append_uses_live_rows_not_a_row_command(preview, quotes, monkeypatch, text, label, price, qty):
+    send, render, _, model = preview
+    send("rate", "单价1500/平方")
+    send("items", "新增指纹锁680元/套，新增铝雕滑盖拉手1999元/套")
+    assert send("save", "确认报价").headers["x-door-quote"] == "1"
+    original = quotes.get_by_id(1)
+    assert len(original["doorGroups"][0]["items"]) == 3
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    tool_reply(model, "quote_edit", edits=[{"op":"add","label":label,"price":price,"quantity":qty,"unit":"套"}])
+    reply = send("extra", text).json()["reply"]
+    assert "04　" + label in reply and f"{qty or 1} 套 × {price} 元/套" in reply, reply
+    assert f"新增：04 {label}" in reply
+    assert dialogue_context(model)["quote"]["rows"][-1][1] == "铝雕滑盖拉手"
+    assert model.await_count == 1 and len(quotes.get_all()) == 1
+    assert send("extra", text).json()["reply"] == reply
+    assert send("save2", "确认报价").headers["x-door-quote"] == "2"
+    rows = quotes.get_by_id(2)["doorGroups"][0]["items"]
+    assert len(rows) == 4 and rows[-1]["quantity"] == (qty or 1)
+    assert rows[-1]["unitPrice"] == price and quotes.get_by_id(1) == original
+    render.assert_not_called()
+
+
+@pytest.mark.parametrize("text,price,quantity", [
+    ("搬运两套", 2, None),
+    ("搬运1000一套", 10001, None),
+    ("搬运2套，单价300元", 2, 300),
+    ("搬运2套，单价300元", 300, 1),
+    ("搬运1000或1500", 1500, None),
+    ("搬运-300元", 300, None),
+])
+def test_quote_evidence_rejects_spliced_or_omitted_values(text, price, quantity):
+    edit = pricing.Edit(op="add", label="搬运", price=price, quantity=quantity)
+    with pytest.raises(pricing.NeedDetail):
+        pricing.resolve_edits(pricing.Revision(text, [edit], semantic=True), [])
+
+
+def test_agent_quote_repair_sees_the_issue_and_keeps_all_charges(numbered_quote, quotes, monkeypatch):
+    send, model = numbered_quote
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    items = [{"op":"add","label":"上楼","price":320}, {"op":"add","label":"保洁","price":50}]
+    model.side_effect = [decision(tool={"name":"quote_edit","edits":items[:1]}),
+                         decision(tool={"name":"quote_edit","edits":items})]
+    reply = send("both", "漏了两项，上楼320，保洁50").json()["reply"]
+    assert "05　上楼" in reply and "06　保洁" in reply and "9130 元" in reply, reply
+    assert model.await_count == 2 and "error" in dialogue_context(model)["agent"]["observations"][-1]
+    assert not quotes.get_all()
+
+
+def test_agent_quote_repair_cannot_switch_to_a_new_price(numbered_quote, quotes, monkeypatch):
+    send, model = numbered_quote
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.side_effect = [decision(tool={"name":"quote_edit","edits":[{"op":"add","label":"运费","price":800}]}),
+                         decision(tool={"name":"price","unitPrice":150})]
+    reply = send("bad", "还有运费150元").json()["reply"]
+    assert "报价合计" not in reply and "没有核对" in reply and "可说" not in reply, reply
+    assert "还未核对" in send("no", "确认报价").json()["reply"]
+    assert not quotes.get_all()
+
+
+def test_agent_quote_interprets_description_but_cannot_override_explicit_row(numbered_quote, quotes, monkeypatch):
+    send, model = numbered_quote
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "quote_edit", edits=[{"op":"remove","target":"最下面那个","row":4}])
+    reply = send("remove", "最下面那个就免了吧").json()["reply"]
+    assert "8160 元" in reply and "04　拉手" not in reply, reply
+    assert "移除：原 04 拉手（“最下面那个”）" in reply
+    tool_reply(model, "quote_edit", edits=[{"op":"set","target":"指纹锁","row":3,"price":300}])
+    reply = send("wrong", "指纹锁就300吧").json()["reply"]
+    assert "不符" in reply and "报价合计" not in reply, reply
+    assert not quotes.get_all()
+
+
+def test_agent_quote_clarification_carries_item_but_not_price(numbered_quote, quotes, monkeypatch):
+    send, model = numbered_quote
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "clarify", about="quote_edit", answer="吊装服务单价是多少？")
+    assert "吊装" in send("ask-cost", "刚才忘了，吊装服务也算上").json()["reply"]
+    assert "还未核对" in send("premature", "确认报价").json()["reply"]
+    tool_reply(model, "quote_edit", edits=[{"op":"add","label":"吊装服务","price":300,"unit":"趟"}])
+    reply = send("extra-rate", "300一趟").json()["reply"]
+    assert "05　吊装服务" in reply and "300 元/趟" in reply and "9060 元" in reply, reply
+    assert dialogue_context(model)["agent"]["awaiting"] == "quoteDetail"
+    assert not quotes.get_all()
+
+
 def test_brain_quote_reads_rows_and_resolves_only_missing_detail(numbered_quote, quotes, monkeypatch):
     send, model = numbered_quote
     monkeypatch.delenv("WEIXIN_AGENT_MODE")

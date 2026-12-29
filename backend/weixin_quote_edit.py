@@ -4,6 +4,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Literal
 
+from cn2an import cn2an
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 
@@ -17,6 +18,7 @@ class Edit(BaseModel):
     height: int | None = Field(default=None, gt=0, le=99999)
     unit: str = Field(default="", max_length=4)
     label: str = Field(default="", max_length=180)
+    row: int | None = Field(default=None, ge=1, le=30)
 
 
 @dataclass(eq=False)
@@ -24,9 +26,16 @@ class Revision:
     text: str
     edits: list[Edit]
     answer: int | None = None
+    semantic: bool = False
+    prior: str = ""
+    visible_rows: tuple = ()
 
 
 class NeedDetail(ValueError):
+    pass
+
+
+class UnknownItem(NeedDetail):
     pass
 
 
@@ -122,11 +131,15 @@ ROW_START = rf"(?:然后|再|另外)?(?:把|将)?(?:{REMOVE})?(?:{ROW}|\d{{2}}(?
 BAD = re.compile(r"不改|不用改|不要改|别改|(?:不要|不用|别|不)(?:删|去掉|移除|拿掉)|不加|别加|如果|假如|暂不|取消|确认|怎么|如何|是否|[?？]|负|[-−~%]|万|千元")
 
 
+def normalize_count(match):
+    return str("一二三四五六七八九十".index(match[0].replace("两", "二")) + 1)
+
+
 def compact(text):
     text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text).lower()).strip("。,!;.")
     # Normalize simple spoken row numbers and quantities, not names or guessed money amounts.
-    return re.sub(r"(?<![十百千万])([一二两三四五六七八九十])(?=项|条|行|樘|套|把|个|对|副|支|件|组|块)",
-                  lambda m: str("一二三四五六七八九十".index(m[1].replace("两", "二")) + 1), text)
+    return re.sub(r"(?<![十百千万])[一二两三四五六七八九十](?=项|条|行|樘|套|把|个|对|副|支|件|组|块)",
+                  normalize_count, text)
 
 
 def likely(text, has_quote):
@@ -223,37 +236,102 @@ def unit(value):
     return "m2" if compact(value) in ("平", "平方", "平米", "平方米", "m2") else value
 
 
+def numeric_evidence(revision):
+    """Separate identifiers and operation counts from billable values, preserving multiplicity."""
+    raw = unicodedata.normalize("NFKC", revision.text).lower()
+    # A space between two amounts must not create a new number.
+    raw = re.sub(r"(?<=\d)\s+(?=\d)", ",", raw)
+    raw = re.sub(r"\s+", "", raw)
+    raw = re.sub(r"(?<![十百千万])[一二两三四五六七八九十](?=项|条|行)", normalize_count, raw)
+    for edit in revision.edits:
+        for name in (edit.target, edit.label):
+            if name:
+                literal = compact(name)
+                pattern = (r"(?<!\d)" if literal[:1].isdigit() else "") + re.escape(literal)
+                if literal[-1:].isdigit():
+                    pattern += r"(?!\d)"
+                raw = re.sub(pattern, " ", raw, count=1)
+
+    def spoken(match):
+        value = match[0]
+        # The trailing classifier in a spoken rate is not part of the amount.
+        if re.search(r"[百千万][一二两三四五六七八九]一$", value) and re.match(UNIT, raw[match.end():]):
+            value = value[:-1]
+        try:
+            return " " + str(cn2an(value, "normal")) + " "
+        except (KeyError, IndexError, ValueError):
+            raise NeedDetail("有一处中文数值无法核对，请确认金额或数量。") from None
+
+    if re.search(r"\d\s*[万千]", raw):
+        raise NeedDetail("金额里有混合写法，请确认完整数值。")
+    raw = re.sub(r"(?:[零〇一二两三四五六七八九]+[十百千万]|十)[零〇一二两三四五六七八九十百千万]*(?:点[零一二三四五六七八九]+)?",
+                 spoken, raw)
+    if re.search(r"[-−负]\s*\d|\d\s*[%~]|[~～]", raw):
+        raise NeedDetail("请核对数值，不能把差额、范围或折扣直接当作单价。")
+    values = []
+    additions = sum(e.op == "add" for e in revision.edits)
+    # Never compact the sentence again: adjacent numerals can belong to different roles.
+    evidence = re.sub(r"m2(?!\d)", " ", raw)
+    for token in re.finditer(rf"{NUM}|[一二两三四五六七八九](?={UNIT})", evidence):
+        suffix = evidence[token.end():].lstrip()
+        if not token[0].isdigit() and "." not in token[0]:
+            n = int(normalize_count(token))
+            if n == 1 and not any(e.quantity == 1 for e in revision.edits):
+                continue  # A single spoken unit is often the denominator of a rate.
+            values.append((n, "quantity"))
+            continue
+        n = float(token[0])
+        if (suffix.startswith(("项", "行", "条")) and additions and n == additions
+                and not evidence[:token.start()].endswith("第")):
+            # A count of line items is independent of how many units each line bills.
+            continue
+        monetary = suffix.startswith(("元", "/", "每")) or evidence[:token.start()].rstrip().endswith("¥")
+        values.append((n, "price" if monetary else "number"))
+    return values
+
+
 def check(revision):
     s = compact(revision.text)
-    if not revision.edits or len(revision.edits) > 12 or BAD.search(s) or len(s)>600:
+    if not revision.edits or len(revision.edits) > 12 or len(s) > 600:
         raise NeedDetail("请说明要改哪一项和改后的值。")
-    # A row number, a unit suffix or an inferred total is not a new price.
-    evidence_text = s
-    for change in revision.edits:
-        for label in (change.target, change.label):
-            if label and re.search(r"\d", compact(label)):
-                evidence_text = evidence_text.replace(compact(label), "", 1)
-    numbers = [float(n) for n in re.findall(NUM, evidence_text.replace("m2", ""))]
+    if not revision.semantic and BAD.search(s):
+        raise NeedDetail("请说明要改哪一项和改后的值。")
+    numbers = numeric_evidence(revision)
+    words = s + "\n" + compact(revision.prior)
+    if revision.semantic and re.search(r"(?:不要|不用|别|先不|暂不)(?:再)?(?:删|加|去掉|拿掉)|负\d", s):
+        raise NeedDetail("涉及不执行的要求，请核对哪些项目保持原样。")
     for change in revision.edits:
         op = change.op
         allowed = {"add": {"price", "label", "quantity", "unit"}, "set": {"target", "price", "quantity", "unit"},
                    "remove": {"target"}, "doors": {"quantity"}, "area": {"quantity"},
                    "size": {"width", "height"}, "framePlusTrim": {"price"}, "outerArea": set(),
                    "rename": {"target", "label"}, "notice": {"label"}}[op]
-        args = {k for k, v in change.model_dump().items() if k != "op" and v is not None and v != ""}
+        args = {k for k, v in change.model_dump().items() if k not in ("op", "row") and v is not None and v != ""}
+        if change.row is not None and (op not in {"remove", "set", "rename"} or not revision.semantic):
+            raise NeedDetail("行号只用于已有行，新增项会自动排在末尾。")
+        if op == "add" and change.label and change.price is None:
+            raise NeedDetail(f"“{change.label}”的单价是多少？")
         required = allowed - ({"quantity", "unit"} if op == "add" else {"price", "quantity", "unit"} if op == "set" else set())
+        custom_unit = (revision.semantic and op == "add" and change.unit in s
+                       and re.fullmatch(r"[\u4e00-\u9fff]{1,4}", change.unit))
         if (not required <= args <= allowed or (op == "set" and not args.intersection({"price", "quantity"}))
-                or compact(change.label) not in s or compact(change.target) not in s
-                or (change.unit and (not re.fullmatch(UNIT, change.unit) or
+                or compact(change.label) not in (words if op == "add" else s) or compact(change.target) not in words
+                or (change.unit and not custom_unit and (not re.fullmatch(UNIT, change.unit) or
                     (change.unit != "项" and compact(change.unit) not in s and unit(change.unit) != "m2")))
                 or any(c in change.label for c in "\r\n") or change.label.lstrip().startswith(("=", "+", "@"))
                 or (change.label and not change.label.strip())):
             raise NeedDetail("请用明细里的名称或行号指定项目，并写清要改的数值。")
-        for v in (change.price, change.quantity, change.width, change.height):
+        for key in ("price", "quantity", "width", "height"):
+            v = getattr(change, key)
             if v is not None:
-                if v not in numbers:
+                if (v, key) in numbers:
+                    numbers.remove((v, key))
+                elif (v, "number") in numbers:
+                    numbers.remove((v, "number"))
+                else:
+                    if op == "add" and key == "quantity" and v == 1:
+                        continue  # Same as the server's default for an omitted quantity.
                     raise NeedDetail("没有核对到对应的原文数值。")
-                numbers.remove(v)
         if change.price is not None and round(change.price, 2) != change.price:
             raise NeedDetail("单价最多保留两位小数。")
         if change.quantity is not None and round(change.quantity, 4) != change.quantity:
@@ -261,6 +339,8 @@ def check(revision):
         if (change.price is not None and re.search(r"降价|涨价|优惠|减价|多收|少收|便宜|打折|加价|下调|上调", s)
                 and not re.search(r"调到|调至|改成|改为|调整为", s)):
             raise NeedDetail("请写明调整后的单价，不能把差额当单价。")
+        if revision.semantic:
+            continue  # Intent comes from the model; the ERP verifies the proposed data.
         evidence = {"add": "新增|加|补|另收", "remove": "删|去掉|移除|减掉|不要|不算|不计|拿掉",
                     "doors": "樘|订购数量", "area": "面积|平方|平米|m2", "size": "尺寸|宽|高",
                     "framePlusTrim": "门框面积|分开|分算|另算|另计", "outerArea": "外围",
@@ -268,7 +348,7 @@ def check(revision):
         if not re.search(evidence[op], s):
             raise NeedDetail("没有核对到这项修改要求。")
     if numbers:
-        raise NeedDetail("有数字没有对应到明细，请分开说明。")
+        raise NeedDetail("还没有核对到用途的数值：" + "、".join(f"{v:g}" for v, _ in numbers) + "。")
 
 
 def row_index(target, rows):
@@ -295,7 +375,7 @@ def row_index(target, rows):
             return found[0]
         if found:
             raise NeedDetail("“" + target + "”匹配多项：" + "、".join(f"第{i+1}项" for i in found) + "。请指定行号。")
-    raise NeedDetail(f"没有找到“{target}”。请核对行号，新增项目请说名称和单价。")
+    raise UnknownItem(f"没有找到“{target}”。请核对行号，新增项目请说名称和单价。")
 
 
 def row_answer(text, options):
@@ -316,7 +396,25 @@ def row_answer(text, options):
 def resolve_edits(revision, rows):
     """Validate the original numbers first. A follow-up may only select a compatible row."""
     check(revision)
-    edits = revision.edits
+    edits = []
+    for edit in revision.edits:
+        if edit.row is not None:
+            index = edit.row - 1
+            try:
+                literal = row_index(edit.target, rows)
+            except UnknownItem:
+                # A contextual reference may not override a literal row, a conflicting name or ambiguity.
+                if (re.match(r"第?\d", compact(edit.target))
+                        or any(compact(r["productName"]) in compact(edit.target) for r in rows)):
+                    raise
+                if (index >= len(rows) or index >= len(revision.visible_rows)
+                        or revision.visible_rows[index] != display_name(rows[index])):
+                    raise NeedDetail("没有核对到该报价版本的对应行，请按当前明细定位。")
+            else:
+                if index != literal:
+                    raise NeedDetail("描述的项目与行号不符。")
+            edit = edit.model_copy(update={"target":f"第{edit.row}项", "row":None})
+        edits.append(edit)
     if any(e.op not in {"set", "remove"} for e in edits):
         return edits
     known, missing = {}, []
@@ -375,6 +473,10 @@ def resolve_edits(revision, rows):
                  for n, r in list(choices.items())[:10])
     lines.append("回复行号或品名，我再一起试算。原报价未改动。" if known else "回复行号或品名即可试算。原报价未改动。")
     raise NeedRow("\n".join(lines), {n: r["productName"] for n, r in choices.items()})
+
+
+def display_name(row):
+    return "门体" if row.get("pricingRole") == "mainDoor" else row["productName"][:48]
 
 
 def apply_changes(quote, edits):

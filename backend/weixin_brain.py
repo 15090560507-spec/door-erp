@@ -48,7 +48,13 @@ quote(本微信报价行)、render(出图记录)、assets(素材名，q 是本�
   花枝、线条、拉手、玻璃、纹理、色板），或另发色板用 colorSample:true。只有调整待确认方案明度才用 darken/lighten。
 - price 门体试算，unitPrice 是本轮明确的每平单价数字，未知就省略，不能用尺寸、示例或历史数字。quote_info 查金额，
   quote_image 取报价单，quote_count 按日统计。quote_items 只报指定项，itemNames 逐字列完整配件名，组合价一项。
-- quote_edit 改本单报价明细，多处调整放同一 edits 数组；需要时查 quote，rows 是[行号,品名,单位,数量,单价]。
+- quote_edit 调整单樘报价。先结合对话、当前 quote 和用户想看到的结果理解，再规划改哪些行，不要求使用固定动词或行号。
+  rows 是[行号,品名,单位,数量,单价]。没有对应明细时可先查 quote。区分新增费用、修改已有行、删除、咨询和否定。
+  新增自动排到表尾，不填行号；所说的条目数不是每项的计费数量，未另说数量时省略（默认1）。品名保留原话。
+  只给位置或含糊称呼时，结合可见明细唯一定位后可附 row 数字，target 仍写用户的原称呼，不要虚构行号。
+  如果修改报价缺信息，用 clarify 并在 tool 内填 about="quote_edit"，只问欠缺的细节。
+  agent.awaiting 为 quoteDetail 时，按上轮未完成的要求继续，可沿用刚才追问的品名，但金额必须来自本轮。
+  多处调整放同一 edits 数组。ERP 会预核算，收到校验反馈后核对原话，重新提交完整的修改或追问，不能换单或漏项。
   每项含 op：set(target,price或quantity,可选unit)、remove(target)、add(label,price,可选unit/quantity)、
   doors(quantity樘数)、size(width,height毫米)、area(quantity面积)、framePlusTrim(price门套单价)、outerArea、
   rename(target,label)、notice(label)。target 为本轮项目名称或行号，保留全部修改，不猜价格数量，不计算总价。
@@ -271,6 +277,8 @@ def prepare_plans(con, binding, steps):
             return [], "出图要求中混有单价，请核对各自的客户。这组请求尚未执行。"
         request = {"fields": [], "questions": [], "tool": step.tool.model_dump(), "lookup": step.lookup}
         plan = agent.plan(con, binding["uid"], binding["generation"], step.text, request, FIELDS)
+        if isinstance(plan.quote, weixin_quote.Revision):
+            plan.quote.semantic = True
         if not plan.row:
             return [], plan.reply + "\n这组请求尚未执行。"
         plans.append((step, plan))
@@ -360,7 +368,7 @@ def normalize_decision(text, result, render, access):
     return result
 
 
-def check_decision(db, binding, text, result, render, access, require_target):
+def check_decision(db, binding, text, result, render, access, require_target, quote_context=None, prior=""):
     """Validate locally before committing any action. A bad plan can be revised by the model."""
     result = normalize_decision(text, result, render, access)
     if "tool" not in result:
@@ -374,6 +382,15 @@ def check_decision(db, binding, text, result, render, access, require_target):
     with db() as con:
         stale(con, binding)
         plan = agent.plan(con, binding["uid"], binding["generation"], text, result, FIELDS, render=render)
+        if isinstance(plan.quote, weixin_quote.Revision):
+            previous = weixin_quote.previous_for(con, plan.row, json.loads(plan.row["content"]))
+            plan.quote.semantic = True
+            if plan.row["active"] and quote_context:
+                plan.quote.visible_rows = tuple(row[1] for row in quote_context["rows"])
+                plan.quote.prior = prior
+            issue = weixin_quote.preflight(previous, plan.quote)
+            if issue:
+                return {**result, "_plan":plan, "_quote_issue":issue}
     if plan.reply == agent.INVALID_TARGET:
         raise InvalidDecision(TARGET_FEEDBACK)
     if plan.reply == agent.UNCLEAR:
@@ -391,9 +408,11 @@ def model_context(turns, observations, access, has_quote=False, index=0, awaitin
 
 
 async def decide(db, binding, body, turns, ask, *, has_quote=False, render=None, access="none",
-                 require_target=False, awaiting=""):
+                 require_target=False, awaiting="", quote_context=None):
     observations, seen = [], set()
     repaired = entry = retry_batch = False
+    rejected_quote = None
+    prior = turns[-1]["question"] if turns and awaiting == "quoteDetail" else ""
     for index in range(3):
         stage = "model"
         try:
@@ -403,6 +422,9 @@ async def decide(db, binding, body, turns, ask, *, has_quote=False, render=None,
                 context["phase"] = "intake"
             result = await asyncio.wait_for(ask(context), timeout=18)
             stage = "tools"
+            if rejected_quote and not (isinstance(result.get("tool"), dict)
+                                       and result["tool"].get("name") in {"quote_edit", "clarify"}):
+                return rejected_quote
             if retry_batch and "steps" not in result and not (
                     isinstance(result.get("tool"), dict) and result["tool"].get("name") == "clarify"):
                 raise InvalidDecision("不能只处理部分任务。")
@@ -423,7 +445,23 @@ async def decide(db, binding, body, turns, ask, *, has_quote=False, render=None,
                                           "重新给出全部 steps，不能确定时仅用 clarify。") from None
             if "inspect" not in result:
                 checked = await run_in_threadpool(check_decision, db, binding, body.text, result, render,
-                                                  access, require_target)
+                                                  access, require_target, quote_context, prior)
+                if rejected_quote:
+                    plan = checked.get("_plan")
+                    old = rejected_quote["_plan"]
+                    if plan and plan.chat and result["tool"]["name"] == "clarify" and old.row["active"]:
+                        checked["tool"]["about"] = "quote_edit"
+                        return checked
+                    if (not plan or not plan.row or plan.row["id"] != old.row["id"]
+                            or not isinstance(plan.quote, weixin_quote.Revision)):
+                        return rejected_quote
+                if checked.get("_quote_issue") and index < 2 and not repaired:
+                    rejected_quote = checked
+                    quote_context = checked["_quote_issue"]["quote"]
+                    repaired = True
+                    observations.append(checked["_quote_issue"])
+                    logger.info("weixin.agent stage=quote_validation result=replan round=%d", index+1)
+                    continue
                 if repaired and (checked.get("fields") or (checked.get("_plan") and checked["_plan"].change)):
                     raise InvalidDecision("不能把未完成的工具请求写入原单")
                 return checked
@@ -446,6 +484,8 @@ async def decide(db, binding, body, turns, ask, *, has_quote=False, render=None,
             observations.extend(found)
         except InvalidDecision as exc:
             logger.warning("weixin.agent stage=decision invalid round=%d reason=%s", index+1, exc.detail)
+            if rejected_quote:
+                return rejected_quote
             if index < 2 and not repaired:
                 repaired = True
                 observations.append({"error": exc.detail})
@@ -458,6 +498,8 @@ async def decide(db, binding, body, turns, ask, *, has_quote=False, render=None,
         except HTTPException as exc:
             if exc.status_code in {403, 409}:
                 raise
+            if rejected_quote:
+                return rejected_quote
             if stage != "model":
                 logger.warning("weixin.agent stage=tools status=%d round=%d", exc.status_code, index+1)
                 return clarify("这次读取 ERP 业务数据失败，未执行操作。请检查服务状态。")
@@ -470,6 +512,8 @@ async def decide(db, binding, body, turns, ask, *, has_quote=False, render=None,
                      429: "限流或额度不足"}.get(code, "连接失败或响应异常")
             return clarify(f"对话模型{cause}（{code}），未执行操作。请管理员检查模型配置后重试。")
         except (asyncio.TimeoutError, OSError):
+            if rejected_quote:
+                return rejected_quote
             logger.warning("weixin.agent stage=%s timeout_or_io round=%d", stage, index+1)
             if index == 0 and stage == "model":
                 continue

@@ -902,6 +902,8 @@ async def receive(body: Message, request: Request):
             row_reply = None
             if active and not selection and not body.images and not model_first:
                 row_reply = weixin_quote.follow_up(con, active["id"], previous_quote, body.text)
+                if awaiting == "quoteDetail" and weixin_quote.intent(body.text, True) == "confirm":
+                    row_reply = "报价细节还未核对，未保存。请先补充刚才询问的内容。"
                 if isinstance(row_reply, str) and row_reply != "cancel":
                     con.execute("INSERT INTO receipts VALUES (?,?,?,?)", (generation, body.mid, int(time.time()), row_reply))
                     return {"reply": row_reply}
@@ -1052,6 +1054,9 @@ async def receive(body: Message, request: Request):
                     context_draft = empty_draft()
                 else:
                     context_draft = draft
+                if (previous_quote and context_draft is draft and history and history[0]["current"]
+                        and history[0]["action"] in {"price","quote_edit","quote_info","quote_image","quote_items"}):
+                    quote_context = await run_in_threadpool(weixin_quote.context, previous_quote)
                 if render and offer:
                     if offer.count(":") >= 2:
                         render["pendingEdit"] = brain.snippet(offer.split(":", 2)[2])
@@ -1060,7 +1065,8 @@ async def receive(body: Message, request: Request):
                         render["pendingAppearance"] = proposal["values"]
                 result = await brain.decide(
                     db, binding, body, turns,
-                    lambda context: understand(body, context_draft, history, render, agent=context),
+                    lambda context: understand(body, context_draft, history, render, quote_context, agent=context),
+                    quote_context=quote_context,
                     has_quote=bool(previous_quote and context_draft is draft), render=render,
                     awaiting=awaiting if context_draft is draft else "",
                     require_target=context_draft is not draft,
@@ -1303,12 +1309,18 @@ async def receive(body: Message, request: Request):
                 raise HTTPException(409, "绑定或草稿已变化，请重试")
             if job:
                 brain.claim(con, generation, job, now)
-            aside = agent_turn and chat and not direct and context_draft is draft and result["tool"]["name"] == "chat"
+            aside = (agent_turn and chat and not direct and context_draft is draft and result["tool"]["name"] == "chat"
+                     and awaiting != "quoteDetail")
             if not job and not direct and not aside:
                 con.execute("DELETE FROM agent_slots WHERE generation=?", (generation,))
             if chat or (agent_turn and navigation_reply and not tool_action):
                 if chat:
                     brain.remember(con, generation, scope, direct[1] if direct else utterance, reply)
+                    if agent_turn and quote_context and active and result["tool"].get("about") == "quote_edit":
+                        con.execute("INSERT INTO agent_slots VALUES (?,?,?,?,?)",
+                                    (generation, active["id"], draft["turn"], "quoteDetail", now + 300))
+                        con.execute("UPDATE quote_offers SET needs_edit=1 WHERE draft_id=? AND quote_id IS NULL",
+                                    (active["id"],))
                 elif active:
                     # A failed revision must not leave a bare "confirm" authorizing the previous image.
                     con.execute("UPDATE effects SET offer='', expires=0 WHERE draft_id=?", (active["id"],))

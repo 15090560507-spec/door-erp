@@ -106,6 +106,7 @@ class Tool(BaseModel):
     layout: Literal["inherit", "preview", "front", "back", "both"] = "inherit"
     appearance: dict[str, str] = Field(default_factory=dict, max_length=12)
     answer: str = Field(default="", max_length=1000)
+    about: Literal["", "quote_edit"] = ""
 
 
 class Plan(NamedTuple):
@@ -373,6 +374,8 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
     except ValidationError:
         return Plan(reply=UNCLEAR)
     name, target = tool.name, tool.target
+    if tool.about and name != "clarify":
+        return Plan(reply=UNCLEAR)
     variant = None
     if name == "render" or tool.appearance or tool.layout != "inherit":
         if (name not in (*RENDER_TOOLS, "edit") or tool.referenceParts or tool.colorSample

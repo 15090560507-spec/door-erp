@@ -19,7 +19,8 @@ from starlette.concurrency import run_in_threadpool
 from quote_models import QuoteCreate
 from quote_routes import accessory_db, quote_db
 from quote_template_renderer import render_quote_template_artifacts
-from weixin_quote_edit import Edit, Revision, SpecifiedQuote, NeedDetail, NeedRow, HINT, apply_changes, resolve_edits, row_answer
+from weixin_quote_edit import (Edit, Revision, SpecifiedQuote, NeedDetail, NeedRow, HINT, apply_changes,
+                               display_name, resolve_edits, row_answer, row_index)
 
 RULES = Path(__file__).with_name("weixin_quote.cjs")
 UNIT = r"(?:平方米|平方|平米|m2|[平方](?!板|开|移|管|格|钢|柱|形|面|门))"
@@ -73,7 +74,8 @@ def follow_up(con, draft_id, previous, text):
     number = row_answer(text, details["options"])
     if number is not None:
         edits = [Edit.model_validate(e) for e in details["edits"]]
-        return Revision(question["command"], edits, answer=number)
+        return Revision(question["command"], edits, answer=number, semantic=details.get("semantic", False),
+                        visible_rows=tuple(details.get("visible_rows", [])), prior=details.get("prior", ""))
     return None
 
 
@@ -162,14 +164,34 @@ def context(previous):
     except (NeedDetail, ValueError, KeyError):
         return None
     return {"mode": group["pricingMode"], "doors": group["doorQuantity"],
-            "rows": [[i, "门体" if row.get("pricingRole") == "mainDoor" else row["productName"][:48],
+            "rows": [[i, display_name(row),
                       row["unit"], row.get("quantity"), row["unitPrice"]]
                      for i, row in enumerate(group["items"][:30], 1)]}
+
+
+def preflight(previous, revision):
+    """Validate against a disposable copy; no calculations, saves or approval tokens."""
+    if not previous:
+        return None
+    try:
+        quote = snapshot(previous)
+    except NeedDetail:
+        return None  # A changed or expired snapshot cannot be fixed by the model.
+    group, = quote["doorGroups"]
+    try:
+        apply_changes(quote, resolve_edits(revision, group["items"]))
+    except NeedRow:
+        return None  # The existing row picker remembers all other edits.
+    except NeedDetail as exc:
+        return {"error": str(exc), "quote": context(previous),
+                "attempt": [e.model_dump(exclude_defaults=True) for e in revision.edits]}
+    return None
 
 
 def preview(app, form, task_id, price, previous=None):
     update = {}
     quote = None
+    revision = price if isinstance(price, Revision) and price.semantic else None
     specified = isinstance(price, SpecifiedQuote)
     if specified:
         update["billableItems"] = price.items
@@ -204,6 +226,21 @@ def preview(app, form, task_id, price, previous=None):
                         noticeText=quote["noticeText"] if quote else calculated["notice"], doorGroups=[group]).model_dump()
     calculated["revised"] = "edited" in update
     calculated["specified"] = specified
+    if revision:
+        # Show the ERP's resolved references, not the model's claim about what changed.
+        before = update["before"]["items"]
+        changes = []
+        for original, edit in zip(revision.edits, edits, strict=True):
+            if edit.op == "add":
+                for n, item in enumerate(group["items"], 1):
+                    if item["productName"] == edit.label:
+                        changes.append(f"新增：{n:02d} {edit.label}")
+            elif edit.op in {"set", "remove", "rename"}:
+                n = row_index(edit.target, before)
+                action = {"set":"调整", "remove":"移除", "rename":"更名"}[edit.op]
+                source = f"（“{original.target}”）" if original.row is not None else ""
+                changes.append(f"{action}：原 {n+1:02d} {display_name(before[n])}{source}")
+        calculated["changes"] = changes
     return Result(format_preview(form, quote, calculated), {"payload": quote, "key": secrets.token_hex(16)})
 
 
@@ -215,6 +252,7 @@ def format_preview(form, quote, calculated):
     lines = [
         "【产品报价单 · 待确认】",
         f"客户名称：{quote['customerName']}",
+        *calculated.get("changes", []),
         f"项目名称：{quote['projectName'] or '未填写'}",
         f"报价日期：{quote['quoteDate']}",
         "",
@@ -353,6 +391,8 @@ async def prepare(action, previous, draft, review, app, source):
     except NeedRow as exc:
         return Result(str(exc), row_options=exc.options)
     except NeedDetail as exc:
+        if isinstance(action, Revision) and action.semantic:
+            return Result(f"{exc}\n原报价未改动。")
         rows = await run_in_threadpool(context, previous) if previous else None
         details = "\n".join(f"{i:02d}　{name}　{rate:g}元/{unit}" for i, name, unit, _, rate in rows["rows"]) if rows else ""
         return Result("\n".join(filter(None, [str(exc), details, HINT if rows else "", "本次没有保存或修改原报价。"])))
@@ -393,7 +433,8 @@ def commit(con, draft_id, previous, action, result, now, app, source):
         con.execute("UPDATE quote_offers SET needs_edit=1 WHERE draft_id=? AND quote_id IS NULL", (draft_id,))
         if result.row_options and action.answer is None:
             deadline = now + 300 if previous["quote_id"] else min(now + 300, previous["expires"])
-            details = {"edits": [e.model_dump(exclude_defaults=True) for e in action.edits], "options": result.row_options}
+            details = {"edits": [e.model_dump(exclude_defaults=True) for e in action.edits], "options": result.row_options,
+                       "semantic":action.semantic, "visible_rows":action.visible_rows, "prior":action.prior}
             con.execute("INSERT OR REPLACE INTO quote_questions VALUES (?,?,?,?,?,?)",
                         (draft_id, previous["request_key"], deadline, action.text, json.dumps(details), result.reply))
     elif action not in {"view", "confirm", "info"}:
