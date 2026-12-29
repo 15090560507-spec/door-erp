@@ -99,11 +99,18 @@ async def simulate(text, check, *, turns=(), render=None, awaiting="", quote=Non
         return False
     except HTTPException as exc:
         code = re.match(r"模型服务返回 (\d{3})", str(exc.detail))
-        error = "对话接口失败，状态码：" + (code[1] if code else str(exc.status_code))
-    except (asyncio.TimeoutError, OSError):
-        error = "对话接口超时或无法连接"
+        status = int(code[1]) if code else exc.status_code
+        error = f"对话接口失败，状态码：{status}"
+    except asyncio.TimeoutError:
+        status = 504
+        error = f"对话接口超时（单次限时 {brain.MODEL_TIMEOUT} 秒）"
+    except OSError:
+        status = 502
+        error = "对话接口无法连接"
     if fail_fast:
-        raise HTTPException(502, error)
+        failure = HTTPException(502, error)
+        failure.transient = status in {408, 500, 502, 503, 504}
+        raise failure
     report(error)
     return False
 
@@ -194,10 +201,13 @@ async def scenarios(extended=False):
 
 
 def case_ids(value):
-    parts = value.split(",")
-    if not all(re.fullmatch(r"[0-9]{1,3}", v) and 1 <= int(v) <= 200 for v in parts):
-        raise argparse.ArgumentTypeError("请用英文逗号分隔 1 到 200 之间的测评编号")
-    return list(dict.fromkeys(int(v) for v in parts))
+    result = {}
+    for part in value.split(","):
+        match = re.fullmatch(r"([0-9]{1,3})(?:-([0-9]{1,3}))?", part.strip())
+        if not match or not 1 <= int(match[1]) <= int(match[2] or match[1]) <= 200:
+            raise argparse.ArgumentTypeError("请填写 1 到 200 之间的编号或范围，如 2,5,11-20")
+        result.update(dict.fromkeys(range(int(match[1]), int(match[2] or match[1]) + 1)))
+    return list(result)
 
 
 if __name__ == "__main__":
@@ -207,7 +217,7 @@ if __name__ == "__main__":
     probes.add_argument("--scenarios", action="store_true", help="用虚构对话检查三类决策，可能产生三次文本费用")
     probes.add_argument("--extended", action="store_true", help="九组虚构业务，含报价编辑校验，可能产生九次文本费用")
     probes.add_argument("--evaluate", type=int, metavar="N", help="抽测 N 条虚构对话，调用已配置模型，可能产生文本费用（最多200条）")
-    probes.add_argument("--cases", type=case_ids, help="只测指定编号的虚构对话，英文逗号分隔，可能产生文本费用")
+    probes.add_argument("--cases", type=case_ids, help="只测指定编号或范围，如 2,5,11-20，可能产生文本费用")
     parser.add_argument("--repair", action="store_true", help="对结构校验失败的测评最多再调用一次模型，单独统计首答和重答")
     parser.add_argument("--offset", type=int, default=0, help="从第几条之后开始抽测，默认0")
     args = parser.parse_args()

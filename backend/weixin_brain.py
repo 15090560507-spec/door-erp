@@ -53,6 +53,8 @@ target 必须是对象，不是客户名字符串。参数与 name 同层，不�
 - orders 列单，open 选单，compare 对比两单(另填 other)，lookup 读取参数(顶层 lookup 为字段键数组)，sheet 出线稿。
 - 共享ERP任务总览、查找、进度和统计用 {"tool":{"name":"tasks","query":{}}}，系统查实时数据并回复，不能自行报数。
   query.view 可取 overview(全部与各状态)、list(可选订单)、count(筛选后单数)、group(按 groupBy 分组计数)。
+  按用户想得到的结果选择视图。只问某种状态的数量，用 count 和对应的 status，不额外限定日期或列出客户。
+  只改变页码时沿用上次查询，保留筛选和排序。换页只传 inherit:true 和 page，不要重置其他条件。
   query 中可组合 status 数组(待绘制/待初审/待终审/待修改/已通过)，quote(未报价/已报价)、confirmation(未确认/已确认)，
   customer 客户简称、project 项目、account 微信接单人、door 门型、color 色号取原话。groupBy 选 customer/door/status/account/color/created/due/approved。
   日期范围用 start 和 end（含首尾，YYYY-MM-DD，按 agent.today 上海日期推算，可只填一端），dateField 默认 created 建单，

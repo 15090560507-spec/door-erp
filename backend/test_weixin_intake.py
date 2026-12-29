@@ -916,8 +916,11 @@ def test_brain_read_must_identify_other_customer_before_access(preview, setup, m
     render.assert_not_called()
 
 
-@pytest.mark.parametrize("value", ["一千四百八一平", "1480每平方", "1480", "1480/平", "一千四百八十元每平方米"])
-def test_waiting_rate_answers_only_the_bound_question(preview, setup, quotes, monkeypatch, value):
+@pytest.mark.parametrize(("value", "price"), [
+    ("一千四百八一平", 1480), ("1480每平方", 1480), ("1480", 1480), ("1480/平", 1480),
+    ("一千四百八十元每平方米", 1480), ("一千九百元一平", 1900),
+])
+def test_waiting_rate_answers_only_the_bound_question(preview, setup, quotes, monkeypatch, value, price):
     send, render, _, model = preview
     web_drawing(setup)
     monkeypatch.delenv("WEIXIN_AGENT_MODE")
@@ -927,7 +930,7 @@ def test_waiting_rate_answers_only_the_bound_question(preview, setup, quotes, mo
     model.reset_mock()
     model.side_effect = TimeoutError()
     reply = send("answer", value).json()["reply"]
-    assert "台州林虹" in reply and "1480 元/㎡" in reply and "待确认" in reply, reply
+    assert "台州林虹" in reply and f"{price} 元/㎡" in reply and "待确认" in reply, reply
     assert send("answer", value).json()["reply"] == reply
     model.assert_not_awaited()
     assert not quotes.get_all() and not render.called
@@ -1771,6 +1774,67 @@ def test_doctor_retest_is_blind_and_separates_repairs(preview, monkeypatch, caps
     assert model.await_count == 2 and "重答 0 条" in capsys.readouterr().out
     render.assert_not_called()
     side.assert_not_called()
+
+
+def test_doctor_interruption_keeps_completed_cases_and_reports_remaining(preview, monkeypatch, capsys):
+    import argparse
+    import asyncio
+    import weixin_doctor as doctor
+    import weixin_evaluation as evaluation
+    _, render, side, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    assert doctor.case_ids("45,116,123,146,158-200") == [45,116,123,146,*range(158,201)]
+    assert doctor.case_ids("1,3-6,5-7") == [1,3,4,5,6,7]
+    for bad in ("1-0", "22-21", "0-99", "200-201", "21-", "1-2-3"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            doctor.case_ids(bad)
+    model.side_effect = [
+        decision(tool={"name":"price","unitPrice":1190}),
+        TimeoutError(),
+        decision(tool={"name":"open","target":{"previous":True}}),
+    ]
+    assert not asyncio.run(evaluation.evaluate(doctor.simulate, 0, None, selected=[123,158,159], repair=True))
+    output = capsys.readouterr().out
+    assert "已完成 2/3" in output and "决策通过 1/2" in output and "未通过编号：123" in output
+    assert "预期 1900" in output and "1190" in output and "本地解析为 1900" in output
+    assert "--cases 158 --repair" in output and model.await_count == 3
+    model.reset_mock()
+    model.side_effect = [TimeoutError(), OSError(), HTTPException(502, "模型服务返回 503：private")]
+    assert not asyncio.run(evaluation.evaluate(doctor.simulate, 157, 43))
+    output = capsys.readouterr().out
+    assert "已完成 0/43" in output and "--cases 158-200" in output and model.await_count == 3
+    assert "private" not in output and "决策通过" not in output
+    model.reset_mock()
+    model.side_effect = HTTPException(502, "模型服务返回 429：private")
+    assert not asyncio.run(evaluation.evaluate(doctor.simulate, 0, None, selected=[1,3,4,5]))
+    output = capsys.readouterr().out
+    assert "429" in output and "private" not in output and "--cases 1,3-5" in output and model.await_count == 1
+    render.assert_not_called()
+    side.assert_not_called()
+
+
+def test_doctor_uses_effective_filters_not_json_spelling():
+    import weixin_evaluation as evaluation
+    cases = list(evaluation.cases())
+    tool = wx.weixin_agent.Tool
+    assert cases[44].context["turns"] and "纯铜" in cases[44].context["turns"][0]["answer"]
+    for query in ({"page":2}, {"page":2,"inherit":True,"view":"list"},
+                  {"view":"list","status":["待初审"],"page":2}):
+        assert evaluation.verify(cases[115], [tool(name="tasks", query=query)])
+    for query in ({"page":2,"inherit":False}, {"page":2,"status":["待终审"]}, {"page":3}):
+        assert not evaluation.verify(cases[115], [tool(name="tasks", query=query)])
+    assert not evaluation.verify(cases[44], [tool(name="tasks")])
+    diagnostics = []
+    assert not evaluation.verify(cases[145], [tool(name="tasks", query={"view":"list","status":["待初审"]})],
+                                 diagnostics.append)
+    assert "view" in diagnostics[0] and "status" in diagnostics[0]
+    previous = {"view":"list","status":["待绘制"],"start":"2026-01-01","customer":"测试甲"}
+    result = wx.workspace.effective_query(wx.workspace.Query(page=2), previous, "翻页")
+    assert result.page == 2 and result.status == ["待绘制"] and result.customer == "测试甲"
+    assert result.start == "2026-01-01" and "page" not in previous
+    with pytest.raises(wx.workspace.QueryError):
+        wx.workspace.effective_query(wx.workspace.Query(page=2), None, "翻页")
 
 
 def test_brain_call_layouts_bound_to_live_task_without_direct_write(preview, setup, quotes, monkeypatch):

@@ -6,6 +6,7 @@ from typing import NamedTuple
 from fastapi import HTTPException
 
 import weixin_agent as agent
+import weixin_quote as pricing
 import weixin_workspace as workspace
 
 
@@ -44,7 +45,8 @@ def cases():
         yield single("只讨论", "别生成，先聊配色|只讨论下换成窄框好不好|不改图，解释下这两种材质|"
                      "假设做成磨砂有什么优点，先不操作|只想知道怎么选锁|先别报价，讲讲计价思路|"
                      "不用做图，说说哪种纹理显高级|不录单，聊一下气窗|问个常识，对开门有什么特点|"
-                     "不操作，介绍一下边框工艺", {"name":"chat"})
+                     "不操作，介绍一下边框工艺", {"name":"chat"},
+                     turns=[{"question":"门板有哪两种材料可以选？","answer":"可以选不锈钢镀铜和纯铜。"}] if i == 2 else [])
         yield single("按状态计数", "等着画的有几单|待绘制总数|还有多少张没开画|几单处于待绘制|"
                      "全厂还没画的一共多少|待绘制数量说下|没开始绘制的图纸数量|还有几张待绘制|"
                      "排队等制图的几单|算算还没画的总数", {"name":"tasks","query":{"view":"count","status":["待绘制"]}})
@@ -115,14 +117,24 @@ def matches(actual, expected):
     return actual == expected
 
 
-def verify(case, tools):
-    if len(tools) != len(case.expected):
+def verify(case, tools, report=None):
+    def reject(reason):
+        if report:
+            report("决策差异：" + reason)
         return False
+
+    if len(tools) != len(case.expected):
+        return reject(f"需要 {len(case.expected)} 项，实际 {len(tools)} 项。")
     for tool, expected in zip(tools, case.expected):
+        if tool.name != expected["name"]:
+            return reject(f"预期 {expected['name']}，实际 {tool.name}。")
         if tool.target != agent.Reference(**expected.get("target", {})) or tool.other:
-            return False
+            return reject("订单对象不一致，请核对客户、当前单、上一单或列表序号。")
+        if tool.unitPrice != expected.get("unitPrice"):
+            return reject(f"门体单价预期 {expected.get('unitPrice', '不指定')}，实际 "
+                          f"{tool.unitPrice if tool.unitPrice is not None else '未提供'}。")
         if tool.name in {"chat", "clarify"} and not tool.answer.strip():
-            return False
+            return reject("没有回复正文。")
         if tool.name == "quote_edit":
             for edit in tool.edits:
                 if edit.op == "add" and edit.quantity not in (None, 1):
@@ -132,35 +144,69 @@ def verify(case, tools):
                     if (len(edit.sources or []) != 2 or {rows.get(str(s)) for s in edit.sources} != {2, 3}
                             or not edit.items or edit.items[0].quantity not in (None, 1)):
                         return False
-        actual = tool.model_dump()
         if tool.name == "tasks":
-            query = tool.query or workspace.Query()
-            if query.model_dump(exclude_defaults=True).keys() - expected["query"].keys():
-                return False
-            actual["query"] = query.model_dump()
-        if not matches(actual, expected):
-            return False
+            previous = case.context.get("last_tasks", {}).get("filters")
+            wanted = workspace.effective_query(workspace.Query(**expected["query"]), previous, case.text)
+            try:
+                actual = workspace.effective_query(tool.query or workspace.Query(), previous, case.text)
+            except workspace.QueryError as exc:
+                return reject(str(exc))
+            if actual != wanted:
+                differences = []
+                for key in workspace.Query.model_fields:
+                    a, b = getattr(actual, key), getattr(wanted, key)
+                    if a != b:
+                        # No free-form model content or customer names in diagnostics.
+                        details = f" 预期 {b}，实际 {a}" if key in {
+                            "view", "page", "groupBy", "status", "dateField", "quote", "confirmation"} else ""
+                        differences.append(key + details)
+                return reject("；".join(differences))
+        elif not matches(tool.model_dump(), expected):
+            return reject("工具已选对，但明细或参数未匹配。")
     return True
+
+
+def ranges(ids):
+    groups = []
+    for n in sorted(set(ids)):
+        if groups and n == groups[-1][1]+1:
+            groups[-1][1] = n
+        else:
+            groups.append([n, n])
+    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in groups)
 
 
 async def evaluate(simulate, offset, count, *, selected=None, repair=False):
     bank = list(cases())
-    indices = selected or range(offset+1, offset+count+1)
+    indices = selected or list(range(offset+1, offset+count+1))
     failures = Counter()
-    recovered = retried = 0
+    incomplete, failed = [], []
+    recovered = retried = consecutive = 0
     print(f"虚构对话决策测评：{len(indices)} 条，不执行 ERP 操作。需额外查询的回答不计通过。", flush=True)
-    for index in indices:
+    for pos, index in enumerate(indices):
         case = bank[index-1]
         repairs = [] if repair else None
         messages = []
         try:
-            ok = await simulate(case.text, lambda tools: verify(case, tools), **case.context,
+            ok = await simulate(case.text, lambda tools: verify(case, tools, messages.append), **case.context,
                                 repairs=repairs, report=messages.append, fail_fast=True)
         except HTTPException as exc:
-            print(f"第 {index} 条中止：{exc.detail}")
-            return False
+            incomplete.append(index)
+            consecutive += 1
+            print(f"{index:03} {case.category} 未完成：{exc.detail}", flush=True)
+            # Do not repeat billable requests or continue through a persistent outage or quota error.
+            if not getattr(exc, "transient", False) or consecutive >= 3:
+                incomplete.extend(indices[pos+1:])
+                break
+            continue
+        consecutive = 0
         if not ok:
             failures[case.category] += 1
+            failed.append(index)
+            if case.context.get("awaiting") == "unitPrice":
+                rate = pricing.rate_answer(case.text)
+                if rate is not None:
+                    messages.append(f"微信待单价状态可在本地解析为 {rate:g} 元/平，未计入模型通过数。")
         if repairs:
             retried += 1
             recovered += int(ok)
@@ -168,8 +214,16 @@ async def evaluate(simulate, offset, count, *, selected=None, repair=False):
         print(f"{index:03} {case.category} {status}", flush=True)
         for message in messages:
             print("    " + message, flush=True)
-    passed = len(indices) - sum(failures.values())
-    if repair:
-        print(f"首答通过 {passed-recovered}/{len(indices)}；重答 {retried} 条，其中纠正 {recovered} 条。")
-    print(f"决策通过 {passed}/{len(indices)}；未通过分布：{dict(failures)}")
-    return bool(indices) and not failures
+    completed = len(indices) - len(incomplete)
+    passed = completed - len(failed)
+    print(f"已完成 {completed}/{len(indices)}，未完成 {len(incomplete)} 条。")
+    if repair and completed:
+        print(f"首答通过 {passed-recovered}/{completed}；重答 {retried} 条，其中纠正 {recovered} 条。")
+    if completed:
+        print(f"决策通过 {passed}/{completed}；未通过分布：{dict(failures)}")
+    if failed:
+        print("未通过编号：" + ranges(failed))
+    if incomplete:
+        args = "--cases " + ranges(incomplete) + (" --repair" if repair else "")
+        print("仅续测未完成项：sudo docker exec door-backend python -m weixin_doctor " + args)
+    return bool(completed) and not failures and not incomplete

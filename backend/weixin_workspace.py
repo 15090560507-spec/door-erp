@@ -142,21 +142,35 @@ def listing(title, rows, query, page):
     return Report("\n".join(lines), query, picks)
 
 
-def run(con, generation, query, text):
+def effective_query(query, previous, text):
+    """Resolve filters once for both the live query and synthetic decision checks."""
     new = query.model_dump(exclude_unset=True)
+    # A page-only request needs the prior result set. Never default it to a new, unfiltered overview.
+    page_only = ("page" in new and new.keys() <= {"page", "view"}
+                 and ("view" not in new or (query.view in {"group", "list"} and previous
+                                            and previous.get("view") == query.view)))
+    inherit = query.inherit or page_only
     for key in ("customer", "project", "account", "color", "door"):
+        if inherit and previous and new.get(key) == previous.get(key):
+            continue
         if compact(new.get(key)) not in compact(text):
             raise QueryError(f"{LABEL[key]}条件请取自本轮原话；沿用上次条件用 inherit。")
-    if query.inherit:
-        previous, _ = last(con, generation)
+    if inherit:
         if previous is None:
             raise QueryError("上次查询已过期，请问用户要查哪批任务。")
+        previous = dict(previous)
         if "start" in new or "end" in new:
             previous.pop("start", None)
             previous.pop("end", None)
         new = {**previous, "page": 1, **new}
     new.pop("inherit", None)
-    q = Query.model_validate(new)
+    return Query.model_validate(new)
+
+
+def run(con, generation, query, text):
+    previous, _ = last(con, generation) if query.inherit or "page" in query.model_fields_set else (None, [])
+    q = effective_query(query, previous, text)
+    new = q.model_dump(exclude_unset=True)
     try:
         start = date.fromisoformat(q.start) if q.start else date.min
         end = date.fromisoformat(q.end) if q.end else date.max
