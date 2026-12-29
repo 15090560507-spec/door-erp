@@ -119,11 +119,15 @@ class InvalidDecision(HTTPException):
         super().__init__(502, detail)
 
 
-def review_result(content, source, image_count=0, *, weixin=False, tool_adapter=None):
+def review_result(content, source, image_count=0, *, weixin=False):
     try:
         raw = json.loads(re.sub(r"^\s*\x60{3}(?:json)?|\x60{3}\s*$", "", content.strip()))
     except (TypeError, AttributeError, ValueError):
         raise InvalidDecision("模型未返回有效的开单 JSON，请重试或检查模型配置") from None
+    return review_object(raw, source, image_count, weixin=weixin)
+
+
+def review_object(raw, source, image_count=0, *, weixin=False, tool_adapter=None):
     if not isinstance(raw, dict):
         raise InvalidDecision("响应顶层应为单个 JSON 对象，不能是数组或字符串。")
     if weixin and not image_count and raw.keys() & {"tool", "inspect", "steps"}:
@@ -306,7 +310,10 @@ async def _complete(config, messages, section, *, structured, weixin):
         payload.update(weixin_options(config))
     answer = await request_model(url, key, json=payload)
     try:
-        value = answer["choices"][0]["message"]["content"]
+        choice = answer["choices"][0]
+        if weixin and structured and section == "对话" and isinstance(choice, dict) and choice.get("finish_reason") == "length":
+            raise InvalidDecision("模型输出达到长度上限，未读取截断内容。请精简答复并重新返回完整 JSON，不省略用户的业务要求。")
+        value = choice["message"]["content"]
         if not isinstance(value, str) or not value.strip():
             raise TypeError
         return value

@@ -410,6 +410,15 @@ def grounded_appearance(values, text):
     return True
 
 
+def valid_chat(tool, result):
+    if tool.model_dump(exclude_defaults=True).keys() - {"name", "answer"}:
+        return False
+    if not tool.answer.strip() or any(result.get(k) for k in ("lookup", "fields", "questions", "drawing", "orderIntent")):
+        return False
+    return not re.search(r"https?://|已(?:经)?(?:为你|帮你|成功)?(?:保存|修改|同步|提交|生成|删除|切换|下单|创建|发送|报价|渲染)|"
+                         r"报价合计|[0-9]\s*元|确认报价|确认生成效果图", re.sub(r"\s+", "", tool.answer), re.I)
+
+
 def plan(con, uid, generation, text, result, labels, *, unresolved=False, render=None):
     """Resolve one tool call without modifying any ERP order."""
     try:
@@ -456,12 +465,7 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
             or ((tool.axis or tool.delta is not None) and name != "resize")):
         return Plan(reply=UNCLEAR)
     if name == "chat":
-        answer = tool.answer.strip()
-        if (not answer or tool.target != Reference() or result.get("lookup")
-                or re.search(r"https?://|已(?:经)?(?:为你|帮你|成功)?(?:保存|修改|同步|提交|生成|删除|切换|下单|创建|发送|报价|渲染)|"
-                             r"报价合计|[0-9]\s*元|确认报价|确认生成效果图", answer, re.I)):
-            return Plan(reply=UNCLEAR)
-        return Plan(reply=answer, chat=True)
+        return Plan(reply=tool.answer.strip(), chat=True) if valid_chat(tool, result) else Plan(reply=UNCLEAR)
     if paired_request(text) and name != "quote_and_render":
         return Plan(reply=PAIR_HINT)
     if name == "orders":

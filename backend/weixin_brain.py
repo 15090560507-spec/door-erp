@@ -34,6 +34,8 @@ PROMPT = """
 agent.orderAccess=shared 表示共享原单，draft 是自己草稿，none 未定位。任何工具都不能直接覆盖原单。
 agent.awaiting 是正在等的回答，unitPrice 是门体每平方单价。可以改口、打断、换客户。先处理新需求，不重复已问清的事。
 每次只返回一个 JSON。普通交流、设计建议、讨论做法用 {"tool":{"name":"chat","answer":"直接给出有用的回答"}}。
+多段咨询答复用 {"tool":{"name":"chat","answer":["第一段","第二段"]}}，总计不超过1000字。不要在 JSON 字符串内直接换行，
+正文引用用中文引号，不输出 Markdown 代码围栏、前言或第二个 JSON 对象。仅讨论时不能夹带任何业务操作。
 只缺一项信息用 {"tool":{"name":"clarify","answer":"只问缺的那一项？"}}。能查到的先查。不要让用户重复订单或业务术语。
 
 定位：默认当前单，省略 target；切换时 target 可填 customer 本轮原话称呼（不扩写）、door 门型、day 今天/昨天/前天(建单日)，
@@ -110,7 +112,57 @@ async def converse(text, context):
     messages.append({"role":"user", "content":json.dumps({"text": text, "context": current}, ensure_ascii=False)})
     value = await door_intake._complete(weixin_config(door_intake.ai_config_db.get()), messages, "对话",
                                         structured=True, weixin=True)
-    return door_intake.review_result(value, text, weixin=True, tool_adapter=adapt_call)
+    return review_decision(value, text)
+
+
+def unique_fields(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise InvalidDecision("对话 JSON 含重复字段，不能判断应使用哪个值。请每个字段仅返回一次。")
+        obj[key] = value
+    return obj
+
+
+def review_decision(content, source):
+    """Decode dialogue separately from intake. Tolerate raw line breaks only in a pure chat answer."""
+    value = content.strip().lstrip("\ufeff").strip()
+    fence = re.fullmatch(r"\x60{3}(?:json)?\s*(.*?)\s*\x60{3}", value, re.I | re.S)
+    if fence:
+        value = fence[1]
+    try:
+        raw = json.loads(value, object_pairs_hook=unique_fields)
+    except json.JSONDecodeError as exc:
+        if exc.msg.startswith("Invalid control character"):
+            return multiline_chat(value, source)
+        if not value.startswith(("{", "[")):
+            reason = "对话响应不是 JSON 对象"
+        elif exc.msg == "Extra data":
+            reason = "对话 JSON 后还有其他内容"
+        elif exc.msg.startswith("Unterminated string"):
+            reason = "对话 JSON 字符串未闭合"
+        else:
+            reason = "对话 JSON 语法有误"
+        raise InvalidDecision(f"{reason}（行 {exc.lineno}，列 {exc.colno}）。只返回一个完整 JSON 对象；"
+                              '多段咨询用 {"tool":{"name":"chat","answer":["段落一","段落二"]}}。') from None
+    except (ValueError, RecursionError):
+        raise InvalidDecision("对话 JSON 结构过深或数值过长。请精简并返回一个完整对象。") from None
+    return door_intake.review_object(raw, source, weixin=True, tool_adapter=adapt_call)
+
+
+def multiline_chat(value, source):
+    try:
+        raw = json.loads(value, strict=False, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
+        raw = None
+    if (isinstance(raw, dict) and raw.keys() <= {"tool", "fields", "questions"}
+            and raw.get("fields", {}) == {} and raw.get("questions", []) == []):
+        tool = raw.get("tool")
+        if isinstance(tool, dict) and tool.keys() == {"name", "answer"} and tool["name"] == "chat":
+            answer = tool["answer"]
+            if isinstance(answer, str) and not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", answer):
+                return door_intake.review_object(raw, source, weixin=True, tool_adapter=adapt_call)
+    raise InvalidDecision("对话 JSON 含未转义控制字符。业务参数必须严格使用 JSON，咨询可用文字段落数组。")
 
 
 def adapt_call(envelope, source):
@@ -154,6 +206,11 @@ def adapt_call(envelope, source):
         result["lookup"] = tool.pop("lookup")
     if result.keys() - {"tool", "fields", "questions", "reply", "lookup", "drawing", "orderIntent", "text"}:
         raise InvalidDecision("工具外有未知字段。客户应在 tool.target.customer 内，其他工具参数与 name 同层。")
+    lines = tool.get("answer")
+    if tool.get("name") == "chat" and isinstance(lines, list):
+        if not lines or not all(isinstance(line, str) for line in lines):
+            raise InvalidDecision("咨询答复只能包含文字段落，不能嵌入操作。")
+        tool["answer"] = "\n".join(lines)
     result["tool"] = tool
     return result
 
@@ -475,6 +532,8 @@ def normalize_decision(text, result, render, access):
             return result
         raise InvalidDecision("未选择工具。咨询用 chat，信息不够用 clarify 问清缺少的部分。")
     tool = agent.Tool.model_validate(result["tool"])
+    if tool.name == "chat" and not agent.valid_chat(tool, result):
+        raise InvalidDecision("咨询只能回复说明文字，不能夹带业务参数、链接、金额或声称操作已完成。")
     if tool.name == "clarify" and not tool.answer.strip():
         raise InvalidDecision("追问需要在 answer 中明确缺少什么。先检查已有客户、上次图和方案是否已能确定。")
     if tool.appearance and not agent.grounded_appearance(tool.appearance, text):

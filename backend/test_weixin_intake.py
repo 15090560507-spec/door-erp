@@ -839,6 +839,66 @@ def test_brain_render_variants_are_bound_to_original_and_delivered(preview, setu
     assert main.task_db.get_task(task["id"]) == before
 
 
+def test_brain_multiline_consultation_stays_read_only(preview, setup, quotes, monkeypatch):
+    import main
+    send, render, side, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    before = main.task_db.load_all_tasks()
+    lines = ["型材决定门框截面。", "表面处理影响外观。"]
+    plain = "\n".join(lines)
+    chat = json.dumps({"tool":{"name":"chat","answer":plain}}, ensure_ascii=False)
+    model.side_effect = [
+        decision(tool={"name":"chat","answer":lines}),
+        {"choices":[{"message":{"content":"\ufeff\x60\x60\x60JSON\n" + chat.replace("\\n", "\n") + "\n\x60\x60\x60"}}]},
+        decision(tool={"name":"chat", "answer":["已", "保存报价单"]}),
+        decision(tool={"name":"chat", "answer":"没有执行保存操作。"}),
+    ]
+    assert send("discuss-frame", "不操作，介绍一下边框工艺").json()["reply"] == plain
+    assert send("more", "那主要看哪两点呢？").json()["reply"] == plain
+    assert any(m["content"] == plain for m in dialogue_turns(model))
+    assert send("saved", "报价保存了吗").json()["reply"] == "没有执行保存操作。"
+    assert model.await_count == 4
+    assert main.task_db.load_all_tasks() == before and not quotes.get_all()
+    assert not render.called and not side.called
+
+
+@pytest.mark.parametrize("content", [
+    '{"tool":{"name":"price","target":{"customer":"测试\n甲"},"unitPrice":1500}}',
+    '{"tool":{"name":"chat","answer":"一\n二"},"steps":[]}',
+    '{"tool":{"name":"chat","answer":"一\n二","unitPrice":1500}}',
+    '{"tool":{"name":"chat","answer":["一",{"name":"revise"}]}}',
+    '{"tool":{"name":"chat","answer":"一\n二"}}{"tool":{"name":"revise"}}',
+    '{"tool":{"name":"chat","answer":"一"},"tool":{"name":"revise"}}',
+    '{"tool":{"name":"chat","answer":"一\x00二"}}',
+    '说明：{"tool":{"name":"revise"}}',
+])
+def test_brain_never_recovers_business_actions_from_broken_chat(content):
+    with pytest.raises(door_intake.InvalidDecision):
+        wx.brain.review_decision(content, "介绍下边框")
+
+
+def test_doctor_discussion_format_diagnostics(preview, monkeypatch, capsys):
+    import asyncio
+    import weixin_doctor
+    import weixin_evaluation
+    _, render, side, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    model.side_effect = [
+        {"choices":[{"message":{"content":"不应输出的私有内容"}}]},
+        {"choices":[{"finish_reason":"length","message":{"content":'{"tool":{"name":"chat","answer":"不完整"}}'}}]},
+        decision(tool={"name":"chat","answer":["先看截面。","再看表面。"]}),
+    ]
+    assert not asyncio.run(weixin_evaluation.evaluate(weixin_doctor.simulate, 0, None, selected=[185], repair=True))
+    output = capsys.readouterr().out
+    assert "对话响应不是 JSON" in output and "长度上限" in output
+    assert "私有内容" not in output + str(model.call_args_list) and "开单 JSON" not in output
+    assert asyncio.run(weixin_evaluation.evaluate(weixin_doctor.simulate, 0, None, selected=[185], repair=True))
+    assert "首答通过 1/1" in capsys.readouterr().out and model.await_count == 3
+    assert not render.called and not side.called
+
+
 def test_brain_replans_after_bad_schema_and_uses_original_brief(preview, setup, monkeypatch):
     send, render, _, model = preview
     web_drawing(setup)
