@@ -44,6 +44,12 @@ agent.lastTasks 是本微信上次查询条件和可选个数，和当前单独�
 quote(本微信报价行)、render(出图记录)、assets(素材名，q 是本条原话中的检索词，无 target)。每轮最多3项。
 结果见 agent.observations；按 readsRemaining 控制查询，不重复查。error 是校验反馈，应纠正决策而非执行部分要求。
 工具：{"tool":{"name":"操作名"}}，只在 tool 内添加对应参数，无需空字段。不能确认、付费、保存报价或直接改生产单。
+target 必须是对象，不是客户名字符串。参数与 name 同层，不要包 arguments，不输出解释或空值。
+结构示例（非当前指令，不能套用示例中的客户或数字）：
+{"tool":{"name":"open","target":{"customer":"客户简称"}}}
+{"tool":{"name":"price","target":{"customer":"客户简称"},"unitPrice":1200}}
+修改生产原单的第一步只选 {"tool":{"name":"revise"}}，换客户才附 target；不用写 fields、patch、改动说明或新值。
+实际改动会另行从用户原话提取，预览后由本人确认。订单上的批注属于原单，不属于报价或效果图。
 - orders 列单，open 选单，compare 对比两单(另填 other)，lookup 读取参数(顶层 lookup 为字段键数组)，sheet 出线稿。
 - 共享ERP任务总览、查找、进度和统计用 {"tool":{"name":"tasks","query":{}}}，系统查实时数据并回复，不能自行报数。
   query.view 可取 overview(全部与各状态)、list(可选订单)、count(筛选后单数)、group(按 groupBy 分组计数)。
@@ -81,6 +87,8 @@ quote(本微信报价行)、render(出图记录)、assets(素材名，q 是本�
   切勿替用户确认或生成确认码。仅调整效果图、报价时用对应工具，不要改订单。
 多件独立事务返回 {"steps":[{"text":"原话片段","tool":{"name":"操作名"}}]}，2至6段按原序完整覆盖本轮，不改写，
 不同客户各自明确 target。只用 tasks/open/lookup/price/quote_items/quote_edit/quote_info/sheet/render/edit。不得丢弃否定条件。
+每步的 text 和 tool 同层，target 在该步的 tool 内。示例：
+{"steps":[{"text":"甲厂出线稿","tool":{"name":"sheet","target":{"customer":"甲厂"}}},{"text":"乙厂核对","tool":{"name":"open","target":{"customer":"乙厂"}}}]}
 """
 
 
@@ -100,7 +108,52 @@ async def converse(text, context):
     messages.append({"role":"user", "content":json.dumps({"text": text, "context": current}, ensure_ascii=False)})
     value = await door_intake._complete(weixin_config(door_intake.ai_config_db.get()), messages, "对话",
                                         structured=True, weixin=True)
-    return door_intake.review_result(value, text, weixin=True)
+    return door_intake.review_result(value, text, weixin=True, tool_adapter=adapt_call)
+
+
+def adapt_call(envelope, source):
+    """Unwrap equivalent JSON layouts. Never infer an action, ignore a conflict or accept a patch."""
+    if not isinstance(envelope, dict) or "tool" not in envelope:
+        return envelope
+    result = dict(envelope)
+    raw = result["tool"]
+    if isinstance(raw, str):
+        raw = {"name": raw}
+    if not isinstance(raw, dict) or not raw.get("name"):
+        raise InvalidDecision('tool 应为含 name 的对象。')
+    tool = dict(raw)
+
+    def merge(values):
+        if not isinstance(values, dict) or tool.keys() & values.keys():
+            raise InvalidDecision("同一参数重复或冲突。只在 tool 对象中填写一次，不要使用参数包装。")
+        tool.update(values)
+
+    for key in ("arguments", "parameters", "args", "params"):
+        if key in tool:
+            merge(tool.pop(key))
+        if key in result:
+            merge(result.pop(key))
+    # Preserve misplaced routing fields instead of silently dropping the named customer or rate.
+    keys = (set(agent.Tool.model_fields) - {"name"}) | {"customer", "door", "day"}
+    merge({key: result.pop(key) for key in keys if key in result})
+    flat = {k: tool.pop(k) for k in ("customer", "door", "day") if k in tool}
+    if flat:
+        merge({"target": flat})
+    for key in ("target", "other"):
+        value = tool.get(key)
+        if isinstance(value, str) and value.strip() and value.strip() in source:
+            tool[key] = {"customer": value.strip()}
+    rate = tool.get("unitPrice")
+    if isinstance(rate, str) and re.fullmatch(r"[0-9]{1,7}(?:\.[0-9]{1,2})?", rate) and rate in source:
+        tool["unitPrice"] = float(rate)
+    if tool.get("name") == "lookup" and "lookup" in tool:
+        if "lookup" in result:
+            raise InvalidDecision("重复的查询字段。只在 tool 外填写一次 lookup 数组。")
+        result["lookup"] = tool.pop("lookup")
+    if result.keys() - {"tool", "fields", "questions", "reply", "lookup", "drawing", "orderIntent", "text"}:
+        raise InvalidDecision("工具外有未知字段。客户应在 tool.target.customer 内，其他工具参数与 name 同层。")
+    result["tool"] = tool
+    return result
 
 
 def enabled():
@@ -229,6 +282,8 @@ def source_fragment(tail, fragment):
 
 
 def parts(text, raw):
+    if isinstance(raw, list):
+        raw = [adapt_call(item, text) for item in raw]
     steps = TypeAdapter(list[Step]).validate_python(raw)
     if not 2 <= len(steps) <= 6:
         raise ValueError
@@ -371,18 +426,35 @@ def claim(con, generation, job, now):
         raise HTTPException(409, "该操作已过期或已处理。")
 
 
+def validation_hint(exc):
+    """Expose schema locations, never arbitrary provider keys, values or generated text."""
+    allowed = (set(agent.Tool.model_fields) | set(agent.Reference.model_fields) | set(Step.model_fields)
+               | set(workspace.Query.model_fields) | set(weixin_quote.Edit.model_fields))
+    hints = []
+    for issue in exc.errors(include_input=False, include_context=False, include_url=False)[:3]:
+        location = ".".join(str(k) if isinstance(k, int) or k in allowed else "未知字段" for k in issue["loc"])
+        hints.append(f"{location or 'tool'}: {issue['type']}")
+    return "工具参数校验失败（" + "；".join(hints) + "）。只传规定参数；指定客户用 target.customer，单价用 unitPrice 数字。"
+
+
+def batch_feedback(exc):
+    if isinstance(exc, ValidationError):
+        issue = validation_hint(exc)
+    elif isinstance(exc, InvalidDecision):
+        issue = exc.detail
+    else:
+        issue = "各项须按原序完整覆盖原话，不得改写、遗漏或错配客户。"
+    return issue + "重新给出全部 steps，每步含 text 和 tool，不能确定时仅用 clarify。"
+
+
 def normalize_decision(text, result, render, access):
     """Translate the model's output without looking up any customer or executing a tool."""
     if "tool" in result:
         try:
             agent.Tool.model_validate(result["tool"])
         except ValidationError as exc:
-            # Only feed schema locations back, never values or arbitrary model-generated keys.
-            bad = {e["loc"][0] for e in exc.errors() if e["loc"] and e["loc"][0] in agent.Tool.model_fields}
-            location = "、".join(sorted(bad)) or "多余参数或工具结构"
-            raise InvalidDecision(f"工具校验失败：{location}。请只返回规定字段，省略无关参数和空值。"
-                                  '改上次的图只用 {"tool":{"name":"edit"}}，切换客户才附 target，'
-                                  "不填 prompt 或描述，原话自动保留。") from None
+            raise InvalidDecision(validation_hint(exc) +
+                                  '原单改动用 revise，改上次的图用 edit。都不要附加修改字段或说明。') from None
     # Relative adjustments target the delivered image, not a new color field or a spent offer.
     if render and render.get("previousMode") and not render.get("mode") and not render.get("attached"):
         raw = result.get("tool") or {}
@@ -497,10 +569,9 @@ async def decide(db, binding, body, turns, ask, *, has_quote=False, render=None,
             if "steps" in result:
                 try:
                     return {"steps": parts(body.text, result["steps"])}
-                except ValueError:
+                except (ValueError, InvalidDecision) as exc:
                     retry_batch = True
-                    raise InvalidDecision("各项须按原序完整覆盖原话，不得改写、遗漏或错配客户。"
-                                          "重新给出全部 steps，不能确定时仅用 clarify。") from None
+                    raise InvalidDecision(batch_feedback(exc)) from None
             if "inspect" not in result:
                 checked = await run_in_threadpool(check_decision, db, binding, body.text, result, render,
                                                   access, require_target, quote_context, prior)

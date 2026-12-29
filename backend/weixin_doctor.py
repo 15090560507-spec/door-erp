@@ -46,7 +46,7 @@ def local_checks():
 
 
 async def simulate(text, check, *, turns=(), render=None, awaiting="", quote=None, last_tasks=None,
-                   report=print, fail_fast=False):
+                   report=print, fail_fast=False, repairs=None):
     # No live order lookup, tool execution, generated image or raw provider output.
     body = Intake(text=text)
     draft = intake.empty_draft()
@@ -55,19 +55,47 @@ async def simulate(text, check, *, turns=(), render=None, awaiting="", quote=Non
     if last_tasks:
         context["lastTasks"] = last_tasks
     try:
-        result = await asyncio.wait_for(intake.understand(body, draft, render=render, agent=context, quote=quote),
-                                        timeout=brain.MODEL_TIMEOUT)
-        if "inspect" in result:
-            report("模型请求查询，自检不读取业务数据，未验证后续步骤。")
-            return False
-        if "steps" in result:
-            tools = [step.tool for step in brain.parts(text, result["steps"])]
-        else:
-            parsed = brain.normalize_decision(body.text, result, render, "shared")
-            tools = [agent.Tool.model_validate(parsed.get("tool"))]
-        return check(tools)
-    except (InvalidDecision, ValueError):
-        report("对话接口有响应，但返回的结构或工具参数不合规。")
+        # Only structural feedback goes to the model. Never retry a wrong choice using the answer key.
+        batch = False
+        for attempt in range(2):
+            try:
+                result = await asyncio.wait_for(intake.understand(body, draft, render=render, agent=context, quote=quote),
+                                                timeout=brain.MODEL_TIMEOUT)
+                if "inspect" in result:
+                    report("模型请求查询，自检不读取业务数据，未验证后续步骤。")
+                    return False
+                if "steps" in result:
+                    batch = True
+                    try:
+                        tools = [step.tool for step in brain.parts(text, result["steps"])]
+                    except (ValueError, InvalidDecision) as exc:
+                        raise InvalidDecision(brain.batch_feedback(exc)) from None
+                elif batch:
+                    report("多任务重答未返回完整步骤。")
+                    return False
+                elif result.get("tool") == {"name":"intake"}:
+                    report("模型选择了开单或补录流程，不是本题所需的业务工具。")
+                    return False
+                else:
+                    parsed = brain.normalize_decision(body.text, result, render, "shared")
+                    if "tool" not in parsed:
+                        report("模型仅返回了表单或字段，未选择业务工具。")
+                        return False
+                    tools = [agent.Tool.model_validate(parsed["tool"])]
+                break
+            except InvalidDecision as exc:
+                report(("重答" if attempt else "首答") + "校验：" + exc.detail)
+                if repairs is None or attempt:
+                    return False
+                repairs.append(True)
+                context["observations"].append({"error":exc.detail})
+                context["readsRemaining"] -= 1
+        ok = check(tools)
+        if not ok:
+            report("返回工具：" + "、".join(t.name for t in tools) + "；操作或参数与测评要求不符。")
+        return ok
+    except ValueError:
+        report("工具返回后，业务参数未通过本地校验。")
         return False
     except HTTPException as exc:
         code = re.match(r"模型服务返回 (\d{3})", str(exc.detail))
@@ -165,6 +193,13 @@ async def scenarios(extended=False):
     return passed
 
 
+def case_ids(value):
+    parts = value.split(",")
+    if not all(re.fullmatch(r"[0-9]{1,3}", v) and 1 <= int(v) <= 200 for v in parts):
+        raise argparse.ArgumentTypeError("请用英文逗号分隔 1 到 200 之间的测评编号")
+    return list(dict.fromkeys(int(v) for v in parts))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     probes = parser.add_mutually_exclusive_group()
@@ -172,6 +207,8 @@ if __name__ == "__main__":
     probes.add_argument("--scenarios", action="store_true", help="用虚构对话检查三类决策，可能产生三次文本费用")
     probes.add_argument("--extended", action="store_true", help="九组虚构业务，含报价编辑校验，可能产生九次文本费用")
     probes.add_argument("--evaluate", type=int, metavar="N", help="抽测 N 条虚构对话，调用已配置模型，可能产生文本费用（最多200条）")
+    probes.add_argument("--cases", type=case_ids, help="只测指定编号的虚构对话，英文逗号分隔，可能产生文本费用")
+    parser.add_argument("--repair", action="store_true", help="对结构校验失败的测评最多再调用一次模型，单独统计首答和重答")
     parser.add_argument("--offset", type=int, default=0, help="从第几条之后开始抽测，默认0")
     args = parser.parse_args()
     if args.evaluate is not None:
@@ -179,12 +216,14 @@ if __name__ == "__main__":
             parser.error("测试范围应在 1 到 200 之间")
     elif args.offset:
         parser.error("--offset 仅用于 --evaluate")
+    if args.repair and not (args.evaluate or args.cases):
+        parser.error("--repair 仅用于 --evaluate 或 --cases")
     ready = local_checks()
     if ready and args.probe:
         ready = asyncio.run(probe())
     elif ready and (args.scenarios or args.extended):
         ready = asyncio.run(scenarios(extended=args.extended))
-    elif ready and args.evaluate:
+    elif ready and (args.evaluate or args.cases):
         from weixin_evaluation import evaluate
-        ready = asyncio.run(evaluate(simulate, args.offset, args.evaluate))
+        ready = asyncio.run(evaluate(simulate, args.offset, args.evaluate, selected=args.cases, repair=args.repair))
     raise SystemExit(0 if ready else 1)

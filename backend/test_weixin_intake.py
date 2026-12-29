@@ -1735,6 +1735,96 @@ def web_drawing(setup, customer="台州林虹", width=1800):
     return main.create_task(main.TaskCreateRequest(params=form, ref_text="私人备注不传微信"), setup[1])
 
 
+def test_doctor_retest_is_blind_and_separates_repairs(preview, monkeypatch, capsys):
+    import asyncio
+    import argparse
+    import weixin_doctor as doctor
+    import weixin_evaluation as evaluation
+    _, render, side, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    selected = doctor.case_ids("004,010,017,020,4")
+    assert selected == [4,10,17,20]
+    for bad in ("0", "201", "1,,2", "1.2", "-3"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            doctor.case_ids(bad)
+    model.side_effect = [
+        decision(tool={"name":"open","target":"测试乙"}),
+        decision(tool={"name":"revise","sensitive-key":"secret-patch"}),
+        decision(tool={"name":"revise"}),
+        decision(tool={"name":"price","arguments":{"customer":"测试丙","unitPrice":"1650"}}),
+        decision(steps=[{"text":"测试甲每平1650报价","tool":"price","customer":"测试甲","unitPrice":1650},
+                        {"text":"测试乙线稿","tool":{"name":"sheet","target":"测试乙"}}]),
+    ]
+    assert asyncio.run(evaluation.evaluate(doctor.simulate, 0, None, selected=selected, repair=True))
+    output = capsys.readouterr().out
+    assert "首答通过 3/4" in output and "决策通过 4/4" in output and "010 原单变更提议 重答通过" in output
+    assert "未知字段" in output and "extra_forbidden" in output
+    assert model.await_count == 5
+    assert not any(v in output + str(model.call_args_list) for v in ("secret-patch","sensitive-key","杭州张老板"))
+    model.reset_mock()
+    model.side_effect = [
+        decision(tool={"name":"sheet", "target":{"customer":"测试乙"}}),
+        decision(tool={"name":"price","unitPrice":1650,"target":{"customer":"不同客户"}}),
+    ]
+    assert not asyncio.run(evaluation.evaluate(doctor.simulate, 0, None, selected=[4,17], repair=True))
+    assert model.await_count == 2 and "重答 0 条" in capsys.readouterr().out
+    render.assert_not_called()
+    side.assert_not_called()
+
+
+def test_brain_call_layouts_bound_to_live_task_without_direct_write(preview, setup, quotes, monkeypatch):
+    import main
+    send, render, side, model = preview
+    task = web_drawing(setup, "虚构新客户")
+    bind_colleague(setup, monkeypatch)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    model.side_effect = [
+        decision(tool="open", target={"customer":"新客户"}),
+        decision(tool={"name":"price","parameters":{"target":"新客户","unitPrice":"1230"}}),
+        decision(tool={"name":"revise", "patch":{"sm":"模型自行填写"}}),
+        decision(tool={"name":"revise"}),
+        decision(fields={"sm":{"value":"顶边打胶","quote":"顶边打胶"}}),
+    ]
+    assert "虚构新客户" in send("open-other", "同事录的新客户这单我想看一下", peer="b").json()["reply"]
+    quote = send("rate-other", "新客户按每平1230给个价", peer="b").json()["reply"]
+    assert "虚构新客户" in quote and "1230" in quote and "待确认" in quote
+    preview_text = send("change-other", "车间批注留个顶边打胶", peer="b").json()["reply"]
+    assert approval(preview_text) and "顶边打胶" in preview_text and "模型自行填写" not in preview_text
+    assert model.await_count == 5 and not quotes.get_all()
+    assert main.task_db.get_task(task["id"])["params"] == task["params"]
+    render.assert_not_called()
+    side.assert_not_called()
+
+
+def test_brain_conflicting_parameters_and_partial_batch_never_execute(preview, setup, quotes, monkeypatch):
+    send, render, side, model = preview
+    web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    conflicting = decision(tool={"name":"price","target":{"customer":"张老板"}},target={"customer":"林虹"},unitPrice=1600)
+    model.side_effect = [conflicting, conflicting,
+                         decision(steps=[{"text":"林虹每平1600报价","tool":{"name":"price","target":"林虹","unitPrice":1600}},
+                                         {"text":"张老板出线稿","tool":{"name":"sheet","target":"张老板","args":{"target":"林虹"}}}]),
+                         decision(tool={"name":"price","target":{"customer":"林虹"},"unitPrice":1600})]
+    assert "未改订单" in send("conflict", "林虹每平1600报价").json()["reply"]
+    assert "整组未执行" in send("partial", "林虹每平1600报价，张老板出线稿").json()["reply"]
+    with wx.db() as con:
+        assert not con.execute("SELECT 1 FROM agent_jobs").fetchone()
+        assert not con.execute("SELECT 1 FROM quote_offers").fetchone()
+    assert not quotes.get_all() and not render.called and not side.called
+
+
+def test_brain_never_drops_unknown_or_conflicting_customer_fields():
+    for data in [
+        {"tool":"price","destination":{"customer":"测试乙"}},
+        {"tool":{"name":"price","target":{"customer":"测试甲"}},"customer":"测试乙"},
+        {"tool":{"name":"price","unitPrice":900},"args":{"unitPrice":1800}},
+    ]:
+        with pytest.raises(door_intake.InvalidDecision):
+            wx.brain.adapt_call(data, "测试乙按每平1800算")
+
+
 def test_workspace_synthetic_benchmark_coverage(preview, monkeypatch, capsys):
     import asyncio
     import weixin_doctor

@@ -119,15 +119,22 @@ class InvalidDecision(HTTPException):
         super().__init__(502, detail)
 
 
-def review_result(content, source, image_count=0, *, weixin=False):
+def review_result(content, source, image_count=0, *, weixin=False, tool_adapter=None):
     try:
         raw = json.loads(re.sub(r"^\s*\x60{3}(?:json)?|\x60{3}\s*$", "", content.strip()))
-        if weixin and not image_count and isinstance(raw, dict) and raw.keys() & {"tool", "inspect", "steps"}:
-            raw.setdefault("fields", {})
-        if not isinstance(raw.get("fields"), dict) or not isinstance(raw.get("questions", []), list):
-            raise ValueError
     except (TypeError, AttributeError, ValueError):
         raise InvalidDecision("模型未返回有效的开单 JSON，请重试或检查模型配置") from None
+    if not isinstance(raw, dict):
+        raise InvalidDecision("响应顶层应为单个 JSON 对象，不能是数组或字符串。")
+    if weixin and not image_count and raw.keys() & {"tool", "inspect", "steps"}:
+        if tool_adapter and "tool" in raw and not raw.keys() & {"inspect", "steps"}:
+            raw = tool_adapter(raw, source)
+        if raw.get("fields") in (None, []):
+            raw["fields"] = {}
+        if raw.get("questions") is None:
+            raw.pop("questions", None)
+    if not isinstance(raw.get("fields"), dict) or not isinstance(raw.get("questions", []), list):
+        raise InvalidDecision("fields 必须为对象，questions 必须为数组；仅调用工具时省略这两个字段。")
     questions = list(dict.fromkeys(CLARIFICATIONS[q.strip()] for q in raw.get("questions", [])
                                    if isinstance(q, str) and q.strip() in CLARIFICATIONS))
     fields = []

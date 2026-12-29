@@ -143,18 +143,33 @@ def verify(case, tools):
     return True
 
 
-async def evaluate(simulate, offset, count):
-    sample = list(cases())[offset:offset+count]
+async def evaluate(simulate, offset, count, *, selected=None, repair=False):
+    bank = list(cases())
+    indices = selected or range(offset+1, offset+count+1)
     failures = Counter()
-    print(f"虚构对话决策测评：{len(sample)} 条，不执行 ERP 操作。需额外查询的回答不计通过。", flush=True)
-    for index, case in enumerate(sample, start=offset+1):
+    recovered = retried = 0
+    print(f"虚构对话决策测评：{len(indices)} 条，不执行 ERP 操作。需额外查询的回答不计通过。", flush=True)
+    for index in indices:
+        case = bank[index-1]
+        repairs = [] if repair else None
+        messages = []
         try:
-            ok = await simulate(case.text, lambda tools: verify(case, tools), **case.context, fail_fast=True)
+            ok = await simulate(case.text, lambda tools: verify(case, tools), **case.context,
+                                repairs=repairs, report=messages.append, fail_fast=True)
         except HTTPException as exc:
             print(f"第 {index} 条中止：{exc.detail}")
             return False
         if not ok:
             failures[case.category] += 1
-        print(f"{index:03} {case.category} {'通过' if ok else '未通过'}", flush=True)
-    print(f"决策通过 {len(sample)-sum(failures.values())}/{len(sample)}；未通过分布：{dict(failures)}")
-    return bool(sample) and not failures
+        if repairs:
+            retried += 1
+            recovered += int(ok)
+        status = "重答通过" if ok and repairs else "通过" if ok else "未通过"
+        print(f"{index:03} {case.category} {status}", flush=True)
+        for message in messages:
+            print("    " + message, flush=True)
+    passed = len(indices) - sum(failures.values())
+    if repair:
+        print(f"首答通过 {passed-recovered}/{len(indices)}；重答 {retried} 条，其中纠正 {recovered} 条。")
+    print(f"决策通过 {passed}/{len(indices)}；未通过分布：{dict(failures)}")
+    return bool(indices) and not failures
