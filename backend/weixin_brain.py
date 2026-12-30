@@ -55,7 +55,8 @@ agent.tools 给出本轮可用的只读与试做能力；每轮最多4项。先�
 临时设计变化用 changes 对象，键为图纸参数：dw/dh门框宽高，light_w/light_h见光宽高，trim_front_in/trim_back_in
 外内套宽，lock_core_height 锁芯高度，mshd 门扇厚度，ys 颜色，zmks/fmks 正反款式等。值直接取原话，
 尺寸统一换算为整数毫米，相对调整用 {"add":有符号毫米数}。只能调整已有参数，不支持任意图元、电脑操作、脚本或新造型时如实说明。
-比较或连续试做方案：draft/estimate 先传 target 指定订单，后续可传本轮 ref 继承相应副本，两者不能混用。
+draft/estimate 沿用当前订单时省略 target 和 ref，用户明确指定别单才用 target；接着本轮副本试做时只用 ref 定位。
+互不依赖的方案可在一次 inspect 中分别试算，不必为了确认已知参数重复查询；依赖其他方案结果时先等工具返回。
 各次 changes 只在副本生效，不授权修改原单。estimate 按图纸和 ERP 配件重新试算，不复用旧报价，单价必须是本轮明示。
 estimate 参数 unitPrice 为数字，evidence 只摘取本轮单价及每平单位的原话，不能带入尺寸、其他项目或其他客户的金额。
 inspect 结果只给你看，用户还没收到任何试算或文件。先分清用户要看的各项结果，和条件成立才要的附加结果。
@@ -591,6 +592,14 @@ def model_context(turns, observations, access, has_quote=False, index=0, awaitin
             "today": workspace.today().isoformat(), "awaiting": awaiting}
 
 
+def decision_window(deadline, index):
+    """Reserve first-call retry time, then let follow-ups use the remaining shared budget."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise asyncio.TimeoutError
+    return min(MODEL_TIMEOUT, remaining) if index == 0 else remaining
+
+
 async def decide(db, binding, body, turns, ask, *, has_quote=False, render=None, access="none",
                  require_target=False, awaiting="", quote_context=None, last_tasks=None, unfinished=None, services=None):
     observations = []
@@ -612,10 +621,8 @@ async def decide(db, binding, body, turns, ask, *, has_quote=False, render=None,
                 context["unfinished"] = unfinished
             if entry:
                 context["phase"] = "intake"
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise asyncio.TimeoutError
-            result = await asyncio.wait_for(ask(context), timeout=min(MODEL_TIMEOUT, remaining))
+            window = decision_window(deadline, index)
+            result = await asyncio.wait_for(ask(context), timeout=window)
             stage = "tools"
             if rejected_quote and not (isinstance(result.get("tool"), dict)
                                        and result["tool"].get("name") in {"quote_edit", "clarify"}):
@@ -722,7 +729,8 @@ async def decide(db, binding, body, turns, ask, *, has_quote=False, render=None,
         except (asyncio.TimeoutError, OSError):
             if rejected_quote:
                 return rejected_quote
-            logger.warning("weixin.agent stage=%s timeout_or_io round=%d", stage, index+1)
+            logger.warning("weixin.agent stage=%s timeout_or_io round=%d remaining=%.1fs",
+                           stage, index+1, max(0, deadline-time.monotonic()))
             if index == 0 and stage == "model":
                 continue
             return clarify("这次查询超时或未连接，未执行操作。稍后再试一次？")

@@ -277,19 +277,27 @@ async def workbench_probe(report=print):
             "加宽多花不超过400的话只要加宽版的CAD源文件，否则只要原版源文件。别改原单，别存报价。")
     draft = intake.empty_draft()
     draft.update(fields=[{"key": k, "value": v} for k, v in fields.items()])
+    prefix, stage = "", "虚构订单校验"
+    started = time.monotonic()
     try:
-        base = intake.cad.from_order({"id":"synthetic", "content":json.dumps(draft)}, intake.review_order)
+        active = {"id":"synthetic", "content":json.dumps(draft)}
+        base = intake.cad.from_order(active, intake.review_order)
 
         def current(target):
-            if target != agent.Reference():
-                raise ToolError("只有当前虚构订单。")
+            # No access to the live customer catalog, including for short-name detection.
+            ref = agent.contextual_reference(target, text, active, mentions=())
+            if ref != agent.Reference():
+                keys = "、".join(ref.model_dump(exclude_defaults=True))
+                raise ToolError(f"目标与本次虚构订单不一致（{keys}）。继续当前单请省略 target，不能切换到别的订单。")
             return base
+
+        def order(args):
+            form = current(args.target).form
+            return {"values": {k: form.get(k) for k in (args.keys or ["door_type", "dw", "dh"]) if k in fields}}
 
         deadline = time.monotonic() + brain.DECISION_BUDGET
         session = DesignSession(deadline)
-        session.register("order", Order, "按 target 读订单，keys 为必需的字段键数组",
-                         lambda args: {"values": {k: current(args.target).form.get(k) for k in
-                                      (args.keys or ["door_type", "dw", "dh"]) if k in fields}})
+        session.register("order", Order, "按 target 读订单，keys 为必需的字段键数组", order)
         session.enable_design(text, current, intake.review,
                               lambda form, rate: pricing.preview(None, form, "", rate, simulation=True, accessories=[]))
         observations = []
@@ -299,9 +307,17 @@ async def workbench_probe(report=print):
             context["readsRemaining"] = 5-i
             session.describe_tools(context)
             prefix = f"第 {i+1} 轮："
+            started = time.monotonic()
+            stage = "决策总预算"
+            window = brain.decision_window(deadline, i)
+            stage = f"对话模型（本轮上限 {window:.1f} 秒）"
             try:
                 result = await asyncio.wait_for(intake.understand(Intake(text=text), draft, agent=context),
-                                                min(brain.MODEL_TIMEOUT, deadline-time.monotonic()))
+                                                timeout=window)
+                elapsed = time.monotonic() - started
+                prefix = f"第 {i+1} 轮（模型 {elapsed:.1f} 秒）："
+                started = time.monotonic()
+                stage = "工具执行"
                 if "inspect" in result:
                     found = session.execute(result["inspect"])
                     observations.extend(found)
@@ -331,14 +347,20 @@ async def workbench_probe(report=print):
                     return False
                 repaired = True
                 observations.append({"error": detail})
-    except (asyncio.TimeoutError, OSError):
-        report("多步试算未完成：接口超时或连接失败。")
+    except asyncio.TimeoutError:
+        report(f"{prefix}多步试算未完成：{stage}超时，耗时 {time.monotonic()-started:.1f} 秒，"
+               f"整次决策预算 {brain.DECISION_BUDGET} 秒。未执行实际业务。")
+        return False
+    except OSError:
+        report(f"{prefix}多步试算未完成：{stage}连接或读写失败，耗时 {time.monotonic()-started:.1f} 秒。")
         return False
     except HTTPException as exc:
-        report(f"多步试算未完成：模型或表单服务返回状态 {exc.status_code}。")
+        upstream = re.match(r"模型服务返回 (\d{3})", str(exc.detail))
+        code = int(upstream[1]) if upstream else exc.status_code
+        report(f"{prefix}多步试算未完成：{stage}返回状态 {code}，耗时 {time.monotonic()-started:.1f} 秒。")
         return False
     except ValueError:
-        report("多步试算未通过：重复查询或参数校验失败，未执行实际业务。")
+        report(f"{prefix}多步试算未通过：{stage}重复查询或参数校验失败，未执行实际业务。")
         return False
     report("多步试算未通过：已用完 6 轮模型决策，仍未交付。未执行实际业务。")
     return False

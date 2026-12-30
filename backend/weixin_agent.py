@@ -206,9 +206,9 @@ def literal_customer(name, text):
     return ""
 
 
-def contextual_reference(ref, text, active):
+def contextual_reference(ref, text, active, *, mentions=None):
     """An echo of the active order is context, not a search for another customer's data."""
-    if ref.previous or ref.day or not (ref.customer or ref.door):
+    if ref.previous or ref.pick or ref.day or not (ref.customer or ref.door):
         return ref
     known = fields(active) if active else {}
     name = str(known.get("dhdw") or "")
@@ -221,7 +221,9 @@ def contextual_reference(ref, text, active):
             return ref
         if ref.door and ref.door != door:
             return ref
-        if any(not name.endswith(s) for s in mentioned_customers(text, include_short=True)):
+        if mentions is None:
+            mentions = mentioned_customers(text, include_short=True)
+        if any(not name.endswith(s) for s in mentions):
             return ref
         return Reference()
     # Keep the literal short name for ambiguity checks. Never infer a filter on a different order.

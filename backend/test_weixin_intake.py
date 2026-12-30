@@ -2002,6 +2002,101 @@ def test_workbench_doctor_grades_delivered_version_without_live_access(setup, mo
     assert [o["total"] for o in dialogue_context(model)["agent"]["observations"]] == [6480,6840]
 
 
+def test_workbench_probe_accepts_current_subject_without_live_catalog(setup, monkeypatch):
+    import asyncio
+    import weixin_doctor as doctor
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    monkeypatch.setattr(wx.weixin_tasks, "catalog", Mock(side_effect=AssertionError("live catalog")))
+    model = setup[2]
+    current = {"customer":"虚构测试客户","door":"对开门"}
+    estimate = {"kind":"estimate","unitPrice":1500,"evidence":"每平1500"}
+    model.side_effect = [
+        decision(inspect=[{"kind":"order","target":current}]),
+        decision(inspect=[{**estimate,"target":{"customer":"虚构测试客户"}},
+                          {**estimate,"target":{"door":"对开门"},"changes":{"dw":{"add":100}}}]),
+        decision(tool={"name":"deliver","outputs":[{"ref":"v1","format":"estimate"},
+                                                    {"ref":"v2","format":"estimate"},{"ref":"v2","format":"dxf"}]}),
+    ]
+    logs = []
+    assert asyncio.run(doctor.workbench_probe(logs.append)), logs
+    assert model.await_count == 3 and "模型" in logs[0]
+    assert all("error" not in item for item in dialogue_context(model)["agent"]["observations"])
+
+
+@pytest.mark.parametrize("target,field", [
+    ({"customer":"不应输出的名字"}, "customer"),
+    ({"door":"单门"}, "door"),
+    ({"previous":True}, "previous"),
+    ({"day":"今天"}, "day"),
+    ({"customer":"虚构测试客户","pick":2}, "pick"),
+])
+def test_workbench_probe_does_not_substitute_another_target(setup, monkeypatch, target, field):
+    import asyncio
+    import weixin_doctor as doctor
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    monkeypatch.setattr(wx.weixin_tasks, "catalog", Mock(side_effect=AssertionError("live catalog")))
+    model = setup[2]
+    model.return_value = decision(inspect=[{"kind":"draft","target":target}])
+    logs = []
+    assert not asyncio.run(doctor.workbench_probe(logs.append))
+    assert field in logs[0] and "不应输出的名字" not in str(logs)
+    assert model.await_count == 2 and "工具校验未通过" in logs[-1]
+
+
+@pytest.mark.parametrize("error,reason", [
+    (TimeoutError(), "超时"),
+    (OSError("private"), "连接或读写失败"),
+    (HTTPException(502,"模型服务返回 429：private"), "状态 429"),
+])
+def test_workbench_reports_the_failing_round(setup, monkeypatch, error, reason):
+    import asyncio
+    import weixin_doctor as doctor
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model = setup[2]
+    model.side_effect = [decision(inspect=[{"kind":"order"}]), error]
+    logs = []
+    assert not asyncio.run(doctor.workbench_probe(logs.append))
+    assert "第 2 轮" in logs[-1] and "对话模型" in logs[-1] and reason in logs[-1]
+    assert "耗时" in logs[-1] and "private" not in str(logs)
+
+
+def test_workbench_probe_recovers_from_wrong_subject_without_touching_erp(setup, monkeypatch):
+    import asyncio
+    import weixin_doctor as doctor
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    monkeypatch.setattr(wx.weixin_tasks, "catalog", Mock(side_effect=AssertionError("live catalog")))
+    monkeypatch.setattr(wx, "db", Mock(side_effect=AssertionError("live database")))
+    model = setup[2]
+    trial = {"kind":"estimate","unitPrice":1500,"evidence":"每平1500"}
+    model.side_effect = [
+        decision(inspect=[{**trial,"target":{"previous":True}}]),
+        decision(inspect=[trial, {**trial,"changes":{"dw":{"add":100}}}]),
+        decision(tool={"name":"deliver","outputs":[{"ref":"v1","format":"estimate"},
+                                                    {"ref":"v2","format":"estimate"},{"ref":"v2","format":"dxf"}]}),
+    ]
+    logs = []
+    assert asyncio.run(doctor.workbench_probe(logs.append)), logs
+    error, first, second = dialogue_context(model)["agent"]["observations"]
+    assert "previous" in error["error"] and "360" not in error["error"]
+    assert (first["ref"], second["ref"]) == ("v1", "v2")
+    assert (first["total"], second["total"]) == (6480, 6840)
+    assert "多步试算通过" in logs[-1]
+
+
+def test_workbench_followups_use_remaining_time_without_extending_deadline(monkeypatch):
+    fake = Mock()
+    fake.monotonic.return_value = 100
+    monkeypatch.setattr(wx.brain, "time", fake)
+    assert wx.brain.decision_window(188, 0) == 45
+    fake.monotonic.return_value = 120
+    assert wx.brain.decision_window(188, 1) == 68
+    fake.monotonic.return_value = 184
+    assert wx.brain.decision_window(188, 2) == 4
+    fake.monotonic.return_value = 188
+    with pytest.raises(TimeoutError):
+        wx.brain.decision_window(188, 3)
+
+
 @pytest.mark.parametrize("fixed", [True, False])
 def test_workbench_probe_omission_recheck_does_not_supply_answers(setup, monkeypatch, fixed):
     import asyncio
