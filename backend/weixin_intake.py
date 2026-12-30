@@ -10,9 +10,10 @@ import secrets
 import sqlite3
 import subprocess
 import time
-from contextlib import closing, contextmanager
+from contextlib import asynccontextmanager, closing, contextmanager
 from pathlib import Path
 from typing import NamedTuple
+from weakref import WeakValueDictionary
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field
@@ -49,7 +50,25 @@ MENU = (
     f"效果渲染\n{ERP_HOME}?wx=render\n"
     f"报价系统\n{ERP_HOME}?wx=quote"
 )
-locks = [asyncio.Lock() for _ in range(32)]
+_peer_locks = WeakValueDictionary()
+
+
+@asynccontextmanager
+async def peer_slot(peer, *, polling=False):
+    # Keep a strong reference while waiting or processing, not after the queue drains.
+    lock = _peer_locks.setdefault(peer, asyncio.Lock())
+    queued = time.monotonic()
+    async with lock:
+        started = time.monotonic()
+        token = brain.run_id.set(secrets.token_hex(5))
+        try:
+            yield
+        finally:
+            run = brain.run_id.get()
+            brain.run_id.reset(token)
+            if not polling:
+                brain.timing.info("weixin.agent stage=message run=%s queue_ms=%d processing_ms=%d",
+                                  run, (started - queued) * 1000, (time.monotonic() - started) * 1000)
 
 
 def enabled():
@@ -847,7 +866,7 @@ async def batch_request(binding, body, steps, app, *, rate_job=None, chosen=None
 async def receive(body: Message, request: Request):
     started = time.monotonic()
     if body.delivery:
-        async with locks[int(body.peer[:2], 16) % len(locks)]:
+        async with peer_slot(body.peer, polling=True):
             return await poll_delivery(body, request.app.state)
     ticket = None
     body.text = body.text.strip()
@@ -855,7 +874,7 @@ async def receive(body: Message, request: Request):
     if body.text == "接单状态" and not body.images:
         await run_in_threadpool(review, [], [])
         return {"reply": "西州 ERP 接单服务已连接，表单规则可用。"}
-    async with locks[int(body.peer[:2], 16) % len(locks)]:
+    async with peer_slot(body.peer):
         handled = await revision.control(db, body, request.app.state, check_user)
         if handled is not None:
             return handled

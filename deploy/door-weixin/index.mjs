@@ -352,7 +352,7 @@ export function registerBridge(api, submit = send, wait = sleep) {
             if (finished || signal?.aborted) return;
             await outbound?.sendText?.({ ...target, text: images.length ? "收到，我正在看图。" : "收到，我正在核对这条消息。" });
           } catch { /* The actual reply still goes through the hook. */ }
-        }, 3000);
+        }, 1500);
       }
       let result;
       try {

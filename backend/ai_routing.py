@@ -2,7 +2,10 @@
 import base64
 import io
 import subprocess
+import time
 import wave
+from contextlib import AsyncExitStack, asynccontextmanager
+from contextvars import ContextVar
 from urllib.parse import urlsplit
 
 import httpx
@@ -108,9 +111,58 @@ def asr_wav(audio):
     return wav_bytes(pcm)
 
 
+_session = ContextVar("model_session", default=None)
+
+
+class _ModelSession:
+    def __init__(self, stack):
+        self.stack = stack
+        self.clients = {}
+        self.header_ms = None
+        self.started = None
+
+    async def on_response(self, response):
+        # httpx invokes this after the headers, before reading the response body.
+        self.header_ms = int((time.monotonic() - self.started) * 1000)
+
+
+def model_header_ms():
+    session = _session.get()
+    return session.header_ms if session else None
+
+
+@asynccontextmanager
+async def model_session():
+    """Reuse connections within one decision only, including across wait_for tasks."""
+    async with AsyncExitStack() as stack:
+        token = _session.set(_ModelSession(stack))
+        try:
+            yield
+        finally:
+            _session.reset(token)
+
+
+@asynccontextmanager
+async def _model_client(url, key):
+    session = _session.get()
+    if session is None:
+        async with httpx.AsyncClient(timeout=100, follow_redirects=False) as client:
+            yield client
+        return
+    session.header_ms = None
+    session.started = time.monotonic()
+    if (url, key) not in session.clients:
+        session.clients[url, key] = await session.stack.enter_async_context(
+            httpx.AsyncClient(timeout=httpx.Timeout(100, connect=8), follow_redirects=False,
+                              event_hooks={"response": [session.on_response]}))
+    client = session.clients[url, key]
+    client.cookies.clear()
+    yield client
+
+
 async def request_model(url, key, **kwargs):
     try:
-        async with httpx.AsyncClient(timeout=100, follow_redirects=False) as client:
+        async with _model_client(url, key) as client:
             response = await client.post(url, headers={"Authorization": "Bearer " + key}, **kwargs)
             response.raise_for_status()
             return response.json()

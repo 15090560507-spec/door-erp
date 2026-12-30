@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import time
+from contextvars import ContextVar
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -19,10 +20,12 @@ import weixin_orders
 import weixin_workspace as workspace
 import weixin_work as work
 import weixin_quote
-from ai_routing import weixin_config
+from ai_routing import model_header_ms, model_session, weixin_config
 from door_intake import FIELDS, InvalidDecision
 
 logger = logging.getLogger(__name__)
+timing = logging.getLogger("uvicorn.error.weixin")
+run_id = ContextVar("weixin_run", default="probe")
 MODEL_TIMEOUT = 45
 MAX_READS = 10
 DECISION_BUDGET = 88  # Leave time for ERP execution before the bridge's 119s deadline.
@@ -49,14 +52,14 @@ agent.lastTasks 是本微信上次查询条件和可选个数，和当前单独�
 直接搭配用户要求的工具。区分报价行、尺寸、列表序号。不确定指哪一单就追问，不自行从候选中选人。
 根据目的选择工具，不要求用户给口令。按需查询或试做：{"inspect":[{"kind":"order","keys":["dw","dh"]}]}。
 agent.tools 给出本轮可用的只读与试做能力；每轮最多4项。先查事实，再基于返回值决定下一步。不要自行虚构结果。
-涉及前提时，用 audit 或其他查询核实是否满足，再决定后续，不因核对而新增任务。多个方案可并行检查，依赖前一步的另起一轮。
+涉及前提时，用 audit 或其他查询核实是否满足，再决定后续，不因核对而新增任务。已有事实能支持的独立查询或试做合在同轮，只有依赖未返回的结果才分轮。
 继续之前交付的 CAD 副本时先查 recent_cad，并用其返回的 ref 接着试做。找不到所指版本就追问，不能静默换回原单。
 只取 CAD 源文件用 {"tool":{"name":"dxf"}}，可带 target、changes；普通线稿图片仍用 sheet。DXF不是DWG。
 临时设计变化用 changes 对象，键为图纸参数：dw/dh门框宽高，light_w/light_h见光宽高，trim_front_in/trim_back_in
 外内套宽，lock_core_height 锁芯高度，mshd 门扇厚度，ys 颜色，zmks/fmks 正反款式等。值直接取原话，
 尺寸统一换算为整数毫米，相对调整用 {"add":有符号毫米数}。只能调整已有参数，不支持任意图元、电脑操作、脚本或新造型时如实说明。
 draft/estimate 沿用当前订单时省略 target 和 ref，用户明确指定别单才用 target；接着本轮副本试做时只用 ref 定位。
-互不依赖的方案可在一次 inspect 中分别试算，不必为了确认已知参数重复查询；依赖其他方案结果时先等工具返回。
+estimate 会自动读取并校验对应订单、应用 changes、返回试算和版本，不用为同一方案先查 order 或先做 draft。
 各次 changes 只在副本生效，不授权修改原单。estimate 按图纸和 ERP 配件重新试算，不复用旧报价，单价必须是本轮明示。
 estimate 参数 unitPrice 为数字，evidence 只摘取本轮单价及每平单位的原话，不能带入尺寸、其他项目或其他客户的金额。
 inspect 结果只给你看，用户还没收到任何试算或文件。先分清用户要看的各项结果，和条件成立才要的附加结果。
@@ -128,14 +131,22 @@ async def converse(text, context):
     turns = state.pop("turns")
     state["appearanceKeys"] = {k: FIELDS.get(k, {"texture":"纹理", "frame_style":"门框款式"}.get(k, k))
                                for k in sorted(agent.APPEARANCE)}
-    current = {**context, "agent": state}
+    # Keep the common prefix stable across rounds; variable tool observations go last.
+    current = dict(context)
     current.pop("history", None)
-    messages = [{"role": "system", "content": PROMPT + "\n可查字段：" + json.dumps(FIELDS, ensure_ascii=False)}]
+    current.pop("agent")
+    for key in ("readsRemaining", "availableOutputs", "observations"):
+        if key in state:
+            state[key] = state.pop(key)
+    current["agent"] = state
+    messages = [{"role": "system", "content": PROMPT + "\n可查字段：" + json.dumps(
+        FIELDS, ensure_ascii=False, separators=(",", ":"))}]
     for pair in turns:
         if pair["question"] and pair["answer"]:
             messages.extend([{"role":"user", "content":pair["question"]},
                              {"role":"assistant", "content":pair["answer"]}])
-    messages.append({"role":"user", "content":json.dumps({"text": text, "context": current}, ensure_ascii=False)})
+    messages.append({"role":"user", "content":json.dumps(
+        {"text": text, "context": current}, ensure_ascii=False, separators=(",", ":"))})
     value = await door_intake._complete(weixin_config(door_intake.ai_config_db.get()), messages, "对话",
                                         structured=True, weixin=True)
     return review_decision(value, text)
@@ -592,14 +603,43 @@ def model_context(turns, observations, access, has_quote=False, index=0, awaitin
             "today": workspace.today().isoformat(), "awaiting": awaiting}
 
 
-def decision_window(deadline, index):
-    """Reserve first-call retry time, then let follow-ups use the remaining shared budget."""
+def decision_window(deadline):
+    """Never discard an in-flight answer just to restart the same request."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise asyncio.TimeoutError
-    return min(MODEL_TIMEOUT, remaining) if index == 0 else remaining
+    return remaining
 
 
+def model_status(exc):
+    status = re.match(r"模型服务返回 (\d{3})", str(exc.detail))
+    return int(status[1]) if status else exc.status_code
+
+
+async def ask_model(ask, context, deadline, index, report=None):
+    """Only retry a quick transient failure, never the tool execution after it."""
+    for attempt in range(2):
+        window = decision_window(deadline)
+        started = time.monotonic()
+        try:
+            return await asyncio.wait_for(ask(context), timeout=window)
+        except (HTTPException, asyncio.TimeoutError, OSError) as exc:
+            if isinstance(exc, HTTPException) and (
+                    isinstance(exc, InvalidDecision) or model_status(exc) not in {500, 502, 503, 504}):
+                raise
+            if index or attempt or time.monotonic() - started > 10 or deadline - time.monotonic() < 5:
+                raise
+            logger.warning("weixin.agent stage=model result=transient_retry round=%d", index+1)
+            if report:
+                report(f"第 {index+1} 轮：模型连接或服务短暂异常，预算内重试一次。")
+        finally:
+            elapsed = time.monotonic() - started
+            timing.info("weixin.agent stage=model run=%s round=%d attempt=%d elapsed_ms=%d headers_ms=%s remaining_ms=%d",
+                        run_id.get(), index+1, attempt+1, elapsed*1000, model_header_ms(),
+                        max(0, deadline-time.monotonic())*1000)
+
+
+@model_session()
 async def decide(db, binding, body, turns, ask, *, has_quote=False, render=None, access="none",
                  require_target=False, awaiting="", quote_context=None, last_tasks=None, unfinished=None, services=None):
     observations = []
@@ -621,8 +661,7 @@ async def decide(db, binding, body, turns, ask, *, has_quote=False, render=None,
                 context["unfinished"] = unfinished
             if entry:
                 context["phase"] = "intake"
-            window = decision_window(deadline, index)
-            result = await asyncio.wait_for(ask(context), timeout=window)
+            result = await ask_model(ask, context, deadline, index)
             stage = "tools"
             if rejected_quote and not (isinstance(result.get("tool"), dict)
                                        and result["tool"].get("name") in {"quote_edit", "clarify"}):
@@ -686,9 +725,11 @@ async def decide(db, binding, body, turns, ask, *, has_quote=False, render=None,
                 return checked
             if index >= MAX_READS:
                 raise ValueError
+            started = time.monotonic()
             found = await run_in_threadpool(session.execute, result["inspect"])
             observations.extend(found)
-            logger.info("weixin.agent stage=inspect round=%d tools=%s", index+1,
+            timing.info("weixin.agent stage=inspect run=%s round=%d elapsed_ms=%d tools=%s",
+                        run_id.get(), index+1, (time.monotonic() - started)*1000,
                         ",".join(item["request"]["kind"] for item in found))
         except SelectionNeeded as exc:
             return {"fields": [], "questions": [], "tool": {"name": "open"}, "_plan": exc.plan}
@@ -718,11 +759,8 @@ async def decide(db, binding, body, turns, ask, *, has_quote=False, render=None,
             if stage != "model":
                 logger.warning("weixin.agent stage=tools status=%d round=%d", exc.status_code, index+1)
                 return clarify("这次读取 ERP 业务数据失败，未执行操作。请检查服务状态。")
-            status = re.match(r"模型服务返回 (\d{3})", str(exc.detail))
-            code = int(status[1]) if status else exc.status_code
+            code = model_status(exc)
             logger.warning("weixin.agent stage=model status=%d round=%d", code, index+1)
-            if index == 0 and code in {500, 502, 503, 504}:
-                continue
             cause = {400: "配置或请求格式有误", 401: "鉴权失败", 403: "没有调用权限", 404: "地址或模型不存在",
                      429: "限流或额度不足"}.get(code, "连接失败或响应异常")
             return clarify(f"对话模型{cause}（{code}），未执行操作。请管理员检查模型配置后重试。")
@@ -731,8 +769,6 @@ async def decide(db, binding, body, turns, ask, *, has_quote=False, render=None,
                 return rejected_quote
             logger.warning("weixin.agent stage=%s timeout_or_io round=%d remaining=%.1fs",
                            stage, index+1, max(0, deadline-time.monotonic()))
-            if index == 0 and stage == "model":
-                continue
             return clarify("这次查询超时或未连接，未执行操作。稍后再试一次？")
         except ValueError:
             logger.warning("weixin.agent stage=tools invalid query or batch round=%d", index+1)

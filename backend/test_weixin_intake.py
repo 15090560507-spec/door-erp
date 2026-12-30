@@ -1998,6 +1998,7 @@ def test_workbench_doctor_grades_delivered_version_without_live_access(setup, mo
     logs = []
     assert asyncio.run(doctor.workbench_probe(logs.append)) == passed
     assert any("6480 元" in line for line in logs) and any("6840 元" in line for line in logs)
+    assert any("模型等待" in line and "工具和校验" in line for line in logs)
     assert ("实际选了 1800 mm" in "".join(logs)) == (not passed)
     assert [o["total"] for o in dialogue_context(model)["agent"]["observations"]] == [6480,6840]
 
@@ -2058,6 +2059,8 @@ def test_workbench_reports_the_failing_round(setup, monkeypatch, error, reason):
     assert not asyncio.run(doctor.workbench_probe(logs.append))
     assert "第 2 轮" in logs[-1] and "对话模型" in logs[-1] and reason in logs[-1]
     assert "耗时" in logs[-1] and "private" not in str(logs)
+    if isinstance(error, TimeoutError):
+        assert "未收到响应头" in logs[-1]
 
 
 def test_workbench_probe_recovers_from_wrong_subject_without_touching_erp(setup, monkeypatch):
@@ -2087,14 +2090,150 @@ def test_workbench_followups_use_remaining_time_without_extending_deadline(monke
     fake = Mock()
     fake.monotonic.return_value = 100
     monkeypatch.setattr(wx.brain, "time", fake)
-    assert wx.brain.decision_window(188, 0) == 45
+    assert wx.brain.decision_window(188) == 88
     fake.monotonic.return_value = 120
-    assert wx.brain.decision_window(188, 1) == 68
+    assert wx.brain.decision_window(188) == 68
     fake.monotonic.return_value = 184
-    assert wx.brain.decision_window(188, 2) == 4
+    assert wx.brain.decision_window(188) == 4
     fake.monotonic.return_value = 188
     with pytest.raises(TimeoutError):
-        wx.brain.decision_window(188, 3)
+        wx.brain.decision_window(188)
+
+
+def test_workbench_slow_answer_is_not_discarded_or_replayed(monkeypatch):
+    import asyncio
+    clock = Mock()
+    clock.monotonic.return_value = 100
+    monkeypatch.setattr(wx.brain, "time", clock)
+    windows = []
+
+    async def wait(coro, timeout):
+        windows.append(timeout)
+        return await coro
+
+    async def slow(context):
+        clock.monotonic.return_value += 52
+        return context
+
+    monkeypatch.setattr(wx.brain, "asyncio", Mock(wait_for=wait, TimeoutError=asyncio.TimeoutError))
+    ask = AsyncMock(side_effect=slow)
+    assert asyncio.run(wx.brain.ask_model(ask, {"ok": True}, 188, 0)) == {"ok": True}
+    ask.assert_awaited_once()
+    assert windows == [88] and wx.brain.decision_window(188) == 36
+
+    async def failed(context):
+        clock.monotonic.return_value += 36
+        raise TimeoutError
+
+    ask = AsyncMock(side_effect=failed)
+    with pytest.raises(TimeoutError):
+        asyncio.run(wx.brain.ask_model(ask, {}, 188, 0))
+    ask.assert_awaited_once()
+
+
+def test_workbench_same_group_only_reuses_reviewed_base(preview, quotes, monkeypatch):
+    send, _, _, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    review_order = Mock(wraps=wx.review_order)
+    monkeypatch.setattr(wx, "review_order", review_order)
+    trial = {"kind":"estimate", "unitPrice":1500, "evidence":"每平1500"}
+    model.side_effect = [
+        decision(inspect=[trial, {**trial, "changes":{"dw":{"add":100}}}]),
+        decision(inspect=[{"kind":"draft", "changes":{"dh":{"add":50}}}]),
+        decision(tool={"name":"deliver","outputs":[{"ref":"v1","format":"estimate"},
+                                                    {"ref":"v2","format":"estimate"},{"ref":"v3","format":"summary"}]}),
+    ]
+    reply = send("group", "照旧和加宽100都按每平1500试算，另给加高50的参数").json()["reply"]
+    assert "6480" in reply and "6840" in reply and "2450" in reply
+    assert review_order.call_count == 2 and not quotes.get_all()
+
+
+def test_weixin_peer_queues_are_independent_and_serial():
+    import asyncio
+
+    async def exercise():
+        events = []
+        first, other = "0"*64, "20" + "0"*62  # These used to collide in the same lock bucket.
+
+        async def handle(peer):
+            async with wx.peer_slot(peer):
+                events.append(peer)
+
+        async with wx.peer_slot(first):
+            waiting = asyncio.create_task(handle(first))
+            await asyncio.wait_for(handle(other), 1)
+            assert events == [other] and not waiting.done()
+        await waiting
+        assert events == [other, first]
+        assert first not in wx._peer_locks and other not in wx._peer_locks
+
+    asyncio.run(exercise())
+
+
+def test_brain_connection_reuse_is_limited_to_one_decision(monkeypatch):
+    import asyncio
+    import ai_routing
+    import httpx
+
+    clients = []
+    real = httpx.AsyncClient
+
+    def handle(request):
+        assert "cookie" not in request.headers
+        return httpx.Response(200, json={"ok": True}, headers={"Set-Cookie": "test=private; Path=/"})
+
+    def create(**kwargs):
+        client = real(transport=httpx.MockTransport(handle), **kwargs)
+        clients.append(client)
+        return client
+
+    async def exercise():
+        async def ask(key):
+            return await ai_routing.request_model("https://example.invalid/chat", key, json={})
+
+        async with ai_routing.model_session():
+            for i in range(2):
+                assert await wx.brain.ask_model(ask, "a", wx.time.monotonic()+10, i) == {"ok": True}
+                assert ai_routing.model_header_ms() is not None
+            assert len(clients) == 1 and not clients[0].is_closed
+            await ask("b")
+            assert len(clients) == 2
+        async with ai_routing.model_session():
+            assert ai_routing.model_header_ms() is None
+            await ask("a")
+        assert len(clients) == 3 and all(c.is_closed for c in clients)
+
+    monkeypatch.setattr(httpx, "AsyncClient", create)
+    asyncio.run(exercise())
+
+
+def test_workbench_timeout_after_headers_does_not_retry_tools(setup, monkeypatch):
+    import asyncio
+    import ai_routing
+    import httpx
+    import weixin_doctor as doctor
+
+    class InterruptedBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"choices":'
+            raise TimeoutError
+
+    attempts = []
+
+    def handle(request):
+        attempts.append(1)
+        if len(attempts) == 1:
+            return httpx.Response(200, json=decision(inspect=[{"kind":"order"}]))
+        return httpx.Response(200, stream=InterruptedBody())
+
+    real = httpx.AsyncClient
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handle), **kw))
+    monkeypatch.setattr(door_intake, "request_model", ai_routing.request_model)
+    logs = []
+    assert not asyncio.run(doctor.workbench_probe(logs.append))
+    assert len(attempts) == 2 and "第 2 轮" in logs[-1] and "等待完整结果超时" in logs[-1], logs
+    assert "choices" not in str(logs) and ai_routing.model_header_ms() is None
 
 
 @pytest.mark.parametrize("fixed", [True, False])

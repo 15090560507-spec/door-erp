@@ -141,6 +141,7 @@ class Workbench(DesignSession):
     def __init__(self, deadline, db, binding, text, require_target, stale, snippet, services):
         super().__init__(deadline)
         self.db, self.binding, self.text = db, binding, text
+        self._reviewed = {}
         self.require_target, self.stale, self.snippet = require_target, stale, snippet
         self.register("order", Order, "按 target 读订单，keys 为必需的字段键数组", self.order)
         self.register("quote", Subject, "按 target 读本微信可见报价行", self.quote)
@@ -153,10 +154,26 @@ class Workbench(DesignSession):
             self.enable_design(text, self.load_order, review,
                                lambda form, rate: pricing.preview(app, form, "", rate, simulation=True))
 
+    def execute(self, calls):
+        try:
+            return super().execute(calls)
+        finally:
+            self._reviewed.clear()
+
+    def reviewed_order(self, row):
+        # Share only the unmodified base within this group. Check the live ERP version
+        # on every reuse; changed variants still go through cad.revise independently.
+        key = (row["id"], row["content"])
+        if key not in self._reviewed:
+            self._reviewed[key] = cad.from_order(row, self.review_order)
+        else:
+            cad.source(json.loads(row["content"]))
+        return self._reviewed[key]
+
     def load_order(self, target):
         with self.db() as con:
             row = self.subject(con, target)
-        return cad.from_order(row, self.review_order)
+        return self.reviewed_order(row)
 
     def subject(self, con, target):
         if self.require_target and not target.customer.strip():
@@ -226,7 +243,7 @@ class Workbench(DesignSession):
             versions = con.execute("""SELECT turn,source,changes FROM cad_links
                 WHERE generation=? AND draft_id=? AND expires>unixepoch() ORDER BY rowid DESC LIMIT 3""",
                 (self.binding["generation"], row["id"])).fetchall()
-        base = cad.from_order(row, self.review_order)
+        base = self.reviewed_order(row)
         results = []
         for entry in versions:
             if (entry["turn"], entry["source"]) != (base.turn, base.source):

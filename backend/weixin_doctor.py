@@ -15,7 +15,7 @@ import weixin_intake as intake
 import weixin_materials as materials
 import weixin_quote as pricing
 from weixin_tools import DesignSession, Order, ToolError
-from ai_routing import weixin_config, weixin_options
+from ai_routing import model_header_ms, model_session, weixin_config, weixin_options
 from door_intake import Intake, InvalidDecision, ai_config_db
 
 
@@ -267,6 +267,7 @@ def check_trial_delivery(outputs, report):
     return True
 
 
+@model_session()
 async def workbench_probe(report=print):
     """Closed fixture: no database, stock catalog, renderer, approvals or message transport."""
     fields = dict(dhdw="虚构测试客户", product_name="不锈钢镀铜门", sl="1", door_type="对开门",
@@ -295,7 +296,10 @@ async def workbench_probe(report=print):
             form = current(args.target).form
             return {"values": {k: form.get(k) for k in (args.keys or ["door_type", "dw", "dh"]) if k in fields}}
 
-        deadline = time.monotonic() + brain.DECISION_BUDGET
+        decision_start = time.monotonic()
+        deadline = decision_start + brain.DECISION_BUDGET
+        model_seconds = 0
+        body = Intake(text=text)
         session = DesignSession(deadline)
         session.register("order", Order, "按 target 读订单，keys 为必需的字段键数组", order)
         session.enable_design(text, current, intake.review,
@@ -309,17 +313,23 @@ async def workbench_probe(report=print):
             prefix = f"第 {i+1} 轮："
             started = time.monotonic()
             stage = "决策总预算"
-            window = brain.decision_window(deadline, i)
+            window = brain.decision_window(deadline)
             stage = f"对话模型（本轮上限 {window:.1f} 秒）"
             try:
-                result = await asyncio.wait_for(intake.understand(Intake(text=text), draft, agent=context),
-                                                timeout=window)
+                result = await brain.ask_model(lambda ctx: intake.understand(body, draft, agent=ctx),
+                                               context, deadline, i, report)
                 elapsed = time.monotonic() - started
-                prefix = f"第 {i+1} 轮（模型 {elapsed:.1f} 秒）："
+                model_seconds += elapsed
+                headers = model_header_ms()
+                duration = f"模型 {elapsed:.1f} 秒"
+                if headers is not None:
+                    duration += f"，响应头 {headers} 毫秒"
+                prefix = f"第 {i+1} 轮（{duration}）："
                 started = time.monotonic()
                 stage = "工具执行"
                 if "inspect" in result:
                     found = session.execute(result["inspect"])
+                    prefix = f"第 {i+1} 轮（{duration}，整组工具 {time.monotonic()-started:.2f} 秒）："
                     observations.extend(found)
                     for item in found:
                         summary = item["request"]["kind"]
@@ -332,6 +342,9 @@ async def workbench_probe(report=print):
                 outputs = session.delivery(result)
                 if outputs is not None:
                     report(prefix + "deliver")
+                    total = time.monotonic() - decision_start
+                    report(f"多步决策共 {total:.1f} 秒，模型等待 {model_seconds:.1f} 秒，"
+                           f"工具和校验 {total-model_seconds:.2f} 秒。")
                     return check_trial_delivery(outputs, report)
                 tool = result.get("tool") or {}
                 name = tool.get("name") if isinstance(tool, dict) else None
@@ -340,6 +353,8 @@ async def workbench_probe(report=print):
                 report(prefix + f"多步试算未通过：模型选择了 {name}，没有提交交付清单。未执行实际业务。")
                 return False
             except (ToolError, InvalidDecision) as exc:
+                if isinstance(exc, InvalidDecision):
+                    model_seconds += time.monotonic() - started
                 detail = exc.detail if isinstance(exc, InvalidDecision) else str(exc)
                 report(prefix + ("模型结构不合规" if isinstance(exc, InvalidDecision) else detail))
                 if repaired or i == 5:
@@ -348,6 +363,9 @@ async def workbench_probe(report=print):
                 repaired = True
                 observations.append({"error": detail})
     except asyncio.TimeoutError:
+        if stage.startswith("对话模型"):
+            headers = model_header_ms()
+            stage += "未收到响应头，等待" if headers is None else f"已在 {headers} 毫秒收到响应头，等待完整结果"
         report(f"{prefix}多步试算未完成：{stage}超时，耗时 {time.monotonic()-started:.1f} 秒，"
                f"整次决策预算 {brain.DECISION_BUDGET} 秒。未执行实际业务。")
         return False
