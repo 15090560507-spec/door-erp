@@ -51,7 +51,7 @@ class Session:
         if not isinstance(calls, list) or not 1 <= len(calls) <= min(4, self.remaining):
             raise ToolError("每轮查询 1 到 4 项，达到预算后请直接交付或追问。")
         pending = []
-        for call in calls:
+        for position, call in enumerate(calls, 1):
             if not isinstance(call, dict) or not isinstance(call.get("kind"), str):
                 raise ToolError("查询项必须包含 kind。")
             name = call["kind"]
@@ -60,8 +60,15 @@ class Session:
                 raise ToolError("该工具不可用。请使用本轮 tools 中的工具。")
             try:
                 args = tool.args.model_validate({k:v for k,v in call.items() if k != "kind"})
-            except ValidationError:
-                raise ToolError(f"{name} 的参数无效。{tool.description}") from None
+            except ValidationError as exc:
+                # Never echo model-supplied keys, input values or nested dictionary paths.
+                issues = []
+                for error in exc.errors(include_input=False, include_context=False, include_url=False)[:3]:
+                    key = error["loc"][0] if error["loc"] else None
+                    field = key if key in tool.args.model_fields else "未知字段"
+                    issues.append(f"{field}: {error['type']}")
+                raise ToolError(f"第 {position} 项 {name} 参数无效（{'；'.join(issues)}）。"
+                                f"{tool.description}。整组尚未执行，请核对后一次返回完整请求。") from None
             request = {"kind": name, **args.model_dump(exclude_defaults=True)}
             signature = json.dumps(request, sort_keys=True)
             if signature in self.seen or any(key == signature for key, *_ in pending):

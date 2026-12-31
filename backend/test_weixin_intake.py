@@ -997,6 +997,114 @@ def test_waiting_rate_answers_only_the_bound_question(preview, setup, quotes, mo
     assert not quotes.get_all() and not render.called
 
 
+@pytest.mark.parametrize("interruption, value", [
+    (None, "1300单价"),
+    (None, "1300/平方"),
+    ("invalid", "1300/平方"),
+    ("timeout", "每平1300"),
+])
+def test_shared_quote_after_numbered_order_keeps_pending_price(
+        preview, setup, quotes, monkeypatch, interruption, value):
+    import main
+    send, render, _, model = preview
+    task = web_drawing(setup, "杭州周工", 1430)
+    main.task_db.update_task(task["id"], {"params": {**task["params"], "dh":2600}})
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "quote_image", target={"customer":"杭州周工"})
+    question = send("by-id", f"#{task['id']} 杭州周工 报价单发一下").json()["reply"]
+    assert "杭州周工" in question and "1430 × 2600" in question and "每平方米" in question, question
+    if interruption:
+        if interruption == "timeout":
+            model.side_effect = TimeoutError()
+        else:
+            model.return_value = decision(tool={"name":"not_registered"})
+        failure = send("unclear", "我再说一遍哈").json()["reply"]
+        assert "待确认" not in failure and not quotes.get_all()
+    model.reset_mock()
+    model.side_effect = AssertionError("a known answer to the bound price question must not need the model")
+    reply = send("new-rate", value).json()["reply"]
+    assert "杭州周工" in reply and "1300 元/㎡" in reply and "待确认" in reply, reply
+    assert "杭州张老板" not in reply and not quotes.get_all()
+    assert send("new-rate", value).json()["reply"] == reply
+    assert send("confirm-rate", "确认报价").content == b"quote-jpeg"
+    assert quotes.get_by_id(1)["doorGroups"][0]["taskId"] == task["id"]
+    model.assert_not_awaited()
+    render.assert_not_called()
+
+
+def test_repeated_explicit_price_and_request_reuse_pending_preview(preview, setup, quotes, monkeypatch):
+    send, _, _, model = preview
+    task = web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "quote_image", target={"customer":"林虹"})
+    question = send("select", f"#{task['id']} 台州林虹 报价单发一下").json()["reply"]
+    assert question.count("台州林虹") == 1 and "每平方米" in question
+    with wx.db() as con:
+        # Simulate a dropped prompt on a server upgraded during a conversation.
+        con.execute("DELETE FROM agent_slots")
+    model.reset_mock()
+    trial = send("rate", "1300单价").json()["reply"]
+    assert "1300 元/㎡" in trial and "待确认" in trial
+    with wx.db() as con:
+        before = tuple(con.execute("SELECT request_key,expires FROM quote_offers").fetchone())
+    assert send("repeat", "1300/平方").json()["reply"] == trial
+    model.assert_not_awaited()
+    tool_reply(model, "price")
+    assert send("prepare", "生成报价单").json()["reply"] == trial
+    with wx.db() as con:
+        assert tuple(con.execute("SELECT request_key,expires FROM quote_offers").fetchone()) == before
+    assert not quotes.get_all()
+    assert send("confirm", "确认报价").content == b"quote-jpeg"
+    assert len(quotes.get_all()) == 1
+
+
+def test_pending_preview_does_not_mask_a_different_spoken_price(preview, setup, quotes, monkeypatch):
+    send, _, _, model = preview
+    web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "quote_image", target={"customer":"林虹"})
+    assert "每平方米" in send("select", "林虹的报价单").json()["reply"]
+    first = send("initial-price", "1300单价").json()["reply"]
+    assert "台州林虹" in first and "1300 元/㎡" in first
+    model.reset_mock()
+    updated = send("update", "每平一千四百八十").json()["reply"]
+    assert "台州林虹" in updated and "1480 元/㎡" in updated and "1300 元/㎡" not in updated
+    model.assert_not_awaited()
+    # The model missed the new amount. Never present the old price as the new calculation.
+    tool_reply(model, "price")
+    reply = send("unresolved", "重新报价，门体预算一千五百左右").json()["reply"]
+    assert "1480 元/㎡" not in reply and "待确认" not in reply
+    assert not quotes.get_all()
+
+
+@pytest.mark.parametrize("reset", ["delete", "replace", "switch", "clear", "expire", "cancel"])
+def test_interrupted_price_recovery_does_not_revive_invalid_work(preview, setup, quotes, monkeypatch, reset):
+    import main
+    send, _, _, model = preview
+    task = web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "quote_image", target={"customer":"林虹"})
+    assert "每平方米" in send("ask", "林虹的报价单呢").json()["reply"]
+    if reset == "delete":
+        main.delete_task(task["id"], setup[1])
+    elif reset == "replace":
+        main.task_db.update_task(task["id"], {"params": {**task["params"], "dw":2000}})
+    elif reset == "switch":
+        tool_reply(model, "open", target={"customer":"杭州张老板"})
+        send("switch", "看看杭州张老板的单子")
+    elif reset == "expire":
+        with wx.db() as con:
+            con.execute("UPDATE agent_slots SET expires=0")
+            con.execute("UPDATE agent_work SET updated=updated-3700")
+    else:
+        send("reset", "清空对话记忆" if reset == "clear" else "取消")
+    model.reset_mock()
+    tool_reply(model, "clarify", answer="想给哪单报价？")
+    assert "待确认" not in send("rate", "1300/平方").json()["reply"]
+    model.assert_awaited_once()
+    assert not quotes.get_all()
+
+
 @pytest.mark.parametrize(("message", "tool", "quoted"), [
     ("颜色深一点", {"name":"darken"}, False),
     ("颜色深一点", {"name":"edit","target":{"customer":"台州林虹","door":"对开门"}}, True),
@@ -2022,6 +2130,119 @@ def test_workbench_probe_accepts_current_subject_without_live_catalog(setup, mon
     assert asyncio.run(doctor.workbench_probe(logs.append)), logs
     assert model.await_count == 3 and "模型" in logs[0]
     assert all("error" not in item for item in dialogue_context(model)["agent"]["observations"])
+
+
+def test_workbench_wrapped_reads_finish_without_an_extra_model_turn(setup, monkeypatch):
+    import asyncio
+    import weixin_doctor as doctor
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model = setup[2]
+    args = {"unitPrice":1500, "evidence":"每平1500"}
+    model.side_effect = [
+        decision(tool={"name":"inspect", "arguments":[
+            {"name":"estimate", "arguments":args},
+            {"name":"estimate", "arguments":{**args, "changes":{"dw":{"add":100}}}},
+        ]}),
+        decision(tool={"name":"deliver","outputs":[{"ref":"v1","format":"estimate"},
+                                                    {"ref":"v2","format":"estimate"},{"ref":"v2","format":"dxf"}]}),
+    ]
+    logs = []
+    assert asyncio.run(doctor.workbench_probe(logs.append)), logs
+    assert model.await_count == 2
+    assert [o["total"] for o in dialogue_context(model)["agent"]["observations"]] == [6480,6840]
+
+
+def test_workbench_read_only_tool_does_not_save_or_change_order(preview, quotes, monkeypatch):
+    send, render, _, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    model.side_effect = [
+        decision(tool={"name":"estimate","arguments":{"unitPrice":1200,"evidence":"每平1200",
+                                                       "changes":{"dh":{"add":200}}}}),
+        decision(tool={"name":"deliver","outputs":[{"ref":"v1","format":"estimate"}]}),
+    ]
+    reply = send("direct-read", "加高200，按每平1200看看要多少钱，先不保存").json()["reply"]
+    assert "方案试算" in reply and "5616" in reply and model.await_count == 2
+    assert not quotes.get_all() and not render.called
+    with wx.db() as con:
+        original = json.loads(con.execute("SELECT content FROM drafts WHERE active=1").fetchone()[0])
+        assert wx.review_order(original).form["dh"] == 2400
+        assert not con.execute("SELECT * FROM agent_jobs").fetchall()
+
+
+@pytest.mark.parametrize("bad", [
+    {"tool":{"name":"inspect","calls":[{"kind":"order"}],"target":{"customer":"甲"}}},
+    {"inspect":{"kind":"order","name":"estimate"}},
+    {"inspect":[{"name":"estimate","arguments":{"kind":"order"}}]},
+    {"inspect":[{"kind":"order","arguments":{},"target":{"customer":"甲"}}]},
+    {"inspect":[{"kind":"order"},{"name":"revise"}]},
+    {"inspect":[{"kind":"order"}],"outputs":[{"ref":"v1","format":"dxf"}]},
+    {"inspect":[{"kind":"order"}],"tool":{"name":"price"}},
+    {"tool":{"name":"estimate","kind":"draft"}},
+    {"tool":{"name":"order"},"orderIntent":"update"},
+    {"tool":{"name":["order"]}},
+])
+def test_workbench_read_adaptation_never_drops_conflicts(bad):
+    with pytest.raises(door_intake.InvalidDecision):
+        wx.brain.review_decision(json.dumps(bad), "甲", read_tools={"order", "estimate", "draft"})
+
+
+def test_workbench_render_action_is_not_reinterpreted_as_a_read():
+    decode = wx.brain.review_decision
+    action = decode('{"tool":{"name":"render"}}', "出图", read_tools={"render"})
+    assert action["tool"] == {"name":"render"} and "inspect" not in action
+    read = decode('{"inspect":{"name":"render"}}', "查一下", read_tools={"render"})
+    assert read["inspect"] == [{"kind":"render"}] and "tool" not in read
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ({"tool":{"name":"lookup"},"lookup":["dw"]}, "lookup"),
+    ({"tool":{"name":"quote_info"}}, "quote_info"),
+    ({"tool":{"name":"intake"}}, "intake"),
+    ({"orderIntent":"clarify"}, "orderIntent"),
+])
+def test_workbench_probe_records_a_wrong_valid_action_without_coaching(setup, monkeypatch, raw, expected):
+    import asyncio
+    import weixin_doctor as doctor
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model = setup[2]
+    model.return_value = decision(**raw)
+    logs = []
+    assert not asyncio.run(doctor.workbench_probe(logs.append))
+    assert model.await_count == 1 and expected in logs[-1] and "0 次试算" in logs[-1]
+
+
+def test_workbench_unknown_tool_gets_only_safe_protocol_feedback(setup, monkeypatch):
+    import asyncio
+    import weixin_doctor as doctor
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model = setup[2]
+    model.return_value = decision(tool={"name":"private-model-text","value":"private-amount"})
+    logs = []
+    assert not asyncio.run(doctor.workbench_probe(logs.append))
+    assert model.await_count == 2 and "未注册" in logs[0]
+    feedback = dialogue_context(model)["agent"]["observations"][-1]["error"]
+    assert "inspect" in feedback and "kind" in feedback
+    assert all(s not in feedback + str(logs) for s in ("private-", "6480", "6840", "1900", "360 元"))
+
+
+def test_workbench_feedback_identifies_invalid_call_before_running_any_tool(setup, monkeypatch):
+    import asyncio
+    import weixin_doctor as doctor
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model = setup[2]
+    preview = Mock(side_effect=AssertionError("partial execution"))
+    monkeypatch.setattr(pricing, "preview", preview)
+    model.return_value = decision(inspect=[
+        {"kind":"estimate","unitPrice":1500,"evidence":"每平1500"},
+        {"kind":"estimate","private-key":"private-value"},
+    ])
+    logs = []
+    assert not asyncio.run(doctor.workbench_probe(logs.append))
+    feedback = dialogue_context(model)["agent"]["observations"][-1]["error"]
+    assert "第 2 项 estimate" in feedback and "unitPrice: missing" in feedback
+    assert "未知字段" in feedback and "private-" not in feedback + str(logs)
+    preview.assert_not_called()
 
 
 @pytest.mark.parametrize("target,field", [

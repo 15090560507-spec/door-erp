@@ -98,12 +98,17 @@ def follow_up(con, draft_id, previous, text):
     return None
 
 
-def rate_answer(text):
+def rate_answer(text, *, explicit=False):
     """A single amount in response to a specific unit-price question, never a new intent."""
     value = unicodedata.normalize("NFKC", text).lower().strip().rstrip("。!！").strip()
     if len(value) > 64 or re.search(r"\d\s+\d", value):
         return None
     value = re.sub(r"\s+", "", value)
+    if explicit and "单价" not in value and not re.search(UNIT, value):
+        return None
+    # The field label may precede or follow the amount. Keep the entire amount
+    # anchored: a dimension, accessory, second number or negation must not pass.
+    value = re.sub(r"(?:门体)?单价$", "", value)
     match = re.fullmatch(
         rf"(?:门体)?(?:单价)?(?:每{UNIT})?(?:按|是|为|:)?[¥￥]?"
         rf"([0-9]{{1,7}}(?:\.[0-9]{{1,2}})?|[零〇一二两三四五六七八九十百千万]+(?:点[零一二三四五六七八九]{{1,2}})?)"
@@ -123,6 +128,40 @@ def rate_answer(text):
         except (ValueError, KeyError, IndexError):
             return None
     return rate if 0 < rate <= 9999999.99 else None
+
+
+def pending_rate(con, generation, active, slot, text):
+    if slot == "unitPrice":
+        return rate_answer(text)
+    if slot or not active:
+        return None
+    # After an interruption or a repeated price, require a labelled amount
+    # and a recent quote still in focus on this exact drawing revision.
+    amount = rate_answer(text, explicit=True)
+    if amount is None:
+        return None
+    entry = work.entries(con, generation).get(active["id"])
+    if not entry or entry["updated"] <= time.time() - 3600:
+        return None
+    if entry["payload"] and not con.execute(
+            "SELECT 1 FROM quote_offers WHERE draft_id=? AND quote_id IS NULL AND needs_edit=0 AND expires>?",
+            (active["id"], int(time.time()))).fetchone():
+        return None
+    focus = con.execute("SELECT action FROM focus WHERE draft_id=?", (active["id"],)).fetchone()
+    if focus and focus["action"] in {"quote_image", "quote_info", "price", "resume"}:
+        return amount
+    return None
+
+
+def same_preview(previous, rate):
+    """Replaying a question or the same rate must not reset the approval clock."""
+    if (not previous or previous["quote_id"] or previous["needs_edit"]
+            or previous["expires"] <= time.time()):
+        return False
+    if rate is None:
+        return True
+    group, = json.loads(previous["payload"])["doorGroups"]
+    return any(item.get("pricingRole") == "mainDoor" and item["unitPrice"] == rate for item in group["items"])
 
 
 def trial_rate(text, evidence, price):

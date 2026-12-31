@@ -7,6 +7,7 @@ import re
 import secrets
 import time
 from contextvars import ContextVar
+from typing import get_args
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -29,6 +30,9 @@ run_id = ContextVar("weixin_run", default="probe")
 MODEL_TIMEOUT = 45
 MAX_READS = 10
 DECISION_BUDGET = 88  # Leave time for ERP execution before the bridge's 119s deadline.
+ACTION_NAMES = frozenset(get_args(agent.Tool.model_fields["name"].annotation)) | {"intake"}
+READ_HINT = ('读取和试做请用顶层 {"inspect":[{"kind":"工具名"}]}，kind 从 agent.tools 选，'
+             '各项参数与 kind 同层。先等待工具结果，再决定下一步。')
 
 
 PROMPT = """
@@ -51,7 +55,7 @@ agent.unfinished 是本微信近7天未完成报价的数量和本单进度。�
 agent.lastTasks 是本微信上次查询条件和可选个数，和当前单独立。指明列表序号时单独用 target.pick（从1开始），
 直接搭配用户要求的工具。区分报价行、尺寸、列表序号。不确定指哪一单就追问，不自行从候选中选人。
 根据目的选择工具，不要求用户给口令。按需查询或试做：{"inspect":[{"kind":"order","keys":["dw","dh"]}]}。
-agent.tools 给出本轮可用的只读与试做能力；每轮最多4项。先查事实，再基于返回值决定下一步。不要自行虚构结果。
+agent.tools 只列 inspect 项的 kind，不是 tool.name。只读和试做每轮最多4项，输出 inspect 后停止，等系统返回真实结果。
 涉及前提时，用 audit 或其他查询核实是否满足，再决定后续，不因核对而新增任务。已有事实能支持的独立查询或试做合在同轮，只有依赖未返回的结果才分轮。
 继续之前交付的 CAD 副本时先查 recent_cad，并用其返回的 ref 接着试做。找不到所指版本就追问，不能静默换回原单。
 只取 CAD 源文件用 {"tool":{"name":"dxf"}}，可带 target、changes；普通线稿图片仍用 sheet。DXF不是DWG。
@@ -149,7 +153,7 @@ async def converse(text, context):
         {"text": text, "context": current}, ensure_ascii=False, separators=(",", ":"))})
     value = await door_intake._complete(weixin_config(door_intake.ai_config_db.get()), messages, "对话",
                                         structured=True, weixin=True)
-    return review_decision(value, text)
+    return review_decision(value, text, read_tools=state.get("tools", {}))
 
 
 def unique_fields(pairs):
@@ -161,7 +165,7 @@ def unique_fields(pairs):
     return obj
 
 
-def review_decision(content, source):
+def review_decision(content, source, *, read_tools=()):
     """Decode dialogue separately from intake. Tolerate raw line breaks only in a pure chat answer."""
     value = content.strip().lstrip("\ufeff").strip()
     fence = re.fullmatch(r"\x60{3}(?:json)?\s*(.*?)\s*\x60{3}", value, re.I | re.S)
@@ -184,7 +188,63 @@ def review_decision(content, source):
                               '多段咨询用 {"tool":{"name":"chat","answer":["段落一","段落二"]}}。') from None
     except (ValueError, RecursionError):
         raise InvalidDecision("对话 JSON 结构过深或数值过长。请精简并返回一个完整对象。") from None
+    if read_tools and isinstance(raw, dict):
+        raw = route_envelope(raw, source, read_tools)
+        return door_intake.review_object(raw, source, weixin=True)
     return door_intake.review_object(raw, source, weixin=True, tool_adapter=adapt_call)
+
+
+def route_envelope(raw, source, read_tools):
+    """Normalize transport wrappers, never guess a tool from the user's wording."""
+    if "tool" in raw and not raw.keys() & {"inspect", "steps"}:
+        wrapped = raw["tool"]
+        if (isinstance(wrapped, dict) and wrapped.keys() == {"name", "arguments"}
+                and wrapped["name"] == "inspect" and isinstance(wrapped["arguments"], list)):
+            raw = {**raw, "tool": {"name": "inspect", "calls": wrapped["arguments"]}}
+        raw = adapt_call(raw, source)
+        tool = raw["tool"]
+        name = tool["name"]
+        # A name such as render can mean a final action or a read. Only an explicit
+        # inspect envelope may select the read when both exist.
+        if isinstance(name, str) and name in ACTION_NAMES:
+            return raw
+        args = {k: v for k, v in tool.items() if k != "name"}
+        if name == "inspect":
+            if len(args) == 1 and args.keys() & {"calls", "inspect", "items", "requests"}:
+                calls = next(iter(args.values()))
+            else:
+                calls = args
+        elif isinstance(name, str) and name in read_tools and "kind" not in args:
+            calls = {"kind": name, **args}
+        else:
+            raise InvalidDecision("tool.name 未注册或与 kind 冲突。" + READ_HINT)
+        raw = {k: v for k, v in raw.items() if k != "tool"}
+        raw["inspect"] = calls
+    if "inspect" not in raw:
+        return raw
+    if raw.keys() - {"inspect", "fields", "questions", "reply"}:
+        raise InvalidDecision("读取和试做不能混入其他操作或交付清单。" + READ_HINT)
+    calls = raw["inspect"]
+    if isinstance(calls, dict):
+        calls = [calls]
+    if not isinstance(calls, list) or not 1 <= len(calls) <= 4:
+        raise InvalidDecision("每轮只可查询 1 到 4 项。" + READ_HINT)
+    normalized = []
+    for call in calls:
+        if not isinstance(call, dict) or ("name" in call and "kind" in call):
+            raise InvalidDecision("查询项缺失或工具名冲突。" + READ_HINT)
+        item = dict(call)
+        kind = item.pop("kind", None) if "kind" in item else item.pop("name", None)
+        if not isinstance(kind, str) or kind not in read_tools:
+            raise InvalidDecision("本轮没有注册该读取工具。" + READ_HINT)
+        if "arguments" in item:
+            if len(item) != 1 or not isinstance(item["arguments"], dict):
+                raise InvalidDecision("查询参数重复或格式冲突。" + READ_HINT)
+            item = item["arguments"]
+            if item.keys() & {"kind", "name"}:
+                raise InvalidDecision("查询参数不能重指定工具。" + READ_HINT)
+        normalized.append({"kind": kind, **item})
+    return {**raw, "inspect": normalized}
 
 
 def multiline_chat(value, source):
@@ -539,7 +599,7 @@ def normalize_decision(text, result, render, access):
             raise InvalidDecision("原单修改请用 revise，不要附带字段。仅试做效果图用 render。")
         if any(result.get(key) for key in ("lookup", "drawing", "fields", "questions", "orderIntent")):
             return result
-        raise InvalidDecision("未选择工具。咨询用 chat，信息不够用 clarify 问清缺少的部分。")
+        raise InvalidDecision("未选择工具。咨询用 chat，信息不够用 clarify 问清缺少的部分。" + READ_HINT)
     tool = agent.Tool.model_validate(result["tool"])
     if tool.name == "chat" and not agent.valid_chat(tool, result):
         raise InvalidDecision("咨询只能回复说明文字，不能夹带业务参数、链接、金额或声称操作已完成。")

@@ -346,17 +346,27 @@ async def workbench_probe(report=print):
                     report(f"多步决策共 {total:.1f} 秒，模型等待 {model_seconds:.1f} 秒，"
                            f"工具和校验 {total-model_seconds:.2f} 秒。")
                     return check_trial_delivery(outputs, report)
-                tool = result.get("tool") or {}
-                name = tool.get("name") if isinstance(tool, dict) else None
-                if name not in ("price", "chat", "clarify", "dxf", "sheet", "review", "revise", "open"):
-                    name = "steps" if "steps" in result else "其他操作"
-                report(prefix + f"多步试算未通过：模型选择了 {name}，没有提交交付清单。未执行实际业务。")
+                # A valid but wrong action is a failed decision, not a reason to hint at the answer.
+                if "steps" in result:
+                    name = "steps"
+                elif result.get("tool") == {"name": "intake"}:
+                    name = "intake"
+                else:
+                    parsed = brain.normalize_decision(text, result, None, "draft")
+                    if "tool" in parsed:
+                        name = agent.Tool.model_validate(parsed["tool"]).name
+                    else:
+                        name = "、".join(k for k in ("fields", "lookup", "questions", "orderIntent") if parsed.get(k))
+                trials = sum("total" in item for item in observations)
+                report(prefix + f"多步试算未通过：模型选择了 {name}，已完成 {trials} 次试算，"
+                       "没有提交交付清单。未执行实际业务。")
                 return False
             except (ToolError, InvalidDecision) as exc:
-                if isinstance(exc, InvalidDecision):
+                if stage != "工具执行":
                     model_seconds += time.monotonic() - started
+                    prefix = f"第 {i+1} 轮（模型 {time.monotonic()-started:.1f} 秒）："
                 detail = exc.detail if isinstance(exc, InvalidDecision) else str(exc)
-                report(prefix + ("模型结构不合规" if isinstance(exc, InvalidDecision) else detail))
+                report(prefix + ("模型结构不合规：" if isinstance(exc, InvalidDecision) else "") + detail)
                 if repaired or i == 5:
                     report("多步试算未通过：工具校验未通过，未执行实际业务。")
                     return False

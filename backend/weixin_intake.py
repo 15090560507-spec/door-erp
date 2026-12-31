@@ -914,8 +914,9 @@ async def receive(body: Message, request: Request):
             active = con.execute("SELECT * FROM drafts WHERE generation=? AND active=1", (generation,)).fetchone()
             slot = con.execute("SELECT slot FROM agent_slots WHERE generation=?", (generation,)).fetchone()
             awaiting = slot["slot"] if slot and active and not job else ""
-            supplied_rate = (weixin_quote.rate_answer(body.text) if awaiting == "unitPrice"
-                             and not body.quoted and not body.images else None)
+            supplied_rate = (weixin_quote.pending_rate(con, generation, active, awaiting, body.text)
+                             if active and not job and not body.quoted and not body.images
+                             and (awaiting or brain.enabled()) else None)
             if brain.enabled() and not job and not body.images and workspace.conflicting_number(con, generation, body.text):
                 if supplied_rate is not None or (active and weixin_quote.follow_up(
                         con, active["id"], order_state(con, active)[2], body.text)):
@@ -1403,6 +1404,13 @@ async def receive(body: Message, request: Request):
         elif pending_price:
             reply = "修改稿与 ERP 原单不一致，暂未报价。请先按上条提示确认修改，或发「取消修改」后按原单报价。"
         elif quote_action:
+            if not job and current and not second and (
+                    (supplied_rate is not None and weixin_quote.same_preview(previous_quote, supplied_rate))
+                    or (tool_action == "price" and quote_action == "ask" and result["tool"].get("unitPrice") is None
+                        and not re.search(r"\d|[零〇一二两三四五六七八九十百千万]{2,}", body.text)
+                        and weixin_quote.same_preview(previous_quote, None))):
+                # Return the pending quotation, not a confirmation or a fresh saved quote.
+                quote_action = "view"
             if quote_action in {"confirm", "view"} and "image/jpeg" not in request.headers.get("accept", ""):
                 return {"reply": "请先更新微信接单插件，再获取报价单图片。"}
             if brain.enabled() and current and not job and isinstance(quote_action, float):
@@ -1524,9 +1532,17 @@ async def receive(body: Message, request: Request):
                 brain.claim(con, generation, job, now)
             aside = (agent_turn and chat and not direct and context_draft is draft and result["tool"]["name"] == "chat"
                      and awaiting != "quoteDetail")
-            if not job and not direct and not aside:
+            # An unexecuted turn is not an answer. Keep only this order's original
+            # price question, never an approval, and do not extend its expiry.
+            still_waiting = (agent_turn and awaiting == "unitPrice" and same_order and context_draft is draft
+                             and navigation_reply and not tool_action and not body.quoted
+                             and (result.get("tool") or {}).get("name") == "clarify"
+                             and not result["tool"].get("about"))
+            if not job and not direct and not aside and not still_waiting:
                 con.execute("DELETE FROM agent_slots WHERE generation=?", (generation,))
             if chat or (agent_turn and navigation_reply and not tool_action):
+                if still_waiting and not chat:
+                    reply += f"\n{weixin_orders.label(active)} 的报价仍在等门体每平方米单价。"
                 if chat:
                     brain.remember(con, generation, scope, direct[1] if direct else utterance, reply)
                     if agent_turn and quote_context and active and result["tool"].get("about") == "quote_edit":
@@ -1658,7 +1674,11 @@ async def receive(body: Message, request: Request):
                 con.execute("INSERT OR REPLACE INTO drafts VALUES (?,?,?,1,?,?)",
                             (draft_id, uid, generation, now, json.dumps(data, ensure_ascii=False)))
             if activate and sheet is None:
-                reply = f"已切换：{weixin_orders.label(current)}\n" + reply
+                if quote and quote.needs_rate and draft.get("erpVersion"):
+                    # Use the reviewed dimensions from the pricing form, not the listing snapshot.
+                    reply = f"已切换：ERP #{draft['taskId']} {reply}"
+                else:
+                    reply = f"已切换：{weixin_orders.label(current)}\n" + reply
             if view and draft_id and brain.enabled() and not job:
                 suspended = work.entries(con, generation).get(draft_id)
                 if suspended and suspended["payload"]:
