@@ -24,6 +24,10 @@ class Order(Subject):
     keys: list[str] = Field(default_factory=list, max_length=8)
 
 
+class RecentPlans(Subject):
+    group: int = Field(default=1, ge=1, le=3)
+
+
 class Assets(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     q: str = Field(min_length=1, max_length=40)
@@ -48,6 +52,7 @@ class DesignSession(Session):
     """Trial calculations and version selection are independent of storage and delivery."""
 
     rechecking = False
+    resuming_plan = False
 
     def enable_design(self, text, base_version, review, calculate):
         self.text, self.base_version, self.review, self.calculate = text, base_version, review, calculate
@@ -90,7 +95,7 @@ class DesignSession(Session):
         context["readsRemaining"] = min(context["readsRemaining"], self.remaining)
         if self._versions:
             context["availableOutputs"] = {
-                key: ["summary", "dxf"] + (["estimate"] if v.summary else [])
+                key: ["summary", "dxf", "sheet"] + (["estimate"] if v.summary else [])
                 for key, v in self._versions.items()
             }
 
@@ -113,6 +118,8 @@ class DesignSession(Session):
                 raise ToolError("每个 outputs 项只能有一个 ref 和一个 format，格式必须在 availableOutputs 中。") from None
             versions = self.outputs(tool)
             included = {item.ref for item in tool.outputs if item.format == "estimate"}
+        if self.resuming_plan and name != "chat" and not any(v.restored for v, _ in versions or ()):
+            raise ToolError("要继续方案请用找回的副本 ref 和 deliver；无匹配方案时请追问，不能直接换成原单。")
         trials = [key for key, version in self._versions.items() if version.summary]
         omitted = [key for key in trials if key not in included]
         if not self.rechecking and len(trials) > 1 and omitted:
@@ -153,6 +160,7 @@ class Workbench(DesignSession):
             self.review_order, review, app = services
             self.register("audit", Subject, "按 target 核对图纸、配件、报价风险和待办，返回问题和状态", self.audit)
             self.register("recent_cad", Subject, "按 target 取本微信该单近期交付过的 CAD 副本，最新在前", self.recent_cad)
+            self.register("recent_plans", RecentPlans, "按 target 取已展示的临时方案，group=1最近一组，2上一组，3再前一组", self.recent_plans)
             self.enable_design(text, self.load_order, review,
                                lambda form, rate: pricing.preview(app, form, "", rate, simulation=True))
 
@@ -189,7 +197,7 @@ class Workbench(DesignSession):
             raise ToolError("target.customer、门型、日期必须用本轮原话。")
         text = " ".join((ref.customer, ref.door, ref.day)) if ref.customer else self.text
         call = {"fields": [], "questions": [], "tool": {"name": "open", "target": ref.model_dump()}}
-        plan = agent.plan(con, uid, generation, text, call, FIELDS)
+        plan = agent.plan(con, uid, generation, text, call, FIELDS, planned=True)
         if not plan.row:
             raise SelectionNeeded(plan)
         return plan.row
@@ -244,6 +252,20 @@ class Workbench(DesignSession):
                 "hasQuote": bool(task.get("quote_status") == "已报价" or (previous and previous["quote_id"])),
                 "unfinishedQuote": bool(paused and paused["payload"])}
 
+    def recent_plans(self, call):
+        self.resuming_plan = True
+        with self.db() as con:
+            row = self.subject(con, call.target)
+            saved = cad.recent_plans(con, self.binding["generation"], row, call.group)
+        results = []
+        if saved:
+            base = self.reviewed_order(row)
+            for index, item in enumerate(saved, 1):
+                version = replace(base, form={**base.form, **item["changes"]}, restored=True)
+                results.append({"ref": self.store(version), "position": index, "formats": item["formats"],
+                                **version.details()})
+        return {"group": call.group, "versions": results}
+
     def recent_cad(self, call):
         with self.db() as con:
             row = self.subject(con, call.target)
@@ -255,6 +277,6 @@ class Workbench(DesignSession):
         for entry in versions:
             if (entry["turn"], entry["source"]) != (base.turn, base.source):
                 continue
-            version = replace(base, form={**base.form, **json.loads(entry["changes"])})
+            version = replace(base, form={**base.form, **json.loads(entry["changes"])}, restored=True)
             results.append({"ref": self.store(version), **version.details()})
         return {"versions": results}

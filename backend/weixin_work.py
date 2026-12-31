@@ -94,6 +94,11 @@ def progress(con, generation, row, *, unfinished=None):
               for r in outputs]
     if recent:
         result["returned"] = recent
+    groups = con.execute("""SELECT json_array_length(variants) FROM agent_plans
+        WHERE generation=? AND draft_id=? AND turn=? AND source=? AND expires>?
+        ORDER BY rowid DESC LIMIT 3""", (*key, draft.get("erpVersion") or draft.get("linkedVersion") or "", now))
+    if counts := [group[0] for group in groups]:
+        result["planGroups"] = counts
     pending = [r[0] for r in con.execute("SELECT kind FROM agent_jobs WHERE generation=? AND draft_id=? "
                                          "AND turn=? AND expires>? ORDER BY rowid", (*key, now))]
     if pending:

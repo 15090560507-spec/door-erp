@@ -31,6 +31,7 @@ class Version:
     form: dict
     summary: str = ""
     total: int | float | None = None
+    restored: bool = False
 
     def changes(self):
         return {k: v for k, v in self.form.items() if self.original.get(k) != v}
@@ -136,6 +137,48 @@ def cleanup(con, now):
         SELECT 1 FROM drafts d JOIN bindings b ON d.generation=b.generation AND d.uid=b.uid
         WHERE d.id=cad_links.draft_id AND d.generation=cad_links.generation
         AND json_extract(d.content,'$.turn')=cad_links.turn)""", (now,))
+    con.execute("""DELETE FROM agent_plans WHERE expires<=? OR NOT EXISTS (
+        SELECT 1 FROM drafts d JOIN bindings b ON d.generation=b.generation AND d.uid=b.uid
+        WHERE d.id=agent_plans.draft_id AND d.generation=agent_plans.generation
+        AND json_extract(d.content,'$.turn')=agent_plans.turn)""", (now,))
+
+
+def remember_plans(con, generation, outputs):
+    """Keep only delivered differences, in display order. Never persist model refs, images or quote payloads."""
+    groups = {}
+    for version, kind in outputs:
+        key = (generation, version.row_id, version.turn, version.source)
+        items = groups.setdefault(key, [])
+        changes = version.changes()
+        item = next((entry for entry in items if entry["changes"] == changes and kind not in entry["formats"]), None)
+        if not item:
+            item = {"changes": changes, "formats": []}
+            items.append(item)
+        item["formats"].append(kind)
+    for key, items in groups.items():
+        con.execute("INSERT INTO agent_plans VALUES (?,?,?,?,?,?)",
+                    (*key, json.dumps(items, ensure_ascii=False), int(time.time()) + 3600))
+        con.execute("""DELETE FROM agent_plans WHERE rowid IN (
+            SELECT rowid FROM agent_plans WHERE generation=? AND draft_id=?
+            ORDER BY rowid DESC LIMIT -1 OFFSET 3)""", key[:2])
+
+
+def recent_plans(con, generation, row, group):
+    draft = json.loads(row["content"])
+    saved = con.execute("""SELECT variants FROM agent_plans
+        WHERE generation=? AND draft_id=? AND turn=? AND source=? AND expires>unixepoch()
+        ORDER BY rowid DESC LIMIT 1 OFFSET ?""",
+        (generation, row["id"], draft["turn"], source(draft), group - 1)).fetchone()
+    return json.loads(saved["variants"]) if saved else []
+
+
+def sheet_version(row, job, review_order):
+    """Resolve only a server-issued proposal. An arbitrary model patch is never a sheet ticket."""
+    saved = json.loads(job["payload"])
+    base = from_order(row, review_order)
+    if (base.row_id, base.turn, base.source) != (job["draft_id"], job["turn"], saved["source"]):
+        raise HTTPException(409, "方案所用图纸已变化，请重新核对。")
+    return replace(base, form={**base.form, **saved["changes"]})
 
 
 def validate(con, binding, version):

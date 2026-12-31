@@ -115,6 +115,9 @@ def db():
                 CREATE TABLE IF NOT EXISTS cad_links (id TEXT PRIMARY KEY, generation TEXT, draft_id TEXT,
                     turn INTEGER, source TEXT, changes TEXT, expires INTEGER);
                 CREATE INDEX IF NOT EXISTS cad_owner ON cad_links(generation,draft_id);
+                CREATE TABLE IF NOT EXISTS agent_plans (generation TEXT, draft_id TEXT, turn INTEGER,
+                    source TEXT, variants TEXT, expires INTEGER);
+                CREATE INDEX IF NOT EXISTS plan_owner ON agent_plans(generation,draft_id);
                 CREATE TABLE IF NOT EXISTS agent_jobs (generation TEXT, code TEXT, draft_id TEXT, turn INTEGER,
                     kind TEXT, payload TEXT, expires INTEGER, PRIMARY KEY(generation,code));
                 CREATE TABLE IF NOT EXISTS swatches (draft_id TEXT PRIMARY KEY, mode TEXT NOT NULL,
@@ -777,12 +780,52 @@ def recap(current, state, pending, quote):
     return subject + "这是我当前跟进的订单。还没确定你要调整哪一项，暂时没有改动。"
 
 
-def deliver_versions(binding, body, outputs):
+def propose_plan_sheet(jobs, version):
+    payload = {"source": version.source, "changes": version.changes()}
+    return brain.propose_job(jobs, version.row_id, version.turn, "线稿", payload,
+                             cad.describe(version) + "\n临时线稿（非生产单）")
+
+
+def deliver_plan_sheet(binding, body, version, request, job=None):
+    """A trial drawing never enters the draft publishing path, even on an unsynced order."""
+    if "image/jpeg" not in request.headers.get("accept", ""):
+        raise HTTPException(406, "请更新微信接单插件后再取方案线稿。")
     check_user(binding["uid"])
     with db() as con:
         brain.stale(con, binding)
+        cad.validate(con, binding, version)
+    try:
+        image = request.app.state.render_weixin_sheet({**version.form, "order_title": "临时方案图（非生产单）"})
+        if not image:
+            raise ValueError("empty sheet")
+    except Exception:
+        raise HTTPException(503, "临时线稿生成失败，未修改原单。") from None
+    check_user(binding["uid"])
+    with db() as con:
+        brain.stale(con, binding)
+        cad.validate(con, binding, version)
+        if job:
+            brain.claim(con, binding["generation"], job, int(time.time()))
+        else:
+            cad.remember_plans(con, binding["generation"], [(version, "sheet")])
+            brain.remember(con, binding["generation"], version.row_id, body.text,
+                           "已返回临时方案线稿。\n" + cad.describe(version))
+        work.handoff(con, binding["generation"], version.row_id, version.turn, "sheet")
+        brain.save_batch(con, binding, body.mid, [], "本条临时线稿已处理，未修改原单。")
+    return Response(image, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+def deliver_versions(binding, body, outputs, request):
+    if len(outputs) == 1 and outputs[0][1] == "sheet":
+        return deliver_plan_sheet(binding, body, outputs[0][0], request)
+    check_user(binding["uid"])
+    with db() as con:
+        brain.stale(con, binding)
+        sheets = sum(kind == "sheet" for _, kind in outputs)
+        if sheets and not brain.room_for_jobs(con, binding["generation"], sheets):
+            return brain.save_batch(con, binding, body.mid, [], "待办较多，请先核对待办。本组方案尚未交付。")
         con.execute("SAVEPOINT delivery")
-        replies = []
+        replies, jobs = [], []
         for version, kind in outputs:
             message = cad.describe(version)
             if kind != "dxf":
@@ -791,18 +834,22 @@ def deliver_versions(binding, body, outputs):
                 message += "\n" + version.summary
             elif kind == "dxf":
                 message += "\n" + cad.issue(con, binding, version, ERP_HOME)
+            elif kind == "sheet":
+                message = propose_plan_sheet(jobs, version)
             replies.append(message)
         reply = "\n\n".join(replies)
         if len(reply.encode()) > 10500:
             con.execute("ROLLBACK TO delivery")
             return brain.save_batch(con, binding, body.mid, [], "方案明细过多，未交付，请减少本次交付数量。")
+        cad.remember_plans(con, binding["generation"], outputs)
         for version, kind in outputs:
-            work.handoff(con, binding["generation"], version.row_id, version.turn, kind)
+            if kind != "sheet":
+                work.handoff(con, binding["generation"], version.row_id, version.turn, kind)
         if len({v.row_id for v, _ in outputs}) == 1:
             # Do not persist download tokens or other customers' variants in conversation history.
             brain.remember(con, binding["generation"], outputs[0][0].row_id, body.text,
                            "\n".join(cad.describe(v) for v, _ in outputs))
-        return brain.save_batch(con, binding, body.mid, [], reply)
+        return brain.save_batch(con, binding, body.mid, jobs, reply)
 
 
 async def batch_request(binding, body, steps, app, *, rate_job=None, chosen=None):
@@ -822,7 +869,7 @@ async def batch_request(binding, body, steps, app, *, rate_job=None, chosen=None
             if isinstance(plan.quote, weixin_quote.Revision):
                 previous = weixin_quote.editable_for(con, plan.row, previous)
             batch.append((step, plan, draft, state, previous))
-    jobs, replies, links = [], [], {}
+    jobs, replies, versions = [], [], {}
     for step, plan, draft, state, previous in batch:
         if plan.report:
             replies.append(plan.reply)
@@ -835,14 +882,15 @@ async def batch_request(binding, body, steps, app, *, rate_job=None, chosen=None
             if quote.offer and rate_job and (json.loads(rate_job["payload"]) or {}).get("reviewed"):
                 quote.offer["reviewed"] = True
             reply = brain.propose(jobs, row, "报价", quote.offer, quote.reply) if quote.offer else quote.reply
-        elif plan.drawing == "dxf":
+        elif plan.drawing in {"dxf", "plan_sheet"}:
             try:
                 version = await run_in_threadpool(cad.prepare, row, step.tool.changes, step.text, review_order, review)
             except ToolError as exc:
                 with db() as con:
                     return brain.save_batch(con, binding, body.mid, [], f"{exc}\n这组请求尚未执行。")
-            links[len(replies)] = version
-            replies.append(cad.describe(version))
+            kind = "dxf" if plan.drawing == "dxf" else "sheet"
+            versions[len(replies)] = (version, kind)
+            replies.append(cad.describe(version) if kind == "dxf" else propose_plan_sheet(jobs, version))
             continue
         elif plan.drawing:
             report = await run_in_threadpool(review_order, draft)
@@ -864,8 +912,11 @@ async def batch_request(binding, body, steps, app, *, rate_job=None, chosen=None
     check_user(uid)
     with db() as con:
         brain.stale(con, binding)
-        if sum(len(s.encode()) + 2 for s in replies) + len(links) * (len(ERP_HOME.encode()) + 160) > 10200:
+        links = sum(kind == "dxf" for _, kind in versions.values())
+        if sum(len(s.encode()) + 2 for s in replies) + links * (len(ERP_HOME.encode()) + 160) > 10200:
             return brain.save_batch(con, binding, body.mid, [], "这组明细过多，未新建待办，请减少本次处理的订单。")
+        if versions and jobs and not brain.room_for_jobs(con, binding["generation"], len(jobs)):
+            return brain.save_batch(con, binding, body.mid, [], "待办较多，请先核对待办。本组方案尚未交付。")
         if rate_job and jobs:
             brain.claim(con, binding["generation"], rate_job, int(time.time()))
         for (step, plan, *_), reply in zip(batch, replies):
@@ -874,9 +925,13 @@ async def batch_request(binding, body, steps, app, *, rate_job=None, chosen=None
                 continue
             brain.remember(con, binding["generation"], plan.row["id"], step.text if step else chosen.command,
                            reply.partition("回复「")[0])
-        for index, version in links.items():
-            replies[index] += "\n" + cad.issue(con, binding, version, ERP_HOME)
-            work.handoff(con, binding["generation"], version.row_id, version.turn, "dxf")
+        for index, (version, kind) in versions.items():
+            if kind == "dxf":
+                replies[index] += "\n" + cad.issue(con, binding, version, ERP_HOME)
+                work.handoff(con, binding["generation"], version.row_id, version.turn, "dxf")
+            else:
+                cad.validate(con, binding, version)
+        cad.remember_plans(con, binding["generation"], versions.values())
         return brain.save_batch(con, binding, body.mid, jobs, "\n\n".join(replies))
 
 
@@ -925,6 +980,7 @@ async def receive(body: Message, request: Request):
                 con.execute("DELETE FROM agent_slots WHERE generation=?", (generation,))
                 con.execute("DELETE FROM agent_work WHERE generation=?", (generation,))
                 con.execute("DELETE FROM agent_outputs WHERE generation=?", (generation,))
+                con.execute("DELETE FROM agent_plans WHERE generation=?", (generation,))
                 notice = "已清空本次绑定的对话记忆和续办记录，订单、已保存报价和待办不变。"
             if notice:
                 con.execute("UPDATE bindings SET revision=revision+1 WHERE generation=?", (generation,))
@@ -1086,6 +1142,12 @@ async def receive(body: Message, request: Request):
             progress = work.progress(con, generation, active, unfinished=open_work) if agent_turn and active else None
         if job and job["kind"] == "单价":
             return await batch_request(binding, body, [], request.app.state, rate_job=job, chosen=chosen)
+        if job and job["kind"] == "线稿" and json.loads(job["payload"]) is not None:
+            try:
+                version = await run_in_threadpool(cad.sheet_version, chosen.row, job, review_order)
+            except ToolError as exc:
+                return {"reply": str(exc)}
+            return await run_in_threadpool(deliver_plan_sheet, binding, body, version, request, job)
         new = body.text == "新单" and not body.images
         # An explicit new order must never send the previous customer's context to the model.
         inline = re.fullmatch(r"(?:新单|开新单|另开一单|新订单)[\s:：,，、]+(.+)", body.text, re.S)
@@ -1257,7 +1319,7 @@ async def receive(body: Message, request: Request):
                     access="shared" if context_draft.get("erpVersion") else
                     "draft" if current and context_draft is draft else "none")
                 if "outputs" in result:
-                    return await run_in_threadpool(deliver_versions, binding, body, result["outputs"])
+                    return await run_in_threadpool(deliver_versions, binding, body, result["outputs"], request)
                 if "steps" in result:
                     return await batch_request(binding, body, result["steps"], request.app.state)
                 if result.get("_plan") and result["_plan"].review:
@@ -1322,14 +1384,16 @@ async def receive(body: Message, request: Request):
                         if plan.drawing and result["tool"].get("colorSample"):
                             sample_mode = plan.drawing
                 navigation_reply, drawing, quote_action, view = plan.reply, plan.drawing, plan.quote, plan.view
-                if drawing == "dxf":
+                if drawing in {"dxf", "plan_sheet"}:
                     try:
                         version = await run_in_threadpool(cad.prepare, plan.row, result["tool"].get("changes"),
                                                          body.text, review_order, review)
                     except ToolError as exc:
                         with db() as con:
-                            return brain.save_batch(con, binding, body.mid, [], f"{exc}\n未生成 CAD，原单未改。")
-                    return await run_in_threadpool(deliver_versions, binding, body, [(version, "dxf")])
+                            kind = "CAD" if drawing == "dxf" else "线稿"
+                            return brain.save_batch(con, binding, body.mid, [], f"{exc}\n未生成 {kind}，原单未改。")
+                    kind = "dxf" if drawing == "dxf" else "sheet"
+                    return await run_in_threadpool(deliver_versions, binding, body, [(version, kind)], request)
                 if body.images and plan.row and plan.drawing and not sample_mode and not plan.design:
                     brief = plan.brief or (variant or {}).get("brief") or body.text
                     plan = plan._replace(design=weixin_design.Design(["自动匹配"] * len(body.images), plan.drawing, brief[:500]))

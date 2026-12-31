@@ -2456,6 +2456,211 @@ def test_workbench_branch_try_price_and_deliver_selected_versions(preview, setup
     preview[1].assert_not_called()
 
 
+def test_workbench_single_turn_trial_sheet_real_cad(preview, setup, monkeypatch):
+    import main
+    from rendering.cad_sheet_jpg import render_dxf_sheet_jpg
+    send, render, _, model = preview
+    app = setup[0].app.state
+    task = web_drawing(setup)
+    monkeypatch.setattr(main, "render_dxf_sheet_jpg", lambda src: render_dxf_sheet_jpg(src, output_size=(1188, 840)))
+    app.render_weixin_sheet = Mock(wraps=main._weixin_sheet)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    tool_reply(model, "sheet", target={"customer":"林虹"}, changes={"dw":{"add":100}})
+    image = send("one-turn", "林虹的横向多留十公分，试画一张，不进生产")
+    assert image.headers["content-type"] == "image/jpeg", image.content[:300]
+    with Image.open(io.BytesIO(image.content)) as decoded:
+        assert decoded.size == (1188, 840) and decoded.convert("L").getextrema()[0] < 160
+    assert app.render_weixin_sheet.call_args.args[0]["dw"] == 1900
+    assert main.task_db.get_task(task["id"])["params"] == task["params"]
+    model.assert_awaited_once()
+    render.assert_not_called()
+
+
+def test_workbench_temporary_sheet_batch_reuses_only_order(preview, setup, monkeypatch):
+    send, _, _, model = preview
+    web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.return_value = decision(steps=[
+        {"text":"林虹临时画个宽1950的","tool":{"name":"sheet","target":{"customer":"林虹"},"changes":{"dw":1950}}},
+        {"text":"再帮这家出个高2800的CAD","sameAs":1,"tool":{"name":"dxf","changes":{"dh":2800}}},
+    ])
+    reply = send("two-files", "林虹临时画个宽1950的，再帮这家出个高2800的CAD").json()["reply"]
+    path = cad_path(reply)
+    assert setup[0].get(path + "/details").json()["size"] == "门框 1800 × 2800 mm"
+    assert send("fetch", re.search(r"取线稿 \d{6}", reply)[0]).content == b"jpg"
+    form = setup[0].app.state.render_weixin_sheet.call_args.args[0]
+    assert (form["dw"], form["dh"]) == (1950, 2980)
+
+
+def test_workbench_trial_sheet_unverified_dimension_keeps_original(preview, setup, monkeypatch):
+    send, _, _, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "sheet", changes={"dw":2500})
+    reply = send("unknown-size", "让它稍微宽些，来张临时的图").json()["reply"]
+    assert "未生成" in reply and "原单未改" in reply, reply
+    setup[0].app.state.render_weixin_sheet.assert_not_called()
+    with wx.db() as con:
+        assert not con.execute("SELECT 1 FROM agent_plans").fetchone()
+
+
+def test_workbench_recent_plan_groups_are_bounded_and_not_transferable(preview, setup, monkeypatch):
+    send, _, _, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    for width in [1850, 1950, 2050, 2150]:
+        tool_reply(model, "sheet", changes={"dw":width})
+        assert send(f"group-{width}", f"看下宽{width}的线稿").content == b"jpg"
+    with wx.db() as con:
+        items = con.execute("SELECT variants FROM agent_plans ORDER BY rowid").fetchall()
+        assert len(items) == 3 and "1850" not in items[0][0]
+    model.side_effect = [
+        decision(inspect=[{"kind":"recent_plans","group":3}]),
+        decision(tool={"name":"dxf","ref":"v1"}),
+    ]
+    path = cad_path(send("older-group", "倒数第三次看的那个给我可编辑版").json()["reply"])
+    assert "1950" in setup[0].get(path + "/details").json()["size"]
+    with wx.db() as con:
+        con.execute("UPDATE bindings SET generation='another-binding'")
+    with wx.db() as con:
+        assert not con.execute("SELECT 1 FROM agent_plans").fetchone()
+
+
+def test_workbench_resume_delivered_estimate_as_modified_sheet(preview, setup, quotes, monkeypatch):
+    send, render, _, model = preview
+    app = setup[0].app.state
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.side_effect = [
+        decision(inspect=[{"kind":"estimate","unitPrice":1500,"evidence":"每平1500"},
+                          {"kind":"estimate","changes":{"dw":{"add":100}},"unitPrice":1500,"evidence":"每平1500"}]),
+        decision(tool={"name":"deliver","outputs":[{"ref":"v2","format":"estimate"},{"ref":"v1","format":"estimate"}]}),
+        decision(inspect=[{"kind":"recent_plans"}]),
+        decision(inspect=[{"kind":"draft","ref":"v2","changes":{"dh":{"add":-50}}}]),
+        decision(tool={"name":"sheet","ref":"v3"}),
+    ]
+    reply = send("two-estimates", "原样跟加宽100各算一份，每平1500，宽的排前头").json()["reply"]
+    assert reply.index("6840") < reply.index("6480")
+    with wx.db() as con:
+        assert not con.execute("SELECT 1 FROM cad_links").fetchone()
+        before = con.execute("SELECT content FROM drafts WHERE active=1").fetchone()[0]
+        variants = json.loads(con.execute("SELECT variants FROM agent_plans").fetchone()[0])
+        assert len(variants) == 2 and variants[0]["changes"]["dw"] == 1900
+        assert "1500" not in str(variants) and "6480" not in str(variants)
+    image = send("shorter", "第二个再矮五公分，我先瞧一眼线稿")
+    assert image.content == b"jpg" and "x-door-sync" not in image.headers, image.content[:400]
+    form = app.render_weixin_sheet.call_args.args[0]
+    assert (form["dw"], form["dh"]) == (1800, 2350) and "非生产单" in form["order_title"]
+    context = dialogue_context(model)["agent"]
+    assert [v["position"] for v in context["observations"][0]["versions"]] == [1, 2]
+    assert context["progress"]["planGroups"] == [2]
+    assert "sheet" in context["availableOutputs"]["v3"] and "estimate" not in context["availableOutputs"]["v2"]
+    assert "已处理" in send("shorter", "第二个再矮五公分，我先瞧一眼线稿").json()["reply"]
+    with wx.db() as con:
+        assert con.execute("SELECT content FROM drafts WHERE active=1").fetchone()[0] == before
+        assert not con.execute("SELECT 1 FROM agent_jobs").fetchone()
+    app.render_weixin_sheet.assert_called_once()
+    assert not quotes.get_all() and not render.called
+
+
+def test_workbench_combined_plan_delivery_tickets_are_independent(preview, setup, quotes, monkeypatch):
+    import main
+    send, render, _, model = preview
+    task = web_drawing(setup)
+    before = main.task_db.get_task(task["id"])
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    target = {"customer":"林虹"}
+    model.side_effect = [
+        decision(inspect=[{"kind":"estimate","target":target,"changes":{"dw":1900},
+                           "unitPrice":1600,"evidence":"每平1600"},
+                          {"kind":"draft","target":target,"changes":{"dw":2000}}]),
+        decision(tool={"name":"deliver","outputs":[{"ref":"v1","format":"estimate"},
+                        {"ref":"v1","format":"sheet"},{"ref":"v2","format":"sheet"},{"ref":"v2","format":"dxf"}]}),
+    ]
+    reply = send("mix", "林虹宽1900跟2000各给张线稿，小的每平1600算下，大的给我CAD").json()["reply"]
+    assert "方案试算" in reply and "DXF" in reply, reply
+    first, second = re.findall(r"取线稿 \d{6}", reply)
+    sheet = setup[0].app.state.render_weixin_sheet
+    sheet.assert_not_called()
+    with wx.db() as con:
+        assert len(json.loads(con.execute("SELECT variants FROM agent_plans").fetchone()[0])) == 2
+        assert not con.execute("SELECT 1 FROM agent_outputs WHERE kind='sheet'").fetchone()
+    assert "单独发送" in send("forwarded", second, quoted=True).json()["reply"]
+    assert send("bigger", second).content == b"jpg"
+    assert "失效" in send("again", second).json()["reply"]
+    assert send("smaller", first).content == b"jpg"
+    forms = [call.args[0] for call in sheet.call_args_list]
+    assert [f["dw"] for f in forms] == [2000, 1900]
+    assert all(f["dhdw"] == "台州林虹" and "非生产单" in f["order_title"] for f in forms)
+    assert main.task_db.get_task(task["id"]) == before
+    assert "杭州张老板" in send("active", "查看草稿").json()["reply"]
+    assert not quotes.get_all() and not render.called
+
+
+@pytest.mark.parametrize("reason", ["expire", "clear", "other", "changed"])
+def test_workbench_plan_memory_is_scoped_and_cannot_fall_back_to_original(preview, setup, monkeypatch, reason):
+    import main
+    send, render, _, model = preview
+    task = web_drawing(setup)
+    send("choose", "查一下台州林虹的订单")
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.side_effect = [
+        decision(inspect=[{"kind":"draft", "changes":{"dw":1980}}]),
+        decision(tool={"name":"deliver","outputs":[{"ref":"v1","format":"summary"}]}),
+    ]
+    assert "1980" in send("plan", "宽改1980试试，先看参数").json()["reply"]
+    if reason == "expire":
+        with wx.db() as con:
+            con.execute("UPDATE agent_plans SET expires=0")
+    elif reason == "clear":
+        send("reset", "清空对话记忆")
+    elif reason == "changed":
+        main.task_db.update_task(task["id"], {"params": dict(task["params"], dw=2150)})
+    else:
+        send("other", "切换到杭州张老板")
+    model.side_effect = [
+        decision(inspect=[{"kind":"recent_plans"}]),
+        decision(tool={"name":"sheet"}),
+        decision(tool={"name":"clarify", "answer":"想继续哪一版？"}),
+    ]
+    reply = send("retrieve", "接着上一版出个线稿").json()["reply"]
+    assert "1980" not in reply and "取线稿" not in reply, reply
+    setup[0].app.state.render_weixin_sheet.assert_not_called()
+    assert not render.called
+
+
+def test_workbench_resume_missing_plan_cannot_substitute_fresh_draft(preview, setup, monkeypatch):
+    send, _, _, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.side_effect = [
+        decision(inspect=[{"kind":"recent_plans"}]),
+        decision(inspect=[{"kind":"draft"}]),
+        decision(tool={"name":"sheet","ref":"v1"}),
+        decision(tool={"name":"clarify","answer":"之前试画的那版具体是哪组尺寸？"}),
+    ]
+    reply = send("no-plan", "按上次试画的那版给我出张图").json()["reply"]
+    assert "哪组尺寸" in reply, reply
+    setup[0].app.state.render_weixin_sheet.assert_not_called()
+
+
+def test_workbench_plan_sheet_rechecks_before_sending(preview, setup, monkeypatch):
+    import main
+    send, _, _, model = preview
+    task = web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.side_effect = [
+        decision(inspect=[{"kind":"draft","target":{"customer":"林虹"},"changes":{"dw":1950}}]),
+        decision(tool={"name":"deliver","outputs":[{"ref":"v1","format":"sheet"}]}),
+    ]
+    def remove(form):
+        assert form["dw"] == 1950
+        main.task_db.delete_task(task["id"])
+        return b"outdated drawing"
+    setup[0].app.state.render_weixin_sheet.side_effect = remove
+    result = send("printing", "林虹宽1950临时画一版")
+    assert result.status_code == 409 and b"outdated drawing" not in result.content
+    with wx.db() as con:
+        assert not con.execute("SELECT 1 FROM agent_plans").fetchone()
+
+
 def test_workbench_audit_and_resume_cad_only_on_same_order(preview, setup, quotes, monkeypatch):
     client, _, model, send = setup
     monkeypatch.delenv("WEIXIN_AGENT_MODE")

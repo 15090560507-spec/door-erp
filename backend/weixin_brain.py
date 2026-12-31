@@ -71,7 +71,12 @@ agent.lastTasks 是本微信上次查询条件和可选个数，和当前单独�
 agent.tools 只列 inspect 项的 kind，不是 tool.name。只读和试做每轮最多4项，输出 inspect 后停止，等系统返回真实结果。
 涉及前提时，用 audit 或其他查询核实是否满足，再决定后续，不因核对而新增任务。已有事实能支持的独立查询或试做合在同轮，只有依赖未返回的结果才分轮。
 继续之前交付的 CAD 副本时先查 recent_cad，并用其返回的 ref 接着试做。找不到所指版本就追问，不能静默换回原单。
-只取 CAD 源文件用 {"tool":{"name":"dxf"}}，可带 target、changes；普通线稿图片仍用 sheet。DXF不是DWG。
+agent.progress.planGroups 是当前单最近各组的方案数，从近到远。延续之前展示的试算、方案或临时线稿
+先查 recent_plans，group 从近到远 1 到 3，同组 position 按展示顺序。
+同一设计的不同格式归为一版。只恢复图纸参数，不复用历史单价、报价或授权。用返回的本轮 ref 继续试改或交付。
+临时方案线稿用 deliver 的 sheet，直接按该副本出图，不写回原单。不要把副本的线稿当作普通原单 sheet。
+只取 CAD 源文件用 {"tool":{"name":"dxf"}}，可带 target、changes。DXF不是DWG。
+只给一张线稿用 sheet，可带 target；要临时试改再出图时直接带 changes，无需额外查询。修改生产单仍用 revise。
 临时设计变化用 changes 对象，键为图纸参数：dw/dh门框宽高，light_w/light_h见光宽高，trim_front_in/trim_back_in
 外内套宽，lock_core_height 锁芯高度，mshd 门扇厚度，ys 颜色，zmks/fmks 正反款式等。值直接取原话，
 尺寸统一换算为整数毫米，相对调整用 {"add":有符号毫米数}。只能调整已有参数，不支持任意图元、电脑操作、脚本或新造型时如实说明。
@@ -82,7 +87,7 @@ estimate 参数 unitPrice 为数字，evidence 只摘取本轮单价及每平单
 inspect 结果只给你看，用户还没收到任何试算或文件。先分清用户要看的各项结果，和条件成立才要的附加结果。
 total 单位元；difference.yuan 是当前版总价减同单 base 版本总价。根据原话比较，不能假设较贵或较便宜的必然入选。
 要交付时一次列齐全部结果：{"tool":{"name":"deliver","outputs":[{"ref":"版本号","format":"格式名"}]}}。
-agent.availableOutputs 列出每版可选格式。每个结果单独一项：estimate 发送一份试算明细，dxf 只给一个图纸文件，
+agent.availableOutputs 列出每版可选格式。每个结果单独一项：estimate 发送一份试算明细，sheet 临时线稿，dxf 图纸文件，
 summary 只给参数。同版需要多种结果就重复 ref、分别列 format。选图的条件不改变用户要看的试算范围，反之亦然。
 从试算结果选图也用 deliver，不另开 dxf，不拆成独立 steps。不能用 chat 冒充交付，不隐式保存或改原单。
 真实报价及修改已存报价用 price/quote_edit。不能把临时方案当成原单修改，不确定要试做还是改原单时只追问差异。
@@ -322,6 +327,8 @@ def adapt_call(envelope, source, *, step=False):
         if "lookup" in result:
             raise InvalidDecision("重复的查询字段。只在 tool 外填写一次 lookup 数组。")
         result["lookup"] = tool.pop("lookup")
+    if not step and tool.keys() == {"name", "ref"} and tool["name"] in ("sheet", "dxf"):
+        tool = {"name": "deliver", "outputs": [{"ref": tool["ref"], "format": tool["name"]}]}
     allowed = {"tool", "fields", "questions", "reply", "lookup", "drawing", "orderIntent", "text"}
     if step:
         allowed.add("sameAs")
@@ -573,13 +580,22 @@ def batch_signature(steps, index):
 
 
 def propose(jobs, row, kind, payload, reply):
+    return propose_job(jobs, row["id"], json.loads(row["content"])["turn"], kind, payload, reply)
+
+
+def propose_job(jobs, draft_id, turn, kind, payload, reply):
     code = str(secrets.randbelow(900000) + 100000)
     while any(j[0] == code for j in jobs):
         code = str(secrets.randbelow(900000) + 100000)
-    jobs.append((code, row["id"], json.loads(row["content"])["turn"], kind, json.dumps(payload)))
+    jobs.append((code, draft_id, turn, kind, json.dumps(payload)))
     if kind == "单价":
         return f"门体每平方米报多少钱？回复「补单价 {code} 每平价格」，例如「补单价 {code} 1500元/平」。"
     return reply.partition("请在 5 分钟内回复")[0].strip() + f"\n回复「{COMMAND[kind]} {code}」"
+
+
+def room_for_jobs(con, generation, count):
+    pending = con.execute("SELECT count(*) FROM agent_jobs WHERE generation=?", (generation,)).fetchone()[0]
+    return pending + count <= 12
 
 
 def save_batch(con, binding, mid, jobs, reply):
@@ -589,7 +605,7 @@ def save_batch(con, binding, mid, jobs, reply):
     con.execute("UPDATE bindings SET revision=revision+1 WHERE generation=?", (generation,))
     if jobs:
         # Append independent proposals. Do not overwrite another customer's outstanding work.
-        if con.execute("SELECT count(*) FROM agent_jobs WHERE generation=?", (generation,)).fetchone()[0] + len(jobs) > 12:
+        if not room_for_jobs(con, generation, len(jobs)):
             reply, jobs = "待办较多，请先发“待办”核对。此次未新增操作。", []
         elif any(con.execute("SELECT 1 FROM agent_jobs WHERE generation=? AND code=?", (generation, j[0])).fetchone()
                  for j in jobs):

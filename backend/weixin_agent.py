@@ -99,7 +99,7 @@ class Reference(BaseModel):
 class Output(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     ref: str = Field(pattern=r"^v[1-9]\d?$")
-    format: Literal["dxf", "estimate", "summary"]
+    format: Literal["dxf", "estimate", "summary", "sheet"]
 
 
 class Tool(BaseModel):
@@ -540,16 +540,17 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
         return Plan(reply=UNCLEAR)
     if tool.evidence and (name != "price" or tool.unitPrice is None):
         return Plan(reply=UNCLEAR)
-    if tool.outputs or (tool.changes and name != "dxf") or name == "deliver":
+    trial_sheet = planned and name == "sheet" and bool(tool.changes)
+    if tool.outputs or (tool.changes and name != "dxf" and not trial_sheet) or name == "deliver":
         return Plan(reply=UNCLEAR)
-    if name == "dxf":
+    if name == "dxf" or trial_sheet:
         if (tool.model_dump(exclude_defaults=True).keys() - {"name", "target", "changes"}
                 or any(result.get(k) for k in ("fields", "questions", "drawing", "lookup", "orderIntent"))):
             return Plan(reply=UNCLEAR)
         single = {"tool": {"name": "open", "target": target.model_dump()}, "fields": [], "questions": []}
         resolved = plan(con, uid, generation, text, single, labels, unresolved=unresolved,
                         planned=planned, subject=subject)
-        return Plan(resolved.row, drawing="dxf") if resolved.row else resolved
+        return Plan(resolved.row, drawing="plan_sheet" if trial_sheet else "dxf") if resolved.row else resolved
     if tool.prepare and name != "review":
         return Plan(reply=UNCLEAR)
     if name == "review":
