@@ -44,6 +44,10 @@ agent.awaiting 是正在等的回答，unitPrice 是门体每平方单价。可�
 agent.progress 是当前订单此版本的实时进度。returned 按最近返回的结果排序：sheet 线稿、dxf 图纸文件、render 效果图、
 quote 报价图片、estimate 方案试算、summary 参数。它不代表当前已批准任何操作。numbered 是各自独立的待办。
 先结合上次追问、用户现在的目标和进度，判断是在补充、纠正、换任务还是换人；省略主语不等于没有需求。
+区分用户提及的背景、明确排除的事和实际要做的事，不要因提到多个业务就当成多项请求。
+仅一件事且背景易混淆时，price、quote_image、quote_info、sheet、render、edit、view 可在 tool 内用 instruction
+逐字引用要执行的完整连续分句，以原文标点分隔，包含约束、否定和本次全部参数，不可截取部分词句或丢弃另一项需求。
+多件事要用完整 steps；原单变更、报价编辑不可截取。客户在完整原文中核对。只有讨论就用 chat，不要提议操作。
 如需另一单的进度可 inspect progress 加 target；根据进度再查必要的订单字段、报价行或图纸版本。不能套用别单的细节。
 历史结果和待办仅供判断所指，不是授权或新金额。用户改变主意时以新要求为准；有多个可能对象只问区分它们的关键信息。
 agent.unfinished 是本微信近7天未完成报价的数量和本单进度。询问有哪些未完成报价用 unfinished。
@@ -108,6 +112,9 @@ target 必须是对象，不是客户名字符串。参数与 name 同层，不�
 - render 生成新效果或试搭素材，可同时给 layout 和 appearance。layout 默认 inherit 沿用版式，preview 单图，
   front/back/both 是正/反/双面效果图订单。appearance 为临时外观键值对象，键见 agent.appearanceKeys，色号、款式、
   型号等值逐字来自本轮。自由设计要求随原话传递，不编造属性。render.mode 是待确认方案，可接着调整，不代表已出图。
+  agent.uploads 是本条新附的图片张数，不能臆测图片内容。结合配文与正在等待的任务，判断这些图片
+  是录单资料（intake，转交识图），还是本次出图素材。可先 inspect 核对订单或素材。用途不确定用 clarify 只问用途。
+  不要把附图当作操作授权。
   按用户上传的参考图出图用 effect/front/back，附 referenceParts（按序填自动匹配、门扇、门框、门套、圆盘、
   花枝、线条、拉手、玻璃、纹理、色板），或另发色板用 colorSample:true。只有调整待确认方案明度才用 darken/lighten。
 - price 准备正式报价待确认，临时比较多个试算用 inspect 的 estimate。unitPrice 是本轮明确的每平单价数字，未知就省略。
@@ -136,6 +143,8 @@ target 必须是对象，不是客户名字符串。参数与 name 同层，不�
 报价单价只用本轮明确的统一门体每平金额 unitPrice，没给则省略，不自行套用历史价格。仅核对不传 prepare。
 多件独立事务返回 {"steps":[{"text":"原话片段","tool":{"name":"操作名"}}]}，2至12段按原序完整覆盖本轮，不改写，
 不同客户各自明确 target。只用 tasks/open/lookup/price/quote_items/quote_edit/quote_info/sheet/dxf/render/edit。不得丢弃否定条件。
+后一步明确沿用本组前一步的订单时，在该步 text 同层写 sameAs:前一步序号（从1起），不再填 target。
+可跨过中间别的步骤引用。只沿用订单，不继承金额、修改内容、图纸副本或任何授权。指代不明先追问。
 每步的 text 和 tool 同层，target 在该步的 tool 内。示例：
 {"steps":[{"text":"甲厂出线稿","tool":{"name":"sheet","target":{"customer":"甲厂"}}},{"text":"乙厂核对","tool":{"name":"open","target":{"customer":"乙厂"}}}]}
 """
@@ -274,7 +283,7 @@ def multiline_chat(value, source):
     raise InvalidDecision("对话 JSON 含未转义控制字符。业务参数必须严格使用 JSON，咨询可用文字段落数组。")
 
 
-def adapt_call(envelope, source):
+def adapt_call(envelope, source, *, step=False):
     """Unwrap equivalent JSON layouts. Never infer an action, ignore a conflict or accept a patch."""
     if not isinstance(envelope, dict) or "tool" not in envelope:
         return envelope
@@ -313,7 +322,10 @@ def adapt_call(envelope, source):
         if "lookup" in result:
             raise InvalidDecision("重复的查询字段。只在 tool 外填写一次 lookup 数组。")
         result["lookup"] = tool.pop("lookup")
-    if result.keys() - {"tool", "fields", "questions", "reply", "lookup", "drawing", "orderIntent", "text"}:
+    allowed = {"tool", "fields", "questions", "reply", "lookup", "drawing", "orderIntent", "text"}
+    if step:
+        allowed.add("sameAs")
+    if result.keys() - allowed:
         raise InvalidDecision("工具外有未知字段。客户应在 tool.target.customer 内，其他工具参数与 name 同层。")
     lines = tool.get("answer")
     if tool.get("name") == "chat" and isinstance(lines, list):
@@ -375,6 +387,7 @@ class Step(BaseModel):
     text: str = Field(min_length=1, max_length=2500)
     tool: agent.Tool
     lookup: list[str] = Field(default_factory=list, max_length=12)
+    sameAs: int | None = Field(default=None, ge=1, le=11)
 
 
 def stale(con, binding):
@@ -404,15 +417,26 @@ def source_fragment(tail, fragment):
 
 def parts(text, raw):
     if isinstance(raw, list):
-        raw = [adapt_call(item, text) for item in raw]
+        raw = [adapt_call(item, text, step=True) for item in raw]
     steps = TypeAdapter(list[Step]).validate_python(raw)
     if not 2 <= len(steps) <= 12:
         raise ValueError
     tail = text.strip()
-    for step in steps:
+    for index, step in enumerate(steps):
         fragment = source_fragment(tail, step.text.strip())
         step.text = fragment
         tool = step.tool
+        if step.sameAs is not None:
+            if (step.sameAs > index or steps[step.sameAs - 1].tool.name == "tasks"
+                    or tool.name == "tasks" or tool.target != agent.Reference()):
+                raise InvalidDecision("sameAs 只能指向之前已定位到单张订单的步骤，不可与 target 共用。")
+        elif tool.target.customer and tool.target.customer not in fragment:
+            # Repeating an earlier explicit reference is equivalent to sharing its
+            # resolved subject. Never infer a link from mere adjacency.
+            earlier = [i for i, prior in enumerate(steps[:index], 1) if prior.tool.target == tool.target]
+            if len(earlier) == 1:
+                step.sameAs = earlier[0]
+                tool.target = agent.Reference()
         if (tool.name not in {"tasks", "open", "lookup", "price", "quote_items", "quote_edit", "quote_info",
                               "sheet", "dxf", "edit", *agent.RENDER_TOOLS} or tool.colorSample or tool.referenceParts
                 or not fragment or tool.target.customer not in fragment
@@ -489,14 +513,27 @@ def pending_action(con, binding, body):
     return None, None, ""
 
 
+def rendering_call(tool, raw, render=None):
+    """Keep the source brief when a model chooses a layout directly, in both single and batch plans."""
+    if (tool.name in agent.RENDER_TOOLS and tool.name != "render" and not tool.colorSample
+            and not tool.referenceParts and not (render or {}).get("attached") and not (render or {}).get("hasSwatch")):
+        return {**raw, "name": "render", "layout": "preview" if tool.name == "effect" else tool.name}
+    return raw
+
+
 def prepare_plans(con, binding, steps):
     plans = []
     for step in steps:
+        subject = plans[step.sameAs - 1][1].row if step.sameAs else None
+        if step.sameAs and subject is None:
+            return [], "引用的步骤未定位到单张订单，整组未执行。"
         if step.tool.name in {*agent.RENDER_TOOLS, "sheet"} and isinstance(weixin_quote.intent(step.text), float):
             return [], "出图要求中混有单价，请核对各自的客户。这组请求尚未执行。"
-        request = {"fields": [], "questions": [], "tool": step.tool.model_dump(exclude_unset=True), "lookup": step.lookup}
+        call = rendering_call(step.tool, step.tool.model_dump(exclude_unset=True))
+        request = {"fields": [], "questions": [], "tool": call, "lookup": step.lookup}
         try:
-            plan = agent.plan(con, binding["uid"], binding["generation"], step.text, request, FIELDS, planned=True)
+            plan = agent.plan(con, binding["uid"], binding["generation"], step.text, request, FIELDS,
+                              planned=True, subject=subject)
         except workspace.QueryError as exc:
             return [], str(exc) + "这组请求尚未执行。"
         if isinstance(plan.quote, weixin_quote.Revision):
@@ -504,7 +541,7 @@ def prepare_plans(con, binding, steps):
         if not plan.row and not (step.tool.name == "tasks" and plan.report):
             return [], plan.reply + "\n这组请求尚未执行。"
         plans.append((step, plan))
-    actions = [(s, p) for s, p in plans if p.row]
+    actions = [(s, p) for s, p in plans if p.row and s.sameAs is None]
     if len({p.row["id"] for _, p in actions}) > 1 and not all(
             s.tool.target.customer.strip() or s.tool.target.pick for s, _ in actions):
         return [], "涉及不同客户，请把每件事对应的客户说清楚。这组请求尚未执行。"
@@ -650,11 +687,7 @@ def normalize_decision(text, result, render, access):
     if ((render or {}).get("followingImage") and tool.name == "effect" and tool.target == agent.Reference()
             and not tool.appearance and not tool.referenceParts and not tool.colorSample):
         raise InvalidDecision("当前已有交付图。请区分基于原图局部修改 edit、按方案重做 render 或仅讨论 chat。")
-    if (tool.name in agent.RENDER_TOOLS and tool.name != "render" and not tool.colorSample and not tool.referenceParts
-            and not (render or {}).get("attached") and not (render or {}).get("hasSwatch")):
-        # Preserve the complete creative brief even for older models choosing an output layout directly.
-        result["tool"] = {**result["tool"], "name": "render",
-                          "layout": "preview" if tool.name == "effect" else tool.name}
+    result["tool"] = rendering_call(tool, result["tool"], render)
     return result
 
 
@@ -758,6 +791,9 @@ async def decide(db, binding, body, turns, ask, *, has_quote=False, render=None,
             context = model_context(turns, observations, access, has_quote, index, awaiting)
             session.describe_tools(context)
             context["quoted"] = body.quoted
+            uploads = len(getattr(body, "images", ()))
+            if uploads and not entry:
+                context["uploads"] = uploads
             if progress:
                 context["progress"] = progress
             if last_tasks:
@@ -768,6 +804,15 @@ async def decide(db, binding, body, turns, ask, *, has_quote=False, render=None,
                 context["phase"] = "intake"
             result = await ask_model(ask, context, deadline, index)
             stage = "tools"
+            if uploads and not entry and "inspect" not in result:
+                call = result.get("tool")
+                if (not isinstance(call, dict) or not isinstance(call.get("name"), str) or call["name"] not in {
+                        "intake", "clarify", "front", "back", "effect", "render"}
+                        or any(k in result for k in ("outputs", "steps"))):
+                    raise InvalidDecision("本轮附有图片，不能忽略图片或执行其他操作。按用途选 intake、出图或 clarify。")
+                parts_requested = call.get("referenceParts")
+                if parts_requested and (not isinstance(parts_requested, list) or len(parts_requested) != uploads):
+                    raise InvalidDecision("本次图片数量与部件数量不一致，按图片顺序每张只指定一个部件，或追问。")
             if rejected_quote and not (isinstance(result.get("tool"), dict)
                                        and result["tool"].get("name") in {"quote_edit", "clarify"}):
                 return rejected_quote

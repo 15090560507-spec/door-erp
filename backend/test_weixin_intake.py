@@ -1017,6 +1017,222 @@ def test_semantic_sheet_and_visual_edit_survive_an_unrelated_lookup(preview, set
     assert setup[0].app.state.render_weixin_sheet.call_count == 1
 
 
+@pytest.mark.parametrize("repeat", [False, True])
+def test_brain_linked_steps_follow_the_referenced_customer(preview, setup, quotes, monkeypatch, repeat):
+    send, render, side, model = preview
+    web_drawing(setup)
+    web_drawing(setup, "钱国军", 2200)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    target = {"customer": "林虹"}
+    steps = [
+        {"text": "林虹那边每平1360报价", "tool": {"name": "price", "unitPrice": 1360, "target": target}},
+        {"text": "钱国军给张线稿", "tool": {"name": "sheet", "target": {"customer": "钱国军"}}},
+        {"text": "再给前面那家试个浅灰的正面", "tool": {"name": "render", "layout": "front",
+                                                       "appearance": {"ys": "浅灰"}}},
+    ]
+    if repeat:
+        steps[2]["tool"]["target"] = target
+    else:
+        steps[2]["sameAs"] = 1
+        steps[2]["tool"] = {"name": "front"}
+    model.return_value = decision(steps=steps)
+    reply = send("linked", "，".join(step["text"] for step in steps)).json()["reply"]
+    assert "1360" in reply and "浅灰" in reply, reply
+    assert not render.called and not quotes.get_all()
+    price, sheet, art = re.findall(r"「([^」]+ \d{6})」", reply)
+    assert send("linked-sheet", sheet).content == b"jpg"
+    assert setup[0].app.state.render_weixin_sheet.call_args.args[0]["dhdw"] == "钱国军"
+    assert send("linked-art", art).content == b"composite"
+    assert side.call_args.args[0]["dhdw"] == "台州林虹"
+    assert steps[2]["text"] in render.call_args.args[0].prompt
+    assert "钱国军" not in render.call_args.args[0].prompt
+    assert not quotes.get_all()
+    assert send("linked-price", price).headers["x-door-quote"] == "1"
+    assert quotes.get_by_id(1)["customerName"] == "台州林虹"
+
+
+@pytest.mark.parametrize("origin,link,tool", [
+    ("tasks", 1, {"name": "sheet"}), ("open", 1, {"name": "tasks"}),
+    ("open", 1, {"name": "sheet", "target": {"customer": "乙厂"}}),
+    ("open", 2, {"name": "sheet"}), ("open", 3, {"name": "sheet"}),
+    ("open", True, {"name": "sheet"}),
+])
+def test_brain_linked_steps_reject_invalid_references(origin, link, tool):
+    with pytest.raises((door_intake.InvalidDecision, ValueError)):
+        wx.brain.parts("核对一下，乙厂出图", [
+            {"text": "核对一下", "tool": {"name": origin}},
+            {"text": "乙厂出图", "tool": tool, "sameAs": link},
+        ])
+
+
+def test_brain_linked_steps_conflicting_names_block_whole_plan(preview, setup, quotes, monkeypatch):
+    send, render, side, model = preview
+    web_drawing(setup)
+    web_drawing(setup, "钱国军", 2200)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.return_value = decision(steps=[
+        {"text": "林虹每平1360报价", "tool": {"name": "price", "unitPrice": 1360, "target": {"customer": "林虹"}}},
+        {"text": "钱国军给张线稿", "tool": {"name": "sheet"}, "sameAs": 1},
+    ])
+    reply = send("wrong-link", "林虹每平1360报价，钱国军给张线稿").json()["reply"]
+    assert "未执行" in reply, reply
+    with wx.db() as con:
+        assert not con.execute("SELECT 1 FROM agent_jobs").fetchone()
+    assert not render.called and not side.called and not quotes.get_all()
+
+
+def test_brain_focus_keeps_background_out_of_preview_and_edit(preview, quotes, monkeypatch):
+    send, render, _, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.return_value = decision(tool={"name": "lookup"}, lookup=["dh"])
+    reply = send("only-read", "效果图和报价单上写的高度是多少").json()["reply"]
+    assert "2400" in reply, reply
+    tool_reply(model, "render", layout="front", appearance={"ys": "浅灰"}, instruction="正面想看浅灰的")
+    reply = send("only-render", "报价单先不动，正面想看浅灰的").json()["reply"]
+    assert "确认" in reply and "浅灰" in reply and not render.called, reply
+    assert send("accept-render", "确认").content == b"composite"
+    prompt = render.call_args.args[0].prompt
+    assert "正面想看浅灰的" in prompt and "报价单先不动" not in prompt
+    tool_reply(model, "edit", instruction="把高光再收一点")
+    reply = send("only-edit", "不要改报价单，把高光再收一点").json()["reply"]
+    assert "把高光再收一点" in reply and "不要改报价单" not in reply and "确认" in reply, reply
+    assert render.call_count == 1 and not quotes.get_all()
+
+
+def test_brain_focus_price_respects_full_customer_and_no_image_work(preview, setup, quotes, monkeypatch):
+    send, render, side, model = preview
+    web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "price", target={"customer": "林虹"}, instruction="这樘按每平1520先算一下", unitPrice=1520)
+    reply = send("only-price", "林虹的效果图不要改，这樘按每平1520先算一下").json()["reply"]
+    assert "台州林虹" in reply and "1520" in reply and "确认报价" in reply, reply
+    assert not quotes.get_all() and not render.called and not side.called
+
+
+@pytest.mark.parametrize("name,text,part", [
+    ("render", "不要生成效果图", "生成效果图"), ("price", "1,500元/平", "500元/平"),
+    ("price", "单价1， 500元/平", "单价1"), ("edit", "再浅些", "再深些"),
+    ("revise", "先讨论，宽改成1800", "宽改成1800"), ("quote_edit", "先讨论，去掉第一项", "去掉第一项"),
+])
+def test_brain_focus_rejects_cropped_or_rewritten_requests(name, text, part):
+    with pytest.raises(wx.workspace.QueryError):
+        wx.weixin_agent.instruction_text(wx.weixin_agent.Tool(name=name, instruction=part), text, True)
+
+
+def test_brain_focus_staged_reference_does_not_need_a_trigger_word(preview, monkeypatch):
+    send, render, _, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    send("stage", "", images=[sample_image(), sample_image()])
+    tool_reply(model, "effect", referenceParts=["门框", "门扇"])
+    reply = send("parts", "前者取门框，后者用在门扇").json()["reply"]
+    assert "1.门框" in reply and "2.门扇" in reply and "确认" in reply, reply
+    assert not render.called
+
+
+def test_brain_caption_routes_by_intent_and_uses_only_new_files(preview, setup, monkeypatch):
+    send, render, side, model = preview
+    web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    send("older", "", images=[sample_image()])
+    model.reset_mock()
+    target = {"customer": "林虹"}
+    model.side_effect = [
+        decision(inspect=[{"kind": "order", "keys": ["dh"], "target": target}]),
+        decision(tool={"name": "front", "target": target, "referenceParts": ["门框", "玻璃"]}),
+    ]
+    reply = send("caption", "给林虹，第一张用在四周，后一张放中间",
+                 images=[sample_image(), sample_image()]).json()["reply"]
+    assert "台州林虹" in reply and "1.门框" in reply and "2.玻璃" in reply and "确认" in reply, reply
+    assert dialogue_context(model)["agent"]["uploads"] == 2
+    assert dialogue_context(model)["agent"]["observations"][0]["values"] == {"dh": "2980"}
+    payload = str([call.kwargs["json"] for call in model.await_args_list])
+    assert "base64" not in payload and "杭州张老板" not in payload
+    assert not render.called
+    assert send("accept-caption", "确认").content == b"composite"
+    assert side.call_args.args[0]["dhdw"] == "台州林虹"
+    assert len(render.call_args.args[0].all_references) == 2
+
+
+def test_brain_caption_stages_unclear_upload_then_accepts_new_purpose(preview, monkeypatch):
+    send, render, _, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "clarify", answer="这张想取哪个部分？")
+    reply = send("caption", "这个也看看", images=[sample_image()]).json()["reply"]
+    assert "这张想取哪个部分" in reply, reply
+    tool_reply(model, "front", referenceParts=["纹理"])
+    reply = send("use", "我中意的是表面那种肌理").json()["reply"]
+    assert "1.纹理" in reply and "确认" in reply and not render.called, reply
+    assert "base64" not in str(model.call_args.kwargs["json"])
+
+
+def test_brain_caption_can_identify_shared_order_without_current_draft(preview, setup, monkeypatch):
+    send, render, _, model = preview
+    web_drawing(setup)
+    send("clear-active", "新单")
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "front", target={"customer":"林虹"}, referenceParts=["门框"])
+    reply = send("first-caption", "林虹的四周想做成这样", images=[sample_image()]).json()["reply"]
+    assert "台州林虹" in reply and "1.门框" in reply and "确认" in reply, reply
+    assert "base64" not in str(model.call_args.kwargs["json"]) and not render.called
+
+
+def test_brain_focus_interprets_tone_against_pending_preview(preview, monkeypatch):
+    send, render, _, model = preview
+    assert "确认" in send("initial-offer", "生成正面效果图订单").json()["reply"]
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "darken")
+    reply = send("tone-next", "整体压一档").json()["reply"]
+    assert "颜色深一点" in reply and "确认" in reply and not render.called, reply
+
+
+def test_brain_caption_does_not_drop_an_image_or_invent_approval(preview, quotes, monkeypatch):
+    send, render, _, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    model.side_effect = [decision(tool={"name":"effect", "referenceParts":["门框"]}),
+                         decision(tool={"name":"price", "unitPrice":1800})]
+    reply = send("bad-caption", "这两个都给我用上", images=[sample_image(), sample_image()]).json()["reply"]
+    assert "未执行" in reply and "确认报价" not in reply, reply
+    assert not render.called and not quotes.get_all()
+    assert model.await_count == 2
+
+
+def test_brain_caption_only_intake_extractor_receives_the_upload(preview, setup, monkeypatch):
+    send, render, _, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    model.side_effect = [
+        decision(tool={"name":"intake"}),
+        decision(orderIntent="new", fields={"dhdw":{"value":"温州刘工","quote":"温州刘工"},
+                                            "dw":{"value":1890,"quote":"宽1890"}}),
+    ]
+    reply = send("photo-order", "温州刘工那份开出来，宽1890，其他看附件", images=[sample_image()]).json()["reply"]
+    assert "已另开" in reply and "温州刘工" in reply, reply
+    planner, extractor = [str(call.kwargs["json"]) for call in model.await_args_list]
+    assert "base64" not in planner and "base64" in extractor and not render.called
+
+
+def test_brain_focus_negative_question_is_not_cancellation(preview, quotes, monkeypatch):
+    send, render, _, model = preview
+    assert "确认报价" in send("pending-quote", "单价1500").json()["reply"]
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.reset_mock()
+    tool_reply(model, "chat", answer="可以先保留试算，等客户确定再决定。")
+    assert "保留试算" in send("consult", "暂不报价呢？").json()["reply"]
+    with wx.db() as con:
+        assert con.execute("SELECT 1 FROM quote_offers WHERE quote_id IS NULL").fetchone()
+    assert "取消" in send("cancel-proposal", "取消报价").json()["reply"]
+    model.assert_awaited_once()
+    assert not quotes.get_all() and not render.called
+
+
+@pytest.mark.parametrize("text,part,price", [
+    ("改成1,500/平", "500/平", 500), ("每平1，500", "每平1", 1), ("- 1200元/平", "1200元/平", 1200),
+])
+def test_brain_focus_evidence_cannot_crop_amount(text, part, price):
+    assert not pricing.trial_rate(text, part, price)
+
+
 def test_brain_turn_memory_is_bounded_private_and_clearable(preview, setup, monkeypatch):
     send, render, _, model = preview
     monkeypatch.delenv("WEIXIN_AGENT_MODE")

@@ -536,16 +536,23 @@ def composite_request(compact, draft):
     return {None: "front", "正面": "front", "背面": "back", "反面": "back"}.get(side, "both")
 
 
-def drawing_request(text, draft=None):
-    # Match the whole utterance: never plot the old draft when a message also
-    # contains corrections, e.g. “门宽改成1850，再生成线稿”.
-    compact = compact_request(text)
+def drawing_control(text):
     # Only explicit approval can spend money. Never infer it from a question,
     # a generic yes, quoted content, or an AI extraction result.
     if text.strip("。！! ") in {"确认生成效果图", "确认渲染"}:
         return "confirm"
-    if compact in {"取消", "取消生成", "取消生成效果图", "先不生成", "不用生成效果图"}:
+    if compact_request(text) in {"取消", "取消生成", "取消生成效果图", "先不生成", "不用生成效果图"}:
         return "cancel"
+    return None
+
+
+def drawing_request(text, draft=None):
+    # Match the whole utterance: never plot the old draft when a message also
+    # contains corrections, e.g. “门宽改成1850，再生成线稿”.
+    command = drawing_control(text)
+    if command:
+        return command
+    compact = compact_request(text)
     if compact in {"查看效果图", "查看效果图订单", "查看渲染进度", "效果图好了吗", "取效果图", "再发一次效果图",
                     "生成了没有", "生成了吗", "生成好了吗", "出图了吗", "图好了吗", "效果图生成了吗", "渲染好了吗"}:
         return "view"
@@ -845,7 +852,7 @@ async def batch_request(binding, body, steps, app, *, rate_job=None, chosen=None
                 reply = brain.propose(jobs, row, "线稿", None, "可按这份图纸生成线稿。")
             else:
                 effect = await weixin_effect.prepare(plan.drawing, state, report.form, app,
-                                                     edit=step.text if plan.drawing == "edit" else "",
+                                                     edit=plan.brief if plan.drawing == "edit" else "",
                                                      variant=plan.variant)
                 reply = (brain.propose(jobs, row, "出图", effect.offer, effect.reply) if effect.offer else
                          "已有可用结果，请切换到这单查看效果图。" if effect.image else effect.reply)
@@ -958,18 +965,18 @@ async def receive(body: Message, request: Request):
             direct = re.fullmatch(r"(?:问问?|咨询)?\s*AI\s*[:：]\s*(.*)", body.text, re.I | re.S)
             if direct and (body.images or not direct[1]):
                 return {"reply": "只读咨询只接收本条文字。请在“AI：”后写下问题，不附带图片。"}
-            # Identity, explicit confirmations, stable navigation and pending uploads stay local.
+            # Identity, explicit confirmations, stable navigation and uncaptioned uploads stay local.
             # Everything else goes to the model before any keyword-based business dispatch.
-            control = (menu or direct or job or resume or body.images or not body.text
+            control = (menu or direct or job or resume or not body.text
                        or body.text.strip("。！! ") in {"新单", "查看草稿", "最近订单", "查看参考图", "参考图进度", "按图录入",
                                                      "确认", "取消", "不用了", "先不生成", "查看报价单", "查看效果图"}
                        or re.match(r"^(?:新单|开新单|另开一单|新订单)[\s:：,，、]|^(?:切换到|ERP\s*#|#|同步到\s*ERP)", body.text, re.I)
                        or re.fullmatch(r"(?:最近订单|最近草稿|ERP绘图任务|ERP任务|绘图任务)(?:第?\d{1,4}页?)?",
                                        compact_request(body.text), re.I)
                        or re.match(r"^(?:参考图|(?:造型)?要求)\s*[:：]", body.text)
-                       or drawing_request(body.text) in {"confirm", "cancel"}
-                       or weixin_quote.intent(body.text, True) in {"confirm", "cancel"} and len(body.text) <= 7)
-            if brain.enabled() and active and not control:
+                       or drawing_control(body.text)
+                       or len(body.text) <= 7 and weixin_quote.quote_control(body.text, True))
+            if brain.enabled() and active and not control and not body.images:
                 control = weixin_quote.follow_up(con, active["id"], order_state(con, active)[2], body.text)
             agent_turn = brain.enabled() and not control and supplied_rate is None
             mixed = not agent_turn and not direct and not body.images and not job and weixin_agent.paired_request(body.text)
@@ -1125,7 +1132,7 @@ async def receive(body: Message, request: Request):
         if same_order and pending and pending["image"] and not body.images and compact_request(body.text) == "按图录入":
             body.images = ["data:image/jpeg;base64," + base64.b64encode(pending["image"]).decode("ascii")]
             body.text = ""
-        drawing = sample_mode or drawing_request(body.text, draft)
+        drawing = None if model_first else sample_mode or drawing_request(body.text, draft)
         if (not model_first and not design and not navigation_reply and same_order and not sample_mode and drawing in {"front","back","effect"}
                 and (body.images or (not state and pending and pending["image"]))):
             design, drawing, navigation_reply = await run_in_threadpool(
@@ -1133,7 +1140,7 @@ async def receive(body: Message, request: Request):
                 weixin_design.Design(["自动匹配"] * (len(body.images) or 1), drawing), pending["image"] if pending else None)
             design_action = drawing
         edit = re.fullmatch(r"(?:请)?(?:修改|调整|修改一下|改)(正反面|正面|反面|背面)?(?:效果图|渲染图|图)[\s:：，,]+(.+)", body.text, re.S)
-        if edit and not sample_mode:
+        if not model_first and edit and not sample_mode:
             drawing = "edit"
         if state and not body.images and body.text.strip("。！! ") == "确认":
             drawing = "confirm" if state["offer"] else "view"
@@ -1141,7 +1148,7 @@ async def receive(body: Message, request: Request):
         edit_text = body.text
         if design:
             drawing = design_action
-        elif same_order and not body.images:
+        elif not model_first and same_order and not body.images:
             retry = drawing == "effect" and re.search("重新|再生成|再出", body.text)
             if pending and drawing in {"front", "back", "both", "effect"}:
                 drawing = sample_mode = pending["mode"] if retry else drawing
@@ -1202,13 +1209,13 @@ async def receive(body: Message, request: Request):
             quote_context = None
             if previous_quote and not inline and not body.images and not agent_turn:
                 quote_context = await run_in_threadpool(weixin_quote.context, previous_quote)
-            caption = bool(same_order and body.images and re.search(
+            caption = bool(not agent_turn and same_order and body.images and re.search(
                 r"参考|照着|照这|就按|仿照|造型|风格|样子|渲染|效果图|出图|款式", body.text)
                 and not re.search(r"录入|新单|订单资料|尺寸|门宽|门高|报价", body.text))
             if caption:
                 render = {"mode": last_mode, "attached": len(body.images)}
             if agent_turn:
-                if design_row:
+                if design_row and not body.images:
                     staged = weixin_design.Design(**json.loads(design_row["payload"]))
                     render = {**(render or {}), "attached": len(staged.images), "parts": staged.parts}
                 current_name = str(weixin_agent.fields(current).get("dhdw") or "") if current else ""
@@ -1227,7 +1234,10 @@ async def receive(body: Message, request: Request):
                 elif (previous_quote and context_draft is draft and history and history[0]["current"]
                         and history[0]["action"] in {"price","quote_edit","quote_info","quote_image","quote_items"}):
                     quote_context = await run_in_threadpool(weixin_quote.context, previous_quote)
-                if render and offer:
+                if body.images:
+                    # New uploads belong to this turn; never mix them with a previous customer's staged files.
+                    render = {"uploads": len(body.images), "attached": len(body.images)}
+                elif render and offer:
                     if offer.count(":") >= 2:
                         render["pendingEdit"] = brain.snippet(offer.split(":", 2)[2])
                     proposal = weixin_effect.offer_variant(offer)
@@ -1283,14 +1293,22 @@ async def receive(body: Message, request: Request):
                     or result["tool"].get("name") not in {"quote_edit", "edit"}):
                 result = {"fields": [], "questions": [], "tool": {"name": "quote_edit"}}
             # Let the model decide intent, but require fresh customer evidence and order details.
-            if caption and (not isinstance(result.get("tool"), dict) or result["tool"].get("name") not in {"effect", "front", "back"}):
+            if (agent_turn and body.images and current and context_draft is draft and result.get("_plan")
+                    and result["_plan"].chat and result["tool"]["name"] == "clarify"):
                 design, drawing, navigation_reply = await run_in_threadpool(weixin_design.stage, body.images)
-            elif "tool" in result and not inline and (not body.images or caption):
+                if design:
+                    tool_action = "references"
+                    navigation_reply = weixin_orders.label(current) + "\n" + result["_plan"].reply
+            elif caption and (not isinstance(result.get("tool"), dict) or result["tool"].get("name") not in {"effect", "front", "back"}):
+                design, drawing, navigation_reply = await run_in_threadpool(weixin_design.stage, body.images)
+            elif "tool" in result and not inline and (not body.images or caption or agent_turn):
                 with db() as con:
                     brain.stale(con, binding)
                     plan = result.get("_plan") or weixin_agent.plan(
                         con, uid, generation, body.text, result, FIELDS, unresolved=bool(unresolved), render=render)
                     variant = plan.variant
+                    if plan.brief:
+                        edit_text = plan.brief
                     chat = plan.chat
                     if plan.render_row:
                         other_draft, other_state, _ = order_state(con, plan.render_row)
@@ -1312,15 +1330,16 @@ async def receive(body: Message, request: Request):
                         with db() as con:
                             return brain.save_batch(con, binding, body.mid, [], f"{exc}\n未生成 CAD，原单未改。")
                     return await run_in_threadpool(deliver_versions, binding, body, [(version, "dxf")])
-                if caption and plan.row and plan.drawing and not sample_mode:
-                    plan = plan._replace(design=weixin_design.Design(["自动匹配"] * len(body.images), plan.drawing, body.text[:500]))
+                if body.images and plan.row and plan.drawing and not sample_mode and not plan.design:
+                    brief = plan.brief or (variant or {}).get("brief") or body.text
+                    plan = plan._replace(design=weixin_design.Design(["自动匹配"] * len(body.images), plan.drawing, brief[:500]))
                 if (agent_turn and plan.row and current["active"] and plan.drawing in {"effect", "front", "back"}
                         and not sample_mode and not plan.design and not variant):
                     if design_row:
                         design, drawing, navigation_reply = await run_in_threadpool(
-                            weixin_design.collect, body.text, [], design_row["payload"], plan.drawing, offer)
+                            weixin_design.collect, plan.brief or body.text, [], design_row["payload"], plan.drawing, offer)
                     elif pending and pending["image"] and not offer:
-                        plan = plan._replace(design=weixin_design.Design(["自动匹配"], plan.drawing, body.text[:500]))
+                        plan = plan._replace(design=weixin_design.Design(["自动匹配"], plan.drawing, (plan.brief or body.text)[:500]))
                 if plan.design:
                     design, drawing, navigation_reply = await run_in_threadpool(
                         weixin_design.collect, body.text, body.images, design_row["payload"] if design_row and current["active"] else None,

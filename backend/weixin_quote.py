@@ -84,7 +84,7 @@ def follow_up(con, draft_id, previous, text):
                            (draft_id, previous["request_key"], int(time.time()))).fetchone()
     if not question:
         return None
-    decision = intent(text, pending=True)
+    decision = quote_control(text, pending=True)
     if decision == "confirm":
         return "还未核对要修改的行号。\n" + question["reply"]
     if decision == "cancel":
@@ -167,7 +167,16 @@ def same_preview(previous, rate):
 def trial_rate(text, evidence, price):
     """The supplied fragment may disambiguate a price, never crop a number or use a bare dimension."""
     numbers = r"[\d.零〇一二两三四五六七八九十百千万点]"
-    if not evidence.strip() or not re.search(r"(?<!" + numbers + ")" + re.escape(evidence) + "(?!" + numbers + ")", text):
+    if not evidence.strip():
+        return False
+    for match in re.finditer(r"(?<!" + numbers + ")" + re.escape(evidence) + "(?!" + numbers + ")", text):
+        before = unicodedata.normalize("NFKC", text[:match.start()]).rstrip()
+        if re.search(r"[-+−负]$", before) or (evidence.lstrip()[0].isdigit() and re.search(r"\d\s*[,.]$", before)):
+            continue
+        if evidence.rstrip()[-1].isdigit() and re.match(r"\s*[,.，．]\s*\d", text[match.end():]):
+            continue
+        break
+    else:
         return False
     unit = re.search(UNIT, unicodedata.normalize("NFKC", evidence).lower())
     return bool(unit and (intent(evidence) == price or rate_answer(evidence) == price))
@@ -181,13 +190,22 @@ def direct_price(text):
         rf"(?:改成|换成|改为|按|是|为|:)?[¥￥]?{NUMBER}元?(?:(?:/|一|每)?{UNIT})?(?:帮我算一下)?", value))
 
 
-def intent(text, pending=False):
-    """Price inputs must come from this message, never a dimension, prior chat or model guess."""
+def quote_control(text, pending=False):
+    """Only standalone controls can bypass the planner or consume a pending question."""
     value = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text).lower()).strip("。!,.")
     if value in {"确认报价", "确认保存报价", "确认生成报价单"} or (pending and value == "确认"):
         return "confirm"
     if value in {"取消报价", "取消报价单"} or (pending and value in {"取消", "不用了", "先不生成"}):
         return "cancel"
+    return None
+
+
+def intent(text, pending=False):
+    """Price inputs must come from this message, never a dimension, prior chat or model guess."""
+    command = quote_control(text, pending)
+    if command:
+        return command
+    value = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text).lower()).strip("。!,.")
     if value in {"查看报价单", "查看报价", "重发报价单", "再发一次报价单"}:
         return "view"
     # A unit price alone can be a follow-up to a request for a quote.

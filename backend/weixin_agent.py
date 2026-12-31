@@ -114,6 +114,7 @@ class Tool(BaseModel):
     other: Reference | None = None
     unitPrice: float | None = Field(default=None, gt=0, le=9999999.99, allow_inf_nan=False)
     evidence: str = Field(default="", max_length=120)
+    instruction: str = Field(default="", max_length=1200)
     axis: Literal["dw", "dh"] | None = None
     delta: int | None = Field(default=None, ge=-99999, le=99999)
     colorSample: bool = False
@@ -137,6 +138,7 @@ class Plan(NamedTuple):
     render_row: sqlite3.Row | None = None
     chat: bool = False
     variant: dict | None = None
+    brief: str = ""
     report: workspace.Report | None = None
     review: Tool | None = None
 
@@ -386,6 +388,27 @@ def can_edit_image(text):
         r"^(?:还是)?不改|怎么办|怎么改|如何修改", text) and bool(re.search(r"\w", text))
 
 
+def instruction_text(tool, text, planned):
+    """Accept only an intact passage, never a rephrasing or a cropped word/price."""
+    if not tool.instruction:
+        return text
+    if not planned or tool.name not in {*DRAWINGS, *RENDER_TOOLS, "edit", "price", "quote_info", "quote_image"}:
+        raise workspace.QueryError("该工具不接受 instruction。修改订单和明细必须核对完整原话。")
+    passage = tool.instruction.strip()
+    separators = "，,。；;！!？?\n"
+    if passage:
+        for match in re.finditer(re.escape(passage), text):
+            left = text[:match.start()].rstrip(" \t")
+            right = text[match.end():].lstrip(" \t")
+            if (left and left[-1] not in separators) or (right and right[0] not in separators):
+                continue
+            if (passage[0].isdigit() and re.search(r"\d\s*[，,]$", left)
+                    or passage[-1].isdigit() and re.match(r"^[，,]\s*\d", right)):
+                continue
+            return passage
+    raise workspace.QueryError("instruction 应逐字摘录本轮完整分句，保留否定和条件，不得截取词语或数字。")
+
+
 def image_followup(result, text, render):
     """Keep legacy drawing responses and narrow visual clarifications on the same checked edit path."""
     if result.get("drawing") == "edit" and "tool" not in result:
@@ -498,13 +521,21 @@ def resume_work(con, uid, generation, text, tool):
     return Plan(row, quote=weixin_quote.Resume(payload, rate) if payload else rate or "ask")
 
 
-def plan(con, uid, generation, text, result, labels, *, unresolved=False, render=None, planned=False):
+def plan(con, uid, generation, text, result, labels, *, unresolved=False, render=None, planned=False, subject=None):
     """Resolve one tool call without modifying any ERP order."""
     try:
         tool = Tool.model_validate(result["tool"])
     except ValidationError:
         return Plan(reply=UNCLEAR)
     name, target = tool.name, tool.target
+    instruction = instruction_text(tool, text, planned)
+    if subject is not None:
+        if (not planned or subject["uid"] != uid or subject["generation"] != generation
+                or target != Reference() or tool.other or name == "tasks"):
+            return Plan(reply=INVALID_TARGET)
+        owner = str(fields(subject).get("dhdw") or "")
+        if any(not owner.endswith(n) for n in mentioned_customers(text, include_short=True)):
+            return Plan(reply="这一步点名的客户与引用的订单不一致。")
     if target.result and name in {"resume", "unfinished", "orders", "quote_count"}:
         return Plan(reply=UNCLEAR)
     if tool.evidence and (name != "price" or tool.unitPrice is None):
@@ -516,7 +547,8 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
                 or any(result.get(k) for k in ("fields", "questions", "drawing", "lookup", "orderIntent"))):
             return Plan(reply=UNCLEAR)
         single = {"tool": {"name": "open", "target": target.model_dump()}, "fields": [], "questions": []}
-        resolved = plan(con, uid, generation, text, single, labels, unresolved=unresolved)
+        resolved = plan(con, uid, generation, text, single, labels, unresolved=unresolved,
+                        planned=planned, subject=subject)
         return Plan(resolved.row, drawing="dxf") if resolved.row else resolved
     if tool.prepare and name != "review":
         return Plan(reply=UNCLEAR)
@@ -538,7 +570,7 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
             return Plan(report=report, review=tool)
         # Resolve a single order through the same ownership, pick and disambiguation checks as open.
         single = {"tool": {"name": "open", "target": target.model_dump()}, "fields": [], "questions": []}
-        resolved = plan(con, uid, generation, text, single, labels, unresolved=unresolved)
+        resolved = plan(con, uid, generation, text, single, labels, unresolved=unresolved, planned=planned)
         return Plan(resolved.row, review=tool) if resolved.row else resolved
     if name in {"resume", "unfinished"}:
         allowed = {"name", "target", "unitPrice"} if name == "resume" else {"name"}
@@ -559,10 +591,10 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
     variant = None
     if name == "render" or tool.appearance or tool.layout != "inherit":
         if (name not in (*RENDER_TOOLS, "edit") or tool.referenceParts or tool.colorSample
-                or not grounded_appearance(tool.appearance, text) or not can_edit_image(text)
-                or len(text) > 1200 or (name != "render" and tool.layout != "inherit")):
+                or not grounded_appearance(tool.appearance, instruction) or not can_edit_image(instruction)
+                or len(instruction) > 1200 or (name != "render" and tool.layout != "inherit")):
             return Plan(reply=UNCLEAR)
-        variant = {"values": tool.appearance, "brief": text.strip()}
+        variant = {"values": tool.appearance, "brief": instruction.strip()}
         if name in {"render", "edit"}:
             name = {"inherit": "inherit", "preview": "effect"}.get(tool.layout, tool.layout)
     if (name == "clarify" and tool.answer.strip() and len(tool.answer) <= 140
@@ -588,7 +620,7 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
         return Plan(reply=UNCLEAR)
     if name == "chat":
         return Plan(reply=tool.answer.strip(), chat=True) if valid_chat(tool, result) else Plan(reply=UNCLEAR)
-    if paired_request(text) and name != "quote_and_render":
+    if not planned and paired_request(text) and name != "quote_and_render":
         return Plan(reply=PAIR_HINT)
     if name == "orders":
         return Plan(reply=weixin_orders.select(con, uid, generation, "最近订单").reply)
@@ -617,7 +649,7 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
             re.escape(active_name) + r"(?:的?这?单子?)?(?:先|暂时)?(?:放|搁|等一下|暂停|不管)", text):
         names.remove(active_name)
     # A missing subject may only be recovered from one explicit name, never inferred from recent activity.
-    if (shared and not target.customer and not target.day and not target.previous and not target.pick
+    if (subject is None and shared and not target.customer and not target.day and not target.previous and not target.pick
             and len(names) == 1 and (active_name not in names or variant)):
         target = target.model_copy(update={"customer": next(iter(names))})
     if unresolved and not (target.customer.strip() or target.door or target.day or target.previous or target.pick):
@@ -626,7 +658,7 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
     # order's creation. It must never silently switch to another customer.
     days = [d for d in ("昨天", "前天") if d in text]
     output_kind = {"edit":"render", "view":"render", "quote_image":"quote", "quote_info":"quote"}.get(name)
-    if active and output_kind and target == Reference() and len(days) == 1:
+    if subject is None and active and output_kind and target == Reference() and len(days) == 1:
         matches = work.returned_on(con, generation, output_kind, date_for(days[0]))
         if active["id"] in matches:
             target = Reference(result=output_kind, day=days[0])
@@ -653,7 +685,10 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
         if quote_row["id"] == render_row["id"]:
             return Plan(reply=PAIR_HINT)
         return Plan(quote_row, quote=price, render_row=render_row)
-    row, error = resolve(rows, target, text, shared=(con, uid, generation) if shared else None, suggest=True)
+    if subject is not None:
+        row, error = subject, ""
+    else:
+        row, error = resolve(rows, target, text, shared=(con, uid, generation) if shared else None, suggest=True)
     if isinstance(error, workspace.Report):
         return Plan(reply=error.reply, report=error)
     if error:
@@ -685,7 +720,7 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
         action = weixin_quote_edit.specified_quote(value, names=tool.itemNames)
         return Plan(row, quote=action or weixin_quote.SpecifiedQuote(question=weixin_quote_edit.ITEM_QUESTION))
     if name == "edit":
-        if unresolved or not can_edit_image(text):
+        if unresolved or not can_edit_image(instruction):
             return Plan(reply="没能确定要改的效果图，本次未改图或修改订单。请核对客户和改图要求。")
         # Resolution establishes the binding and order. Never borrow the former focus's image.
         image = con.execute("SELECT task_id,back_id FROM effects WHERE draft_id=?", (row["id"],)).fetchone()
@@ -699,7 +734,7 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
         if (not returned and target.result != "render" and not (row["active"] and (render or {}).get("followingImage"))
                 and not re.search(r"图|渲染|刚才那张|上一?张", text)):
             return Plan(reply="是想修改上次的效果图，还是改订单参数？本次未改动。")
-        return Plan(row, drawing="edit")
+        return Plan(row, drawing="edit", brief=instruction)
     if variant:
         # Inherit from the resolved customer's own version, never from the chat's old focus.
         if name == "inherit":
@@ -709,14 +744,18 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
                 mode = state["offer"].partition(":")[0]
             name = "effect" if mode == "preview" else mode
         return Plan(row, drawing=name, variant=variant)
-    if NEGATION.search(text):
+    if NEGATION.search(instruction):
         return Plan(reply=UNCLEAR)
     if tool.referenceParts:
-        if (not re.search(r"图|照|参考|款式|造型|样子|风格|就用这|素材", text)
+        staged = planned and render and (render.get("uploads") or
+                                         (row["active"] and (render.get("attached") or render.get("hasSwatch"))))
+        if ((not staged and not re.search(r"图|照|参考|款式|造型|样子|风格|就用这|素材", instruction))
                 or any(part not in weixin_design.PARTS for part in tool.referenceParts)):
             return Plan(reply="请说明要参考图片的哪个部分，例如门扇款式、门框或纹理。")
-        return Plan(row, design=weixin_design.Design(tool.referenceParts, name, text[:500]))
+        return Plan(row, design=weixin_design.Design(tool.referenceParts, name, instruction[:500]))
     if name in {"darken", "lighten"}:
+        if planned and row["active"] and (render or {}).get("mode"):
+            return Plan(row, drawing="dark" if name == "darken" else "light")
         darker = bool(re.search(r"加深|压暗|[调偏更再稍点些]深|[深暗](?:一?[点些]|一度)|(?:明度|亮度).{0,5}[降低下压]", text))
         lighter = bool(re.search(r"提亮|[调偏更再稍点些]浅|[浅亮](?:一?[点些]|一度)|(?:明度|亮度).{0,5}[升高上提]", text))
         if (not row["active"] or darker == lighter or darker != (name == "darken")
@@ -728,16 +767,21 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
             # A sheet for a linked order is a read. An unlinked draft could
             # be published by drawing it, so keep the explicit request there.
             readonly = planned and json.loads(row["content"]).get("taskId")
-            if (not readonly and not re.search("画|绘|稿|图|单子|订单|订货单", text)
-                    or re.search("改成|换成|调整|修改|增加|减少|确认|报价", text)):
+            if (not readonly and not re.search("画|绘|稿|图|单子|订单|订货单", instruction)
+                    or re.search("改成|换成|调整|修改|增加|减少|确认|报价", instruction)):
                 return Plan(reply=UNCLEAR)
-        if name in {"sheet", "effect"} and re.search(r"线稿|订货单|订单", text) and re.search("效果图|渲染图", text):
+        if (not planned and name in {"sheet", "effect"} and re.search(r"线稿|订货单|订单", text)
+                and re.search("效果图|渲染图", text)):
             return Plan(reply=UNCLEAR)
-        return Plan(row, drawing=name)
+        return Plan(row, drawing=name, brief=instruction if name in RENDER_TOOLS else "")
     if name in {"quote_info", "quote_image"}:
         return Plan(row, quote="info" if name == "quote_info" else "view")
-    if target.pick:
-        match = ordinal(text, target.pick)
+    if instruction != text:
+        full_price = weixin_quote.intent(text)
+        if full_price == "custom" or (isinstance(full_price, float) and full_price != tool.unitPrice):
+            raise workspace.QueryError("报价口径与摘录不一致，请核对完整原话中的计价条件。")
+    text = instruction
+    if target.pick and (match := ordinal(text, target.pick)):
         text = text[:match.start()] + text[match.end():]
     price = weixin_quote.intent(text)
     if price in {"cancel", "custom", "confirm"} or not tool.unitPrice:
