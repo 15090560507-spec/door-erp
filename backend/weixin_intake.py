@@ -110,6 +110,8 @@ def db():
                 CREATE TABLE IF NOT EXISTS agent_work (generation TEXT, draft_id TEXT PRIMARY KEY, turn INTEGER,
                     updated INTEGER, version TEXT NOT NULL, payload TEXT);
                 CREATE INDEX IF NOT EXISTS work_owner ON agent_work(generation,updated);
+                CREATE TABLE IF NOT EXISTS agent_outputs (generation TEXT, draft_id TEXT, turn INTEGER,
+                    kind TEXT, created INTEGER, PRIMARY KEY(generation,draft_id,kind));
                 CREATE TABLE IF NOT EXISTS cad_links (id TEXT PRIMARY KEY, generation TEXT, draft_id TEXT,
                     turn INTEGER, source TEXT, changes TEXT, expires INTEGER);
                 CREATE INDEX IF NOT EXISTS cad_owner ON cad_links(generation,draft_id);
@@ -591,6 +593,10 @@ async def understand(body, draft, recent=(), render=None, quote=None, agent=None
         if agent.get("phase") != "intake":
             return await brain.converse(body.text, context)
         context = {key: context[key] for key in ("known", "question")}
+        # The field extractor needs the same clarification as the planner. Only
+        # the current message remains admissible as evidence for a changed value.
+        if agent.get("turns"):
+            context["recentDialogue"] = agent["turns"][-2:]
     return await extract_fields(Intake(text=body.text, images=body.images, context=encode()),
                                 weixin=True, entry_only=agent is not None)
 
@@ -697,7 +703,7 @@ AUTO_PENDING = "正在生成，做好后我会直接把图发到这里，不用�
 def delivery_for(con, body):
     # A ticket can only fetch its original sides for this binding and unchanged draft.
     return con.execute(
-        "SELECT j.*, d.content, b.uid FROM deliveries j JOIN drafts d ON d.id=j.draft_id "
+        "SELECT j.*, d.content, d.generation, b.uid FROM deliveries j JOIN drafts d ON d.id=j.draft_id "
         "JOIN bindings b ON b.generation=d.generation AND b.uid=d.uid JOIN effects e ON e.draft_id=d.id "
         "WHERE j.ticket=? AND b.peer=? AND (d.active=1 OR j.numbered=1) AND (j.task_id='' OR j.task_id=e.task_id) "
         "AND (j.back_id='' OR j.back_id=e.back_id)", (body.delivery, body.peer)).fetchone()
@@ -724,6 +730,8 @@ async def poll_delivery(body, app):
         if not delivery_for(con, body):
             return {"status": "stale"}
         con.execute("DELETE FROM deliveries WHERE ticket=?", (body.delivery,))
+        if result.image is not None and brain.enabled():
+            work.handoff(con, job["generation"], job["draft_id"], draft["turn"], "render")
     if result.image is None:
         return {"status": "failed", "reply": result.reply}
     return Response(result.image, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
@@ -781,6 +789,8 @@ def deliver_versions(binding, body, outputs):
         if len(reply.encode()) > 10500:
             con.execute("ROLLBACK TO delivery")
             return brain.save_batch(con, binding, body.mid, [], "方案明细过多，未交付，请减少本次交付数量。")
+        for version, kind in outputs:
+            work.handoff(con, binding["generation"], version.row_id, version.turn, kind)
         if len({v.row_id for v, _ in outputs}) == 1:
             # Do not persist download tokens or other customers' variants in conversation history.
             brain.remember(con, binding["generation"], outputs[0][0].row_id, body.text,
@@ -859,6 +869,7 @@ async def batch_request(binding, body, steps, app, *, rate_job=None, chosen=None
                            reply.partition("回复「")[0])
         for index, version in links.items():
             replies[index] += "\n" + cad.issue(con, binding, version, ERP_HOME)
+            work.handoff(con, binding["generation"], version.row_id, version.turn, "dxf")
         return brain.save_batch(con, binding, body.mid, jobs, "\n\n".join(replies))
 
 
@@ -906,6 +917,7 @@ async def receive(body: Message, request: Request):
                 con.execute("DELETE FROM agent_results WHERE generation=?", (generation,))
                 con.execute("DELETE FROM agent_slots WHERE generation=?", (generation,))
                 con.execute("DELETE FROM agent_work WHERE generation=?", (generation,))
+                con.execute("DELETE FROM agent_outputs WHERE generation=?", (generation,))
                 notice = "已清空本次绑定的对话记忆和续办记录，订单、已保存报价和待办不变。"
             if notice:
                 con.execute("UPDATE bindings SET revision=revision+1 WHERE generation=?", (generation,))
@@ -1062,7 +1074,9 @@ async def receive(body: Message, request: Request):
             scope = "consult" if direct else (active["id"] if active else "")
             turns = brain.history(con, generation, scope) if agent_turn or direct else []
             last_tasks = workspace.context(con, generation) if agent_turn else None
-            unfinished = work.context(work.entries(con, generation), scope) if agent_turn else None
+            open_work = work.entries(con, generation) if agent_turn else {}
+            unfinished = work.context(open_work, scope) if agent_turn else None
+            progress = work.progress(con, generation, active, unfinished=open_work) if agent_turn and active else None
         if job and job["kind"] == "单价":
             return await batch_request(binding, body, [], request.app.state, rate_job=job, chosen=chosen)
         new = body.text == "新单" and not body.images
@@ -1222,7 +1236,8 @@ async def receive(body: Message, request: Request):
                 result = await brain.decide(
                     db, binding, body, turns,
                     lambda context: understand(body, context_draft, history, render, quote_context, agent=context),
-                    last_tasks=last_tasks,
+                    last_tasks=last_tasks if context_draft is draft else None,
+                    progress=progress if context_draft is draft else None,
                     services=(review_order, review, request.app.state),
                     unfinished=unfinished if context_draft is draft else None,
                     quote_context=quote_context,
@@ -1243,7 +1258,8 @@ async def receive(body: Message, request: Request):
                     check_user(uid)
                     with db() as con:
                         brain.stale(con, binding)
-                        workspace.save(con, generation, report)
+                        action = result["tool"]["name"]
+                        workspace.save(con, generation, report, goal=action if action != "tasks" else None)
                         return brain.save_batch(con, binding, body.mid, [], report.reply)
                 if (context_draft is not draft and result["fields"] and not independent_order(body, result)):
                     result = brain.clarify("这条提到了另一位客户。要查那一单，还是另开一单？")
@@ -1320,7 +1336,10 @@ async def receive(body: Message, request: Request):
                 if plan.change:
                     result = {"fields": [plan.change], "questions": []}
                 elif tool_action == "revise":
-                    result = await understand(body, draft, agent={"phase": "intake", "turns": []})
+                    with db() as con:
+                        brain.stale(con, binding)
+                        subject_turns = brain.history(con, generation, current["id"])
+                    result = await understand(body, draft, agent={"phase": "intake", "turns": subject_turns})
                     if result.get("drawing") or result.get("tool") or result.get("orderIntent") in ("new", "clarify"):
                         navigation_reply = "请核对是修改当前单还是另开新单。原单未修改。"
             elif unresolved:
@@ -1544,7 +1563,8 @@ async def receive(body: Message, request: Request):
                 if still_waiting and not chat:
                     reply += f"\n{weixin_orders.label(active)} 的报价仍在等门体每平方米单价。"
                 if chat:
-                    brain.remember(con, generation, scope, direct[1] if direct else utterance, reply)
+                    if direct or not agent_turn or context_draft is draft:
+                        brain.remember(con, generation, scope, direct[1] if direct else utterance, reply)
                     if agent_turn and quote_context and active and result["tool"].get("about") == "quote_edit":
                         con.execute("INSERT INTO agent_slots VALUES (?,?,?,?,?)",
                                     (generation, active["id"], draft["turn"], "quoteDetail", now + 300))
@@ -1554,6 +1574,9 @@ async def receive(body: Message, request: Request):
                 elif active:
                     # A failed revision must not leave a bare "confirm" authorizing the previous image.
                     con.execute("UPDATE effects SET offer='', expires=0 WHERE draft_id=?", (active["id"],))
+                    if (context_draft is draft and result.get("tool") == {"name": "clarify"}
+                            and awaiting != "quoteDetail"):
+                        brain.remember(con, generation, scope, utterance, "这次请求未执行，不能视为已完成或授权。")
                 con.execute("INSERT INTO receipts VALUES (?,?,?,?)", (generation, body.mid, now, reply))
                 return {"reply": reply}
             if active and not job and not (quote and quote.row_options):
@@ -1636,6 +1659,10 @@ async def receive(body: Message, request: Request):
                 ids.update({job.side: job.task_id for job in effect.jobs})
                 display = effect.mode or (state["display"] if state else "preview")
                 task_start = now if effect.jobs else (state["started"] if state else 0)
+                if effect.jobs:
+                    # The old image is no longer the current edit base.
+                    con.execute("DELETE FROM agent_outputs WHERE generation=? AND draft_id=? AND kind='render'",
+                                (generation, draft_id))
                 con.execute("INSERT OR REPLACE INTO effects "
                             "(draft_id,offer,expires,task_id,started,back_id,display) VALUES (?,?,?,?,?,?,?)", (
                     draft_id, effect.offer, now + 300 if effect.offer else 0,
@@ -1694,8 +1721,16 @@ async def receive(body: Message, request: Request):
                 reply += "\n" + drawing_status(data or draft)
             elif view and current and not draft["question"]:
                 reply += "\n旧草稿尚未同步。核对后可发“同步到ERP”。"
+            if sheet is not None and draft_id and brain.enabled():
+                kind = "quote" if quote else "sheet" if drawing == "sheet" else "render"
+                work.handoff(con, generation, draft_id, (data or draft)["turn"], kind)
             if not menu and not new and not job and not second and (data or drawing or quote or view or tool_action):
                 memory = "已提出修改预览，原单尚未修改。" if proposal else reply
+                if sheet is not None:
+                    memory = ("已返回本单报价单图片。" if quote else
+                              "已返回本单线稿图片。" if drawing == "sheet" else "已返回本单效果图。")
+                elif effect and effect.jobs:
+                    memory = "已提交渲染，是否返回结果以当前进度为准。"
                 brain.remember(con, generation, draft_id or "", utterance, memory)
             if not menu and sheet is None and needs_entry(con, generation, now):
                 reply = f"西州 ERP（发“菜单”查看快捷入口）\n{ERP_HOME}\n\n" + reply
@@ -1717,6 +1752,8 @@ async def receive(body: Message, request: Request):
                 (generation, int(bool(job)), draft_id, ids["front"], ids["back"], effect.mode),
             ).fetchone():
                 raise HTTPException(409, "绑定或当前订单已变化，未发送旧订单图片。")
+            if result.image is not None and brain.enabled():
+                work.handoff(con, generation, draft_id, draft["turn"], "render")
         reply, sheet = result.reply, result.image
     if sheet is not None:
         return Response(sheet, media_type="image/jpeg", headers=sheet_headers)

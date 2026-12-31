@@ -91,6 +91,7 @@ class Reference(BaseModel):
     customer: str = Field(default="", max_length=120)
     door: str = Field(default="", max_length=12)
     day: Literal["今天", "昨天", "前天", ""] = ""
+    result: Literal["sheet", "render", "quote", "estimate", "dxf", "summary", ""] = ""
     previous: bool = False
     pick: int | None = Field(default=None, ge=1, le=workspace.PAGE)
 
@@ -112,6 +113,7 @@ class Tool(BaseModel):
     prepare: list[Literal["sheet", "price"]] = Field(default_factory=list, max_length=2)
     other: Reference | None = None
     unitPrice: float | None = Field(default=None, gt=0, le=9999999.99, allow_inf_nan=False)
+    evidence: str = Field(default="", max_length=120)
     axis: Literal["dw", "dh"] | None = None
     delta: int | None = Field(default=None, ge=-99999, le=99999)
     colorSample: bool = False
@@ -208,7 +210,7 @@ def literal_customer(name, text):
 
 def contextual_reference(ref, text, active, *, mentions=None):
     """An echo of the active order is context, not a search for another customer's data."""
-    if ref.previous or ref.pick or ref.day or not (ref.customer or ref.door):
+    if ref.previous or ref.pick or ref.day or ref.result or not (ref.customer or ref.door):
         return ref
     known = fields(active) if active else {}
     name = str(known.get("dhdw") or "")
@@ -251,6 +253,26 @@ def resolve(rows, ref, text, *, shared=None, suggest=False):
         customer = literal_customer(customer, text) or customer
     if (customer and customer not in text) or ref.door not in text or ref.day not in text:
         return None, INVALID_TARGET
+    if ref.result:
+        if not shared or not ref.day or ref.previous:
+            return None, INVALID_TARGET
+        ids = work.returned_on(shared[0], shared[2], ref.result, date_for(ref.day))
+        matches = []
+        for row in rows:
+            if row["id"] not in ids:
+                continue
+            data = fields(row)
+            name = str(data.get("dhdw") or "")
+            if customer and not (customer == name or (len(customer) >= 2 and name.endswith(customer))):
+                continue
+            if not ref.door or ref.door == data.get("door_type"):
+                matches.append(row)
+        if len(matches) == 1:
+            return matches[0], ""
+        if not matches:
+            return None, "没有找到那天返回且仍对应当前版本的结果。是哪位客户的哪一单？"
+        return None, "那天有多单返回过这类结果。你指哪一单？\n" + "\n".join(
+            weixin_orders.label(r) for r in matches[:weixin_orders.PAGE_SIZE])
     if ref.previous:
         if customer or ref.door or ref.day or not re.search(r"上[一个份张次笔单]|刚才|刚刚|之前|前面|两|俩|对比|比较", text):
             return None, UNCLEAR
@@ -476,13 +498,17 @@ def resume_work(con, uid, generation, text, tool):
     return Plan(row, quote=weixin_quote.Resume(payload, rate) if payload else rate or "ask")
 
 
-def plan(con, uid, generation, text, result, labels, *, unresolved=False, render=None):
+def plan(con, uid, generation, text, result, labels, *, unresolved=False, render=None, planned=False):
     """Resolve one tool call without modifying any ERP order."""
     try:
         tool = Tool.model_validate(result["tool"])
     except ValidationError:
         return Plan(reply=UNCLEAR)
     name, target = tool.name, tool.target
+    if target.result and name in {"resume", "unfinished", "orders", "quote_count"}:
+        return Plan(reply=UNCLEAR)
+    if tool.evidence and (name != "price" or tool.unitPrice is None):
+        return Plan(reply=UNCLEAR)
     if tool.outputs or (tool.changes and name != "dxf") or name == "deliver":
         return Plan(reply=UNCLEAR)
     if name == "dxf":
@@ -539,8 +565,10 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
         variant = {"values": tool.appearance, "brief": text.strip()}
         if name in {"render", "edit"}:
             name = {"inherit": "inherit", "preview": "effect"}.get(tool.layout, tool.layout)
-    if (name == "clarify" and tool.answer.strip().endswith(("?", "？")) and len(tool.answer) <= 140
-            and not re.search(r"https?://|确认|已|[0-9]\s*元|验证码|绑定码|密码|密钥", tool.answer, re.I)):
+    if (name == "clarify" and tool.answer.strip() and len(tool.answer) <= 140
+            and not re.search(r"https?://|确认|已|[0-9]\s*元|验证码|绑定码|密码|密钥", tool.answer, re.I)
+            and not tool.model_dump(exclude_defaults=True).keys() - {"name", "answer", "about"}
+            and not any(result.get(k) for k in ("fields", "questions", "drawing", "lookup", "orderIntent"))):
         return Plan(reply=tool.answer.strip(), chat=True)
     if (name == "clarify" and render and render.get("previousMode") and not unresolved
             and target == Reference() and not tool.other and not re.search(r"报价|单价|线稿|查单", text)
@@ -578,7 +606,7 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
     rows = con.execute("SELECT d.*, f.rowid AS visited, f.action FROM drafts d LEFT JOIN focus f ON f.draft_id=d.id "
                        "WHERE d.uid=? AND d.generation=? ORDER BY f.rowid DESC, d.updated DESC",
                        (uid, generation)).fetchall()
-    shared = name in {"open", "lookup", "sheet", "front", "back", "both", "effect", "inherit", "edit", "revise", "resize",
+    shared = name in {"open", "lookup", "sheet", "front", "back", "both", "effect", "inherit", "edit", "view", "revise", "resize",
                       "price", "quote_items", "quote_info", "quote_image", "quote_edit", "compare"}
     names = mentioned_customers(text, rows)
     active = next((r for r in rows if r["active"]), None)
@@ -594,6 +622,14 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
         target = target.model_copy(update={"customer": next(iter(names))})
     if unresolved and not (target.customer.strip() or target.door or target.day or target.previous or target.pick):
         return Plan(reply="没有匹配到指定订单，请核对客户名或 ERP 任务编号。")
+    # An omitted date filter may describe the last delivered result, not an
+    # order's creation. It must never silently switch to another customer.
+    days = [d for d in ("昨天", "前天") if d in text]
+    output_kind = {"edit":"render", "view":"render", "quote_image":"quote", "quote_info":"quote"}.get(name)
+    if active and output_kind and target == Reference() and len(days) == 1:
+        matches = work.returned_on(con, generation, output_kind, date_for(days[0]))
+        if active["id"] in matches:
+            target = Reference(result=output_kind, day=days[0])
     refs = (target, tool.other)
     if any(day in text and not any(ref and ref.day == day for ref in refs) for day in ("昨天", "前天")):
         return Plan(reply=UNCLEAR)
@@ -655,7 +691,13 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
         image = con.execute("SELECT task_id,back_id FROM effects WHERE draft_id=?", (row["id"],)).fetchone()
         if not image or not (image["task_id"] or image["back_id"]):
             return Plan(reply="这单还没有可修改的图，请先发“生成效果图”。")
-        if not (row["active"] and (render or {}).get("followingImage")) and not re.search(r"图|渲染|刚才那张|上一?张", text):
+        # A look-up or a quotation may have intervened since the image. A
+        # verified edit base permits a proposal, never permission to run it.
+        returned = planned and row["active"] and con.execute(
+            "SELECT 1 FROM agent_outputs WHERE generation=? AND draft_id=? AND turn=? AND kind='render'",
+            (generation, row["id"], json.loads(row["content"])["turn"])).fetchone()
+        if (not returned and target.result != "render" and not (row["active"] and (render or {}).get("followingImage"))
+                and not re.search(r"图|渲染|刚才那张|上一?张", text)):
             return Plan(reply="是想修改上次的效果图，还是改订单参数？本次未改动。")
         return Plan(row, drawing="edit")
     if variant:
@@ -682,9 +724,13 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
             return Plan(reply=UNCLEAR)
         return Plan(row, drawing="dark" if darker else "light")
     if name in DRAWINGS:
-        if name == "sheet" and (not re.search("画|绘|稿|图|单子|订单|订货单", text)
-                                or re.search("改成|换成|调整|修改|增加|减少|确认|报价", text)):
-            return Plan(reply=UNCLEAR)
+        if name == "sheet":
+            # A sheet for a linked order is a read. An unlinked draft could
+            # be published by drawing it, so keep the explicit request there.
+            readonly = planned and json.loads(row["content"]).get("taskId")
+            if (not readonly and not re.search("画|绘|稿|图|单子|订单|订货单", text)
+                    or re.search("改成|换成|调整|修改|增加|减少|确认|报价", text)):
+                return Plan(reply=UNCLEAR)
         if name in {"sheet", "effect"} and re.search(r"线稿|订货单|订单", text) and re.search("效果图|渲染图", text):
             return Plan(reply=UNCLEAR)
         return Plan(row, drawing=name)
@@ -696,6 +742,12 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
     price = weixin_quote.intent(text)
     if price in {"cancel", "custom", "confirm"} or not tool.unitPrice:
         return Plan(row, quote="custom" if price == "custom" else "ask")
+    if tool.evidence:
+        # Only the quoted price fragment, never the model's interpretation alone.
+        if (not weixin_quote.trial_rate(text, tool.evidence, tool.unitPrice)
+                or (isinstance(price, float) and price != tool.unitPrice)):
+            raise workspace.QueryError("单价证据与本轮不符。请摘录完整的每平单价和单位，无法核对时只追问单价。")
+        return Plan(row, quote=tool.unitPrice)
     # Colloquial "按1500重新算" still needs one unambiguous price from this turn, never a guessed dimension.
     if price != tool.unitPrice:
         follow_up = (row["active"] and "action" in row.keys() and row["action"] in {"price", "quote_info", "quote_image"}

@@ -778,6 +778,245 @@ def dialogue_turns(model):
     return turns
 
 
+def test_cross_workflow_progress_tracks_returned_files_not_requested_actions(preview, setup, quotes, monkeypatch):
+    send, render, _, model = preview
+    web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "sheet", target={"customer":"林虹"})
+    assert send("line", "林虹那套给个线稿").content == b"jpg"
+    tool_reply(model, "price")
+    assert "每平方米" in send("ask", "顺路把费用也核一下").json()["reply"]
+    ctx = dialogue_context(model)["agent"]
+    assert [item["kind"] for item in ctx["progress"]["returned"]] == ["sheet"]
+    assert "线稿图片" in dialogue_turns(model)[-1]["content"]
+    assert "待确认" in send("amount", "1360").json()["reply"]
+    tool_reply(model, "chat", answer="可以，先把细节核清楚。")
+    send("side", "先不动，说说现在到哪儿了")
+    assert dialogue_context(model)["agent"]["progress"]["quote"] == "试算待确认"
+    assert not quotes.get_all()
+    assert send("save", "确认报价").content == b"quote-jpeg"
+    tool_reply(model, "render", layout="front")
+    reply = send("idea", "这家正面照黄昏的感觉走一版").json()["reply"]
+    assert "确认" in reply and not render.called
+    assert "报价单图片" in dialogue_turns(model)[-1]["content"]
+    ticket = send("go", "确认", auto_delivery=True).json()["delivery"]
+    with wx.db() as con:
+        row = con.execute("SELECT * FROM drafts WHERE active=1").fetchone()
+        board = wx.work.progress(con, row["generation"], row)
+        assert board["render"] == "等待取图"
+        assert [item["kind"] for item in board["returned"]] == ["quote","sheet"]
+    assert send("fetch", "", delivery=ticket).content == b"composite"
+    with wx.db() as con:
+        con.execute("UPDATE agent_turns SET created=0")
+        con.execute("UPDATE agent_outputs SET created=created-86400")
+    tool_reply(model, "edit")
+    reply = send("next-day", "昨天那张高光收一收").json()["reply"]
+    board = dialogue_context(model)["agent"]["progress"]
+    assert [item["kind"] for item in board["returned"]] == ["render","quote","sheet"]
+    assert not dialogue_turns(model) and ticket not in str(board)
+    assert "确认" in reply and render.call_count == 1 and len(quotes.get_all()) == 1, reply
+
+
+@pytest.mark.parametrize("reset", ["change","clear","expire"])
+def test_progress_expires_and_never_survives_an_order_revision(preview, setup, monkeypatch, reset):
+    import main
+    send, _, _, model = preview
+    task = web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "sheet", target={"customer":"林虹"})
+    assert send("line", "林虹那套给个线稿").content == b"jpg"
+    if reset == "change":
+        main.task_db.update_task(task["id"], {"params": {**task["params"], "dw":1930}})
+    elif reset == "clear":
+        send("reset", "清空对话记忆")
+    else:
+        with wx.db() as con:
+            con.execute("UPDATE agent_outputs SET created=0")
+    tool_reply(model, "chat", answer="还要核对哪些细节？")
+    send("check", "刚才给我看过什么")
+    assert "returned" not in dialogue_context(model)["agent"]["progress"]
+    with wx.db() as con:
+        assert not con.execute("SELECT 1 FROM agent_outputs").fetchone()
+
+
+def test_progress_is_private_even_on_the_same_shared_task(preview, setup, monkeypatch):
+    send, render, _, model = preview
+    web_drawing(setup)
+    bind_colleague(setup, monkeypatch)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "sheet", target={"customer":"林虹"})
+    assert send("line", "林虹的线稿").content == b"jpg"
+    tool_reply(model, "open", target={"customer":"张老板"})
+    assert "杭州张老板" in send("back", "看看张老板那一樘").json()["reply"]
+    for peer in ("a", "b"):
+        model.side_effect = [decision(inspect=[{"kind":"progress", "target":{"customer":"林虹"}}]),
+                             decision(tool={"name":"chat","answer":"需要再核对哪部分？"})]
+        send("progress", "林虹那边到哪一步了", peer=peer)
+        context = dialogue_context(model)
+        assert "张老板" not in str(context) and not dialogue_turns(model)
+        result = context["agent"]["observations"][0]["progress"]
+        assert ("returned" in result) == (peer == "a")
+    render.assert_not_called()
+
+
+def test_clarification_is_given_to_the_field_extractor_without_reusing_old_values(preview, setup, monkeypatch):
+    send, _, _, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    send("reset", "新单")
+    tool_reply(model, "clarify", answer="请补充门框的总宽和总高")
+    assert "门框的总宽" in send("ask", "我这个是净空 1800，要记哪两个尺寸").json()["reply"]
+    model.side_effect = [decision(tool={"name":"intake"}),
+                         decision(orderIntent="update", fields={"dw":{"value":1950,"quote":"1950"},
+                                                                "dh":{"value":2600,"quote":"2600"},
+                                                                "light_w":{"value":1800,"quote":"净空 1800"}})]
+    send("follow", "1950 和 2600")
+    related = dialogue_context(model)["recentDialogue"]
+    assert "门框的总宽" in related[-1]["answer"] and "杭州" not in str(related)
+    with wx.db() as con:
+        fields = wx.weixin_agent.fields(con.execute("SELECT * FROM drafts WHERE active=1").fetchone())
+        assert fields["dw"] == 1950 and fields["dh"] == 2600 and "light_w" not in fields
+
+
+@pytest.mark.parametrize("switch_goal", [False, True])
+def test_ambiguous_selection_restores_goal_once_but_not_authority(preview, setup, quotes, monkeypatch, switch_goal):
+    send, render, _, model = preview
+    web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "sheet", target={"customer":"林红"})
+    assert "相近候选" in send("ambiguous", "林红那个给我个线稿").json()["reply"]
+    tool_reply(model, "price" if switch_goal else "sheet", target={"pick":1})
+    response = send("which", "第一个，先算钱" if switch_goal else "第一个")
+    assert dialogue_context(model)["agent"]["lastTasks"]["goal"] == "sheet"
+    if switch_goal:
+        assert "每平方米" in response.json()["reply"]
+    else:
+        assert response.content == b"jpg", response.content[:200]
+    tool_reply(model, "chat", answer="还有其他要求吗？")
+    send("another", "讨论下工艺")
+    assert "goal" not in dialogue_context(model)["agent"]["lastTasks"]
+    assert not quotes.get_all() and not render.called
+
+
+def test_repair_explains_rejected_shape_without_replaying_untrusted_data(preview, monkeypatch):
+    send, render, _, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.side_effect = [
+        decision(tool={"name":"render", "appearance":{"ys":"不能照抄"}, "alien":"秘密内容"}),
+        decision(tool={"name":"clarify", "answer":"你倾向哪种质感"}),
+    ]
+    assert "倾向" in send("rethink", "这回再细腻些").json()["reply"]
+    feedback = dialogue_context(model)["agent"]["observations"][-1]
+    assert feedback["attempt"] == {"name":"render", "arguments":["appearance"]}
+    assert "不能照抄" not in str(feedback) and "秘密内容" not in str(feedback) and "alien" not in str(feedback)
+    assert not render.called
+
+
+def test_model_can_point_out_the_rate_in_a_long_brief(preview, setup, quotes, monkeypatch):
+    send, _, _, model = preview
+    web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "price", target={"customer":"林虹"}, unitPrice=1320, evidence="每平方一千三百二十")
+    reply = send("rate", "林虹那樘，高度2980的，门体咱们先拿每平方一千三百二十核一核").json()["reply"]
+    assert "1320 元/㎡" in reply and "待确认" in reply and not quotes.get_all(), reply
+    tool_reply(model, "price", unitPrice=2980, evidence="每平方2980")
+    reply = send("wrong", "2980是门高，不是价格").json()["reply"]
+    assert "待确认" not in reply and not quotes.get_all()
+
+
+def test_same_day_outputs_require_disambiguation_then_allow_explicit_customer(preview, setup, monkeypatch):
+    send, render, _, model = preview
+    web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    for label in ("杭州张老板", "台州林虹"):
+        tool_reply(model, "render", target={"customer":label}, layout="front")
+        assert "确认" in send("idea-"+label, f"{label}试一版正面").json()["reply"]
+        assert send("start-"+label, "确认").content == b"composite"
+    with wx.db() as con:
+        con.execute("UPDATE agent_outputs SET created=created-86400")
+    tool_reply(model, "edit")
+    reply = send("which", "昨天那张高光收一收").json()["reply"]
+    assert "多单" in reply and "林虹" in reply and "张老板" in reply
+    assert render.call_count == 2
+    tool_reply(model, "edit", target={"customer":"张老板","day":"昨天","result":"render"})
+    reply = send("that", "张老板昨天那份，高光收一收").json()["reply"]
+    assert "张老板" in reply and "林虹" not in reply and "确认" in reply, reply
+    assert render.call_count == 2
+    tool_reply(model, "open", target={"day":"昨天","result":"sheet"})
+    assert "没有找到" in send("wrong-kind", "找昨天返回的线稿").json()["reply"]
+
+
+def test_unsuccessful_attempt_is_context_only_and_cannot_authorize(preview, setup, quotes, monkeypatch):
+    send, render, _, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.side_effect = TimeoutError()
+    text = "在门正中间试试云纹，外圈留白"
+    assert "超时" in send("broken", text).json()["reply"]
+    model.side_effect = None
+    tool_reply(model, "clarify", answer="外圈需要留多宽？")
+    assert "留多宽" in send("retry", "刚才那个接着说").json()["reply"]
+    turns = dialogue_turns(model)
+    assert text == turns[-2]["content"] and "未执行" in turns[-1]["content"]
+    send("misfire", "确认")
+    assert not render.called and not quotes.get_all()
+
+
+def test_cross_order_consultation_does_not_leak_into_active_order(preview, setup, monkeypatch):
+    send, _, _, model = preview
+    web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "chat", answer="这类门用窄边框更轻盈。")
+    send("aside", "林虹那款适合窄边框吗")
+    assert "杭州" not in str(dialogue_context(model))
+    send("back", "手头这单呢")
+    assert "杭州张老板" in str(dialogue_context(model))
+    assert "林虹" not in str(dialogue_turns(model))
+
+
+def test_long_interruption_keeps_prior_order_within_same_memory_budget(preview, setup, monkeypatch):
+    send, _, _, model = preview
+    web_drawing(setup)
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "clarify", answer="中间这块要压暗还是提亮？")
+    send("a", "面板层次需要再看看")
+    tool_reply(model, "open", target={"customer":"林虹"})
+    assert "台州林虹" in send("b", "核对林虹的单子").json()["reply"]
+    tool_reply(model, "chat", answer="边框可以跟门套统一。")
+    for i in range(9):
+        send(f"b-{i}", f"方案{i}还有其他建议吗")
+        assert "压暗" not in str(dialogue_turns(model))
+    tool_reply(model, "open", target={"previous":True})
+    assert "杭州张老板" in send("return", "回到上一单").json()["reply"]
+    tool_reply(model, "chat", answer="可以先看一下压暗后的层次。")
+    send("resume", "你之前问我的那个，我觉得压暗会好些")
+    history = str(dialogue_turns(model))
+    assert "中间这块" in history and "边框可以" not in history, history
+    with wx.db() as con:
+        assert con.execute("SELECT count(*) FROM agent_turns").fetchone()[0] <= 8
+
+
+def test_semantic_sheet_and_visual_edit_survive_an_unrelated_lookup(preview, setup, monkeypatch):
+    import main
+    send, render, _, model = preview
+    task = web_drawing(setup)
+    before = main.task_db.get_task(task["id"])
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    tool_reply(model, "sheet", target={"customer":"林虹"})
+    assert send("outline", "林虹那樘来张黑白的，正背都要").content == b"jpg"
+    tool_reply(model, "render", layout="front")
+    assert "确认" in send("colored", "再试试做出来的样子").json()["reply"]
+    assert send("start", "确认").content == b"composite"
+    model.return_value = decision(tool={"name":"lookup"}, lookup=["dh"])
+    assert "2980" in send("interrupt", "顺便看一眼高度").json()["reply"]
+    tool_reply(model, "edit")
+    reply = send("again", "中间那块显得有些闷，通透一点").json()["reply"]
+    assert "修改正面效果图" in reply and "通透一点" in reply and "确认" in reply, reply
+    assert not dialogue_context(model)["render"]["followingImage"]
+    assert render.call_count == 1 and main.task_db.get_task(task["id"]) == before
+    tool_reply(model, "sheet")
+    assert send("negative", "暂不出线稿").headers["content-type"].startswith("application/json")
+    assert setup[0].app.state.render_weixin_sheet.call_count == 1
+
+
 def test_brain_turn_memory_is_bounded_private_and_clearable(preview, setup, monkeypatch):
     send, render, _, model = preview
     monkeypatch.delenv("WEIXIN_AGENT_MODE")

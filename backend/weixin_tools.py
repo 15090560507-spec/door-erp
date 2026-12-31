@@ -12,6 +12,7 @@ import weixin_cad as cad
 import weixin_effect
 import weixin_quote as pricing
 import weixin_review as audit
+import weixin_work as work
 
 
 class Subject(BaseModel):
@@ -144,6 +145,7 @@ class Workbench(DesignSession):
         self._reviewed = {}
         self.require_target, self.stale, self.snippet = require_target, stale, snippet
         self.register("order", Order, "按 target 读订单，keys 为必需的字段键数组", self.order)
+        self.register("progress", Subject, "按 target 查本微信该单的接单、报价、线稿和出图进度，不切换订单", self.progress)
         self.register("quote", Subject, "按 target 读本微信可见报价行", self.quote)
         self.register("render", Subject, "按 target 读出图状态", self.render)
         self.register("assets", Assets, "q 是当前消息里的素材检索词", self.assets)
@@ -191,6 +193,11 @@ class Workbench(DesignSession):
         if not plan.row:
             raise SelectionNeeded(plan)
         return plan.row
+
+    def progress(self, call):
+        with self.db() as con:
+            row = self.subject(con, call.target)
+            return {"progress": work.progress(con, self.binding["generation"], row)}
 
     def order(self, call):
         if any(k not in FIELDS for k in call.keys):

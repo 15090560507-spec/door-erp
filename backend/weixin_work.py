@@ -10,6 +10,10 @@ RETENTION = 7 * 86400
 
 
 def cleanup(con, now):
+    con.execute("""DELETE FROM agent_outputs WHERE created<=? OR NOT EXISTS (
+        SELECT 1 FROM drafts d JOIN bindings b ON b.generation=d.generation AND b.uid=d.uid
+        WHERE d.generation=agent_outputs.generation AND d.id=agent_outputs.draft_id
+        AND json_extract(d.content,'$.turn')=agent_outputs.turn)""", (now - RETENTION,))
     con.execute("""DELETE FROM agent_work WHERE updated<=? OR NOT EXISTS (
         SELECT 1 FROM drafts d JOIN bindings b ON b.generation=d.generation AND b.uid=d.uid
         WHERE d.generation=agent_work.generation AND d.id=agent_work.draft_id
@@ -57,6 +61,63 @@ def day(row):
 
 def stage(row):
     return "试算未保存" if row["payload"] else "待补门体单价"
+
+
+def handoff(con, generation, draft_id, turn, kind):
+    """Record what ERP returned, not a file, approval, prompt, or claim of Weixin delivery."""
+    con.execute("INSERT OR REPLACE INTO agent_outputs VALUES (?,?,?,?,?)",
+                (generation, draft_id, turn, kind, int(time.time())))
+
+
+def returned_on(con, generation, kind, date):
+    """Resolve a delivery day in the binding's own current versions, never by ERP creation time."""
+    rows = con.execute("""SELECT o.draft_id, o.created FROM agent_outputs o
+        JOIN drafts d ON o.draft_id=d.id AND o.generation=d.generation
+        WHERE o.generation=? AND o.kind=? AND o.turn=json_extract(d.content,'$.turn') AND o.created>?""",
+        (generation, kind, int(time.time()) - RETENTION))
+    return {r["draft_id"] for r in rows if datetime.fromtimestamp(r["created"], tasks.CHINA).date() == date}
+
+
+def progress(con, generation, row, *, unfinished=None):
+    """Project one resolved order's live work, separately from its short chat history."""
+    if not row or row["generation"] != generation:
+        return {}
+    draft = json.loads(row["content"])
+    key = (generation, row["id"], draft["turn"])
+    now = int(time.time())
+    result = {"order": "ERP" if draft.get("taskId") else "草稿"}
+    if draft.get("question"):
+        result["needsFields"] = True
+    outputs = con.execute("SELECT kind,created FROM agent_outputs WHERE generation=? AND draft_id=? "
+                          "AND turn=? AND created>? ORDER BY rowid DESC", (*key, now - RETENTION))
+    recent = [{"kind": r["kind"], "day": datetime.fromtimestamp(r["created"], tasks.CHINA).date().isoformat()}
+              for r in outputs]
+    if recent:
+        result["returned"] = recent
+    pending = [r[0] for r in con.execute("SELECT kind FROM agent_jobs WHERE generation=? AND draft_id=? "
+                                         "AND turn=? AND expires>? ORDER BY rowid", (*key, now))]
+    if pending:
+        result["numbered"] = pending
+    if con.execute("SELECT 1 FROM order_revisions WHERE generation=? AND draft_id=? AND expires>?",
+                   (generation, row["id"], now)).fetchone():
+        result["revision"] = "待核对，未写入"
+    quote = con.execute("SELECT needs_edit FROM quote_offers WHERE draft_id=? AND quote_id IS NULL AND expires>?",
+                        (row["id"], now)).fetchone()
+    if quote:
+        result["quote"] = "待补明细" if quote["needs_edit"] else "试算待确认"
+    elif entry := (entries(con, generation) if unfinished is None else unfinished).get(row["id"]):
+        result["quote"] = stage(entry)
+    elif con.execute("SELECT 1 FROM quote_log WHERE draft_id=? AND turn=?", key[1:]).fetchone():
+        result["quote"] = "有保存记录，取用前需核对"
+    effect = con.execute("SELECT offer<>'' AND expires>? AS awaiting, task_id<>'' OR back_id<>'' AS requested "
+                         "FROM effects WHERE draft_id=?", (now, row["id"])).fetchone()
+    if effect and effect["awaiting"]:
+        result["render"] = "方案待确认"
+    elif con.execute("SELECT 1 FROM deliveries WHERE draft_id=? AND expires>?", (row["id"], now)).fetchone():
+        result["render"] = "等待取图"
+    elif effect and effect["requested"]:
+        result["render"] = "有渲染请求，结果需核对"
+    return result
 
 
 def context(work, active_id):

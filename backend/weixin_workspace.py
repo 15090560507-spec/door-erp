@@ -56,21 +56,38 @@ def cleanup(con):
                 "(SELECT generation FROM bindings)", (int(time.time()),))
 
 
-def save(con, generation, report):
+def save(con, generation, report, *, goal=None):
+    query = dict(report.query)
+    if report.picks and goal:
+        # A one-turn hint only. No prior operation arguments, prices or permissions.
+        revision, = con.execute("SELECT revision FROM bindings WHERE generation=?", (generation,)).fetchone()
+        query["_selection"] = {"goal": goal, "revision": revision + 1}
     con.execute("INSERT OR REPLACE INTO agent_results VALUES (?,?,?,?)",
-                (generation, json.dumps(report.query), json.dumps(report.picks), int(time.time()) + 1800))
+                (generation, json.dumps(query), json.dumps(report.picks), int(time.time()) + 1800))
+
+
+def cursor(con, generation):
+    row = con.execute("SELECT r.query,r.picks,b.revision FROM agent_results r LEFT JOIN bindings b USING(generation) "
+                      "WHERE r.generation=? AND r.expires>?",
+                      (generation, int(time.time()))).fetchone()
+    if not row:
+        return None, [], None
+    query = json.loads(row[0])
+    hint = query.pop("_selection", {})
+    goal = hint.get("goal") if hint.get("revision") == row[2] else None
+    return query, json.loads(row[1]), goal
 
 
 def last(con, generation):
-    row = con.execute("SELECT query,picks FROM agent_results WHERE generation=? AND expires>?",
-                      (generation, int(time.time()))).fetchone()
-    return (json.loads(row[0]), json.loads(row[1])) if row else (None, [])
+    return cursor(con, generation)[:2]
 
 
 def context(con, generation):
-    query, picks = last(con, generation)
+    query, picks, goal = cursor(con, generation)
     # The user's filters are sufficient; don't send any rows from the result set.
-    return {"filters": query, "selectable": len(picks)} if query is not None else None
+    if query is None:
+        return None
+    return {"filters": query, "selectable": len(picks), **({"goal": goal} if goal else {})}
 
 
 def selected(con, generation, index):
