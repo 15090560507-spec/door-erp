@@ -18,10 +18,15 @@ VISION = {"visionModel": "model", "visionBaseUrl": "baseUrl",
           "visionEndpointPath": "endpointPath", "visionKey": "apiKey"}
 WEIXIN = {"weixinModel": "model", "weixinBaseUrl": "baseUrl",
           "weixinEndpointPath": "endpointPath", "weixinKey": "apiKey"}
+# Only the authenticated browser adapter sets this. The planner also runs in
+# worker threads, so a process-wide mode flag would mix simultaneous requests.
+assistant_page = ContextVar("assistant_page", default="")
 
 
 def weixin_config(config):
     """Pick one complete connection. Never borrow a key or silently fall back across providers."""
+    if assistant_page.get():
+        return {dest: config.get(dest, "") for dest in WEIXIN.values()}
     if config.get("weixinMode") == "custom":
         cfg = {dest: config.get(src, "") for src, dest in WEIXIN.items()}
     else:

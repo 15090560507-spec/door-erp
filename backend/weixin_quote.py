@@ -110,7 +110,7 @@ def rate_answer(text, *, explicit=False):
     # anchored: a dimension, accessory, second number or negation must not pass.
     value = re.sub(r"(?:门体)?单价$", "", value)
     match = re.fullmatch(
-        rf"(?:门体)?(?:单价)?(?:每{UNIT})?(?:按|是|为|:)?[¥￥]?"
+        rf"(?:门体)?(?:单价)?(?:(?:每|一){UNIT})?(?:按|是|为|:)?[¥￥]?"
         rf"([0-9]{{1,7}}(?:\.[0-9]{{1,2}})?|[零〇一二两三四五六七八九十百千万]+(?:点[零一二三四五六七八九]{{1,2}})?)"
         rf"元?((?:/|一|每)?{UNIT})?", value)
     if not match:

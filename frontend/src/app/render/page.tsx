@@ -1,6 +1,7 @@
 "use client";
 
 import { ClipboardEvent, useEffect, useMemo, useRef, useState } from "react";
+import { useAssistantTask } from "@/hooks/useAssistantTask";
 import { ImagePlus, Trash2, X } from "lucide-react";
 import RenderChat from "@/components/RenderChat";
 import "./chat.css";
@@ -110,6 +111,7 @@ export default function RenderPage() {
   const [lineArtSource, setLineArtSource] = useState<"task" | "dxf" | "upload" | "direct">("direct");
   const [drawingTasks, setDrawingTasks] = useState<TaskItem[]>([]);
   const [selectedDrawingTaskId, setSelectedDrawingTaskId] = useState("");
+  useAssistantTask(lineArtSource === "task" ? selectedDrawingTaskId : null);
   const [orderSheet, setOrderSheet] = useState<File | null>(null);
   const [dxfFile, setDxfFile] = useState<File | null>(null);
   const [lineArtExtraction, setLineArtExtraction] = useState<LineArtExtraction | null>(null);

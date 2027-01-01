@@ -1679,6 +1679,21 @@ def test_rate_answer_keeps_final_digit():
     assert pricing.rate_answer("一千四百八十一元每平") == 1481
 
 
+def test_price_before_unit_or_after_unit_and_negative_scope(preview, quotes, monkeypatch):
+    assert pricing.rate_answer("一平方米按两千三") == 2300
+    assert pricing.rate_answer("一平1500到1600") is None
+    assert pricing.rate_answer("一平1500，另一平1600") is None
+    assert pricing.rate_answer("一平板门1500") is None
+    send, render, _, model = preview
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    model.side_effect = [decision(tool={"name": "price", "unitPrice": 1500}),
+                         decision(tool={"name": "price", "unitPrice": 1500,
+                                        "instruction": "门体一平一千五", "evidence": "一平一千五"})]
+    reply = send("trial", "先别出图，门体一平一千五，别保存。").json()["reply"]
+    assert "1500 元" in reply and "确认报价" in reply
+    assert not quotes.get_all() and not render.called
+
+
 def test_brain_switch_and_revise_only_the_resolved_image(preview, monkeypatch):
     send, render, line, model = preview
     send("start", "生成正面效果图订单")
@@ -2366,6 +2381,105 @@ def cad_path(reply):
     token = re.search(r"\?wx=dxf-([0-9a-f]{32})", reply)
     assert token, reply
     return PATH + "/cad/" + token[1]
+
+
+@pytest.fixture
+def browser_assistant(setup, preview, monkeypatch, tmp_path):
+    import assistant_routes
+    import main
+    client, user, model, _ = setup
+    client.app.include_router(assistant_routes.router)
+    client.app.state.create_assistant_task = main._create_assistant_task
+    monkeypatch.setattr(wx, "WEB_DATABASE", tmp_path / "web.db")
+    monkeypatch.setattr(door_intake.ai_config_db, "get", lambda: dict(
+        baseUrl="https://example.invalid", apiKey="test", model="web-model", weixinMode="custom",
+        weixinBaseUrl="https://chat.invalid", weixinKey="test", weixinModel="other-model"))
+    task = web_drawing(setup)
+    def send(text, **extra):
+        stamp = client.get("/api/assistant/state").json()["stamp"]
+        result = client.post("/api/assistant/message", headers={"Accept": "application/json, image/jpeg"},
+                             json={"stamp": stamp, "text": text, "mid": wx.secrets.token_hex(8), **extra})
+        assert result.status_code == 200, result.text
+        return result.json()
+    return task, send
+
+
+def test_browser_assistant_context_and_permissions(browser_assistant, setup):
+    task, send = browser_assistant
+    client, user, model, weixin = setup
+    model.reset_mock()
+    assert not client.get("/api/assistant/state").json()["order"]
+    first = send("ERP #" + task["id"])
+    assert first["order"]["customer"] == "台州林虹"
+    tool_reply(model, "sheet")
+    sheet = send("给我出这樘的图", page="图纸绘制")
+    assert sheet["image"].startswith("data:image/jpeg;base64,")
+    assert model.call_args.kwargs["json"]["model"] == "web-model"
+    assert dialogue_context(model)["workspace"] == "图纸绘制"
+    assert "raw-only" not in str(model.call_args) and "杭州张老板" not in str(model.call_args)
+    assert "杭州张老板" in weixin("check-wx", "查看草稿").json()["reply"]
+    assert client.post("/api/assistant/reset", json={"stamp": first["stamp"]}).status_code == 409
+    user["uid"] = "B"
+    assert client.get("/api/assistant/state").json()["turns"] == []
+    assert client.post("/api/assistant/reset", json={"stamp": sheet["stamp"]}).status_code == 409
+    user["role"] = "初审员"
+    assert client.get("/api/assistant/state").status_code == 403
+
+
+def test_browser_assistant_navigation_and_revision(browser_assistant, setup):
+    import main
+    task, send = browser_assistant
+    client, user, model, _ = setup
+    model.return_value = {"choices":[{"message":{"content":json.dumps(
+        {"navigate":"报价系统", "target":{"customer":"林虹"}})}}]}
+    result = send("打开林虹的报价页")
+    assert result["destination"] == {"page":"报价系统", "id":task["id"]}, result
+    model.side_effect = [decision(tool={"name":"revise"}),
+                         decision(fields={"sm":{"value":"内侧打胶", "quote":"内侧打胶"}})]
+    preview = send("原单批注改成内侧打胶")
+    command = approval(preview["turns"][-1]["answer"])
+    assert not main.task_db.get_task(task["id"])["history"]
+    assert "已修改 ERP 原单" in send(command)["turns"][-1]["answer"]
+    saved = main.task_db.get_task(task["id"])
+    assert "网页助手" in str(saved["history"]) and saved["params"]["sm"] == "内侧打胶"
+    assert "已修改 ERP 原单" not in send(command)["turns"][-1]["answer"]
+    result = client.post("/api/assistant/reset", json={"stamp":client.get("/api/assistant/state").json()["stamp"]})
+    assert not result.json()["turns"] and not result.json()["order"]
+    assert len(main.task_db.load_all_tasks()) == 2
+
+
+def test_browser_assistant_quote_and_render(browser_assistant, setup, quotes, preview):
+    task, send = browser_assistant
+    client, _, model, _ = setup
+    send("ERP #" + task["id"])
+    tool_reply(model, "price", unitPrice=1500)
+    reply = send("门体1500一平先让我看看")
+    assert "报价合计" in reply["turns"][-1]["answer"]
+    assert not quotes.get_by_id(1)
+    assert "image" in send("确认报价")
+    assert quotes.get_by_id(1)["doorGroups"][0]["taskId"] == task["id"]
+    tool_reply(model, "effect")
+    assert "确认" in send("这单正面渲染一下")["turns"][-1]["answer"]
+    preview[1].assert_not_called()
+    ticket, = send("确认")["deliveries"]
+    setup[1]["uid"] = "B"
+    assert client.post("/api/assistant/delivery/" + ticket).json() == {"status":"stale"}
+
+
+def test_browser_assistant_web_drafts_are_not_auto_published(browser_assistant, setup):
+    import main
+    _, send = browser_assistant
+    model = setup[2]
+    text = "杭州李老板 1800×2400 对开门 2号色"
+    answer(model, text, dhdw="杭州李老板", product_name="不锈钢镀铜门", sl="1", door_type="对开门", dw=1800, dh=2400,
+           sel_kx="右开", sel_nk="外开", has_outer=False, mshd=90, ys="2号色", zmks="平板", fmks="平板",
+           zmls="标配", fmls="标配", st_val="霸王锁体", sel_hys="三维可调合页", fingerprint_lock="无")
+    draft = send("新单：" + text)
+    assert draft["order"] and draft["order"]["customer"] == "杭州李老板" and not draft["order"]["id"], draft
+    assert len(main.task_db.load_all_tasks()) == 2
+    assert send("同步到ERP")["order"]["id"]
+    send("同步到ERP")
+    assert len(main.task_db.load_all_tasks()) == 3
 
 
 def test_workbench_editable_cad_and_owner_scope(preview, setup, monkeypatch):

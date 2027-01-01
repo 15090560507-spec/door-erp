@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth, useModule } from "@/hooks/useAuth";
+import { useAssistantTask } from "@/hooks/useAssistantTask";
 import { useDrawingDraft } from "@/hooks/useDrawingDraft";
 import { focusDrawingField } from "@/lib/focusDrawingField";
 import BusinessPermissionsPanel from "@/components/BusinessPermissionsPanel";
@@ -98,6 +99,7 @@ export default function DashboardPage() {
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [activeTask, setActiveTask] = useState<TaskItem | null>(null);
   const [entryTaskId, setEntryTaskId] = useState<string | null>(null);
+  useAssistantTask(activeTask && activeTask.id === activeTaskId ? activeTask.id : entryTaskId);
   const [weixinSource, setWeixinSource] = useState<WeixinSource>();
   const [entryFormRevision, setEntryFormRevision] = useState(0);
   const [tasks, setTasks] = useState<TaskItem[]>([]);

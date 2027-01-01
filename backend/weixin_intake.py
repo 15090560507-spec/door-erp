@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from auth import ENTRY_ROLES, require_roles, user_db
+from ai_routing import assistant_page
 from config import DATA_DIR
 from door_intake import CLARIFICATIONS, FIELDS, Intake, extract_fields, validated_jpeg, weixin_chat
 import weixin_agent
@@ -40,6 +41,7 @@ import weixin_quote_edit
 router = APIRouter(prefix="/api/door-intake/weixin")
 entry = require_roles(*ENTRY_ROLES)
 DATABASE = Path(DATA_DIR) / "weixin_intake.db"
+WEB_DATABASE = Path(DATA_DIR) / "assistant.db"
 RULES = Path(__file__).with_name("review_intake.cjs")
 RETENTION = 30 * 86400
 ERP_HOME = os.getenv("WEIXIN_ERP_URL", "https://124.223.87.161/").strip().rstrip("/") + "/"
@@ -85,7 +87,8 @@ def gateway(authorization: str = Header("")):
 
 @contextmanager
 def db():
-    con = sqlite3.connect(DATABASE)
+    # Both channels use the same tools, but never the same private working set.
+    con = sqlite3.connect(WEB_DATABASE if assistant_page.get() else DATABASE)
     con.row_factory = sqlite3.Row
     try:
         with con:
@@ -937,13 +940,20 @@ async def batch_request(binding, body, steps, app, *, rate_job=None, chosen=None
 
 @router.post("/message", dependencies=[Depends(gateway)])
 async def receive(body: Message, request: Request):
+    return await dispatch(body, request)
+
+
+async def dispatch(body: Message, request: Request):
+    """Shared business turn. Each adapter authenticates its own caller before dispatch."""
+    web = assistant_page.get()
+    destination = None
     started = time.monotonic()
     if body.delivery:
         async with peer_slot(body.peer, polling=True):
             return await poll_delivery(body, request.app.state)
     ticket = None
     body.text = body.text.strip()
-    menu = not body.images and body.text.upper().strip("。！! ") in {"菜单", "你好", "您好", "ERP", "打开ERP", "网址"}
+    menu = not web and not body.images and body.text.upper().strip("。！! ") in {"菜单", "你好", "您好", "ERP", "打开ERP", "网址"}
     if body.text == "接单状态" and not body.images:
         await run_in_threadpool(review, [], [])
         return {"reply": "西州 ERP 接单服务已连接，表单规则可用。"}
@@ -961,12 +971,12 @@ async def receive(body: Message, request: Request):
                         (MENU if menu else ERP_HOME + "?wx=drafts")}
             uid, generation = binding["uid"], binding["generation"]
             account = check_user(uid)
-            if not body.images and body.text.strip("。！! ") in {"查询绑定", "绑定状态", "查看绑定"}:
+            if not web and not body.images and body.text.strip("。！! ") in {"查询绑定", "绑定状态", "查看绑定"}:
                 count = con.execute("SELECT COUNT(*) FROM drafts WHERE uid=? AND (json_extract(content,'$.erpVersion') IS NULL "
                                     "OR json_extract(content,'$.linkedVersion') IS NOT NULL)",
                                     (uid,)).fetchone()[0]
                 return {"reply": f"已绑定 ERP 账号：{account}\n近 30 天微信草稿：{count} 份\n{ERP_HOME}?wx=drafts"}
-            if body.text.startswith("绑定"):
+            if not web and body.text.startswith("绑定"):
                 return {"reply": f"此微信已有绑定：{account}。更换账号前请先在原 ERP 账号解除绑定。"}
             receipt = con.execute("SELECT reply FROM receipts WHERE generation=? AND mid=?", (generation, body.mid)).fetchone()
             if receipt:
@@ -1318,6 +1328,10 @@ async def receive(body: Message, request: Request):
                     require_target=context_draft is not draft,
                     access="shared" if context_draft.get("erpVersion") else
                     "draft" if current and context_draft is draft else "none")
+                if web and "navigate" in result:
+                    return {"reply": "可以打开" + result["navigate"] + "。", "navigate": result["navigate"]}
+                if web and result.get("_destination") and result.get("_plan") and result["_plan"].view:
+                    destination = result["_destination"]
                 if "outputs" in result:
                     return await run_in_threadpool(deliver_versions, binding, body, result["outputs"], request)
                 if "steps" in result:
@@ -1774,7 +1788,11 @@ async def receive(body: Message, request: Request):
                     data = draft
             if data:
                 draft_id = secrets.token_hex(12) if switch or not draft_id else draft_id
-                if sync_form is not None or data.get("taskId"):
+                if web and publish and sync_form is not None and not data.get("taskId"):
+                    task = request.app.state.create_assistant_task(sync_form)
+                    data = weixin_tasks.snapshot(task, data["turn"] + 1)
+                    reply = f"已创建绘图任务 #{task['id']}（{task['customer']}），未送审。"
+                elif not web and (sync_form is not None or data.get("taskId")):
                     sync_drawing(request.app.state, uid, account, draft_id, data, sync_form)
                     if publish and data.get("taskId") and not data["syncNote"]:
                         reply += f"\n同事可发“查看{sync_form['dhdw']}的订单”或“ERP #{data['taskId']}”。"
@@ -1802,7 +1820,7 @@ async def receive(body: Message, request: Request):
                 con.execute("INSERT OR REPLACE INTO focus VALUES (?,?)", (draft_id, action))
             if (view or data) and drawing_status(data or draft):
                 reply += "\n" + drawing_status(data or draft)
-            elif view and current and not draft["question"]:
+            elif not web and view and current and not draft["question"]:
                 reply += "\n旧草稿尚未同步。核对后可发“同步到ERP”。"
             if sheet is not None and draft_id and brain.enabled():
                 kind = "quote" if quote else "sheet" if drawing == "sheet" else "render"
@@ -1815,9 +1833,9 @@ async def receive(body: Message, request: Request):
                 elif effect and effect.jobs:
                     memory = "已提交渲染，是否返回结果以当前进度为准。"
                 brain.remember(con, generation, draft_id or "", utterance, memory)
-            if not menu and sheet is None and needs_entry(con, generation, now):
+            if not web and not menu and sheet is None and needs_entry(con, generation, now):
                 reply = f"西州 ERP（发“菜单”查看快捷入口）\n{ERP_HOME}\n\n" + reply
-            if draft_id and not (data or draft).get("erpVersion") and (view or menu or (data and not data["question"])):
+            if not web and draft_id and not (data or draft).get("erpVersion") and (view or menu or (data and not data["question"])):
                 reply += f"\n\n核对本单\n{ERP_HOME}?wx={draft_id}"
             con.execute("INSERT INTO receipts VALUES (?,?,?,?)", (generation, body.mid, now, reply))
     if effect and effect.jobs:
@@ -1840,4 +1858,6 @@ async def receive(body: Message, request: Request):
         reply, sheet = result.reply, result.image
     if sheet is not None:
         return Response(sheet, media_type="image/jpeg", headers=sheet_headers)
+    if destination and draft.get("erpVersion"):
+        return {"reply": reply, "navigate": destination, "taskId": draft["taskId"]}
     return {"reply": reply}

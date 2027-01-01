@@ -21,7 +21,7 @@ import weixin_orders
 import weixin_workspace as workspace
 import weixin_work as work
 import weixin_quote
-from ai_routing import model_header_ms, model_session, weixin_config
+from ai_routing import assistant_page, model_header_ms, model_session, weixin_config
 from door_intake import FIELDS, InvalidDecision
 
 logger = logging.getLogger(__name__)
@@ -169,7 +169,17 @@ async def converse(text, context):
         if key in state:
             state[key] = state.pop(key)
     current["agent"] = state
-    messages = [{"role": "system", "content": PROMPT + "\n可查字段：" + json.dumps(
+    prompt = PROMPT
+    if assistant_page.get():
+        current["workspace"] = assistant_page.get()
+        prompt += """
+当前渠道是 ERP 网页，身份是企业助手。上文所说的本微信指当前网页助手独立会话，不能访问微信聊天。
+workspace 是用户当前打开的模块；known 是助手选中的已保存订单或助手草稿，不代表未保存的页面输入。
+只要求前往某个页面时可返回 {"navigate":"报价系统"}。可选任务总览、图纸绘制、报价系统、效果渲染。
+要带上某张订单时另加 target 对象，用 open 的选单规则，当前单用空对象。不要生成网址。
+要实际处理业务时优先使用业务工具，不用跳转代替执行。网页新单先留草稿，由用户自行确认创建。
+"""
+    messages = [{"role": "system", "content": prompt + "\n可查字段：" + json.dumps(
         FIELDS, ensure_ascii=False, separators=(",", ":"))}]
     for pair in turns:
         if pair["question"] and pair["answer"]:
@@ -214,6 +224,11 @@ def review_decision(content, source, *, read_tools=()):
                               '多段咨询用 {"tool":{"name":"chat","answer":["段落一","段落二"]}}。') from None
     except (ValueError, RecursionError):
         raise InvalidDecision("对话 JSON 结构过深或数值过长。请精简并返回一个完整对象。") from None
+    if assistant_page.get() and isinstance(raw, dict) and "navigate" in raw:
+        if (set(raw) - {"navigate", "target"} or raw["navigate"] not in ("任务总览", "图纸绘制", "报价系统", "效果渲染")
+                or ("target" in raw and not isinstance(raw["target"], dict))):
+            raise InvalidDecision("页面跳转仅接受已列出的业务模块和可选的订单 target。")
+        return raw
     if read_tools and isinstance(raw, dict):
         raw = route_envelope(raw, source, read_tools)
         return door_intake.review_object(raw, source, weixin=True)
@@ -344,7 +359,7 @@ def adapt_call(envelope, source, *, step=False):
 
 
 def enabled():
-    return os.getenv("WEIXIN_AGENT_MODE", "agent").strip().lower() != "legacy"
+    return bool(assistant_page.get()) or os.getenv("WEIXIN_AGENT_MODE", "agent").strip().lower() != "legacy"
 
 
 def cleanup(con):
@@ -739,6 +754,11 @@ def check_decision(db, binding, text, result, render, access, require_target, qu
     if plan.reply == agent.INVALID_TARGET:
         raise InvalidDecision(TARGET_FEEDBACK)
     if plan.reply == agent.UNCLEAR:
+        if tool.name == "price" and agent.NEGATION.search(tool.instruction or text):
+            raise InvalidDecision("单价试算的指令含否定或条件。请区分用户要做的事与明确排除的事。"
+                                  "若存在独立且肯定的报价请求，instruction 逐字摘录完整报价分句，"
+                                  "evidence 摘录本单单价和单位。price 只试算不保存。"
+                                  "不得删去针对报价本身的否定或条件，不确定时用 clarify 追问。")
         raise InvalidDecision("无法校验工具或参数。沿用当前单时省略 target；在上次出图上调整仅返回 "
                               '{"tool":{"name":"edit"}}。出图加外观用 render，'
                               "报价修改用 quote_edit。不能确定时用 clarify 提出一个具体问题。")
@@ -836,6 +856,13 @@ async def decide(db, binding, body, turns, ask, *, has_quote=False, render=None,
                     isinstance(result.get("tool"), dict) and result["tool"].get("name") == "clarify"):
                 raise InvalidDecision("不能只处理部分任务。")
             if not entry:
+                if assistant_page.get() and "navigate" in result:
+                    if "target" not in result and not require_target and not agent.mentioned_customers(body.text):
+                        return result
+                    query = {"tool": {"name": "open", "target": result.get("target", {})}, "fields": [], "questions": []}
+                    checked = await run_in_threadpool(check_decision, db, binding, body.text, query, render,
+                                                      access, require_target)
+                    return {**checked, "_destination": result["navigate"]}
                 outputs = session.delivery(result)
                 if outputs is not None:
                     return {"outputs": outputs}

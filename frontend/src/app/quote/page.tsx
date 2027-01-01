@@ -1,6 +1,8 @@
 "use client";
 
 import { useState, useCallback, useEffect, useRef } from "react";
+import { useAssistantTask } from "@/hooks/useAssistantTask";
+import { registerNavigationGuard } from "@/lib/navigationGuard";
 import type {
   Accessory,
   QuoteDoorGroup,
@@ -149,6 +151,7 @@ export default function QuotePage() {
   const [quoteDate, setQuoteDate] = useState(localDateYmd);
   const [noticeText, setNoticeText] = useState(DEFAULT_QUOTE_NOTICE_TEXT);
   const [doorGroups, setDoorGroups] = useState<QuoteDoorGroup[]>([createQuoteGroup()]);
+  useAssistantTask(doorGroups.length === 1 ? doorGroups[0].taskId : null);
   const [trimMetricsByGroup, setTrimMetricsByGroup] = useState<Record<number, QuoteTrimMetrics>>({});
   const [drawingTasks, setDrawingTasks] = useState<TaskItem[]>([]);
   const [rememberQuote, setRememberQuote] = useState(true);
@@ -162,10 +165,14 @@ export default function QuotePage() {
   // Status
   const [status, setStatus] = useState("");
   const [currentQuoteId, setCurrentQuoteId] = useState<number | null>(null);
-  const [quoteDirty, setQuoteDirty] = useState(true);
+  const [quoteDirty, setQuoteDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportingType, setExportingType] = useState("");
+
+  useEffect(() => registerNavigationGuard(() =>
+    !saving && (!quoteDirty || window.confirm("当前报价有未保存的修改，确定放弃修改并离开吗？"))
+  ), [quoteDirty, saving]);
 
   function showFeedback(tone: QuoteFeedback["tone"], title: string, message: string) {
     setStatus(message);
@@ -629,7 +636,7 @@ export default function QuotePage() {
     setDoorGroups([createQuoteGroup()]);
     setRememberQuote(true);
     setCurrentQuoteId(null);
-    setQuoteDirty(true);
+    setQuoteDirty(false);
     setStatus("表单已清空");
   }
 

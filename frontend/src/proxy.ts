@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 
 const PROTECTED_PATHS = [
+  "/assistant",
   "/dashboard",
   "/admin",
   "/quote",
@@ -31,6 +32,7 @@ export function proxy(request: NextRequest) {
 
 export const config = {
   matcher: [
+    "/assistant/:path*",
     "/dashboard/:path*",
     "/admin/:path*",
     "/quote/:path*",

@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useMemo, useState, type ComponentType, type MouseEvent } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import {
+  Bot,
   BadgeCheck,
   Calculator,
   ChevronDown,
@@ -31,6 +32,7 @@ import {
   X,
 } from "lucide-react";
 import { useAuth, useModule } from "@/hooks/useAuth";
+import { canUseAssistant } from "@/hooks/useAssistantTask";
 import { canAccessManagement, MANAGEMENT_MODULES } from "@/lib/managementAccess";
 import { MODULE_OPTIONS, type ModuleName } from "@/lib/types";
 import { requestAppNavigation } from "@/lib/navigationGuard";
@@ -113,7 +115,8 @@ export default function TopNav({ collapsed, mobileOpen, onCloseMobile, onOpenMob
   const pinnedItems = availableItems.filter((item) => pinned.includes(item.module));
   const pathModule = moduleFromPath(pathname);
   const activeModule = pathname.startsWith("/dashboard") ? dashboardModule : (pathModule || dashboardModule);
-  const activeTitle = MODULE_OPTIONS.find((item) => item.module === activeModule)?.title || activeModule;
+  const assistantActive = pathname === "/assistant";
+  const activeTitle = assistantActive ? "AI 企业助手" : MODULE_OPTIONS.find((item) => item.module === activeModule)?.title || activeModule;
   const businessActive = MANAGEMENT_MODULES.includes(activeModule);
 
   useEffect(() => {
@@ -166,7 +169,7 @@ export default function TopNav({ collapsed, mobileOpen, onCloseMobile, onOpenMob
 
   const renderItem = (item: { title: string; module: ModuleName }, allowPin = false) => {
     const Icon = MODULE_ICONS[item.module];
-    const active = activeModule === item.module;
+    const active = !assistantActive && activeModule === item.module;
     const isPinned = pinned.includes(item.module);
     const href = moduleRoute(item.module);
     return (
@@ -221,6 +224,18 @@ export default function TopNav({ collapsed, mobileOpen, onCloseMobile, onOpenMob
         </div>
 
         <nav className="app-sidebar__nav">
+          {canUseAssistant(user?.role) && <section className="app-sidebar__group">
+            <Link href="/assistant" className={assistantActive ? "app-sidebar__item is-active" : "app-sidebar__item"}
+              aria-label="AI 企业助手" aria-current={assistantActive ? "page" : undefined} title="AI 企业助手"
+              onClick={async event => {
+                event.preventDefault();
+                onCloseMobile();
+                if (await requestAppNavigation()) router.push("/assistant");
+              }}>
+              <span className="app-sidebar__icon"><Bot size={20} /></span>
+              <span className="app-sidebar__label">AI 企业助手</span>
+            </Link>
+          </section>}
           {pinnedItems.length > 0 && (
             <section className="app-sidebar__group">
               <div className="app-sidebar__group-title"><Pin size={12} /><span>已固定</span></div>

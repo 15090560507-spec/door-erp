@@ -55,6 +55,7 @@ from quote_routes import quote_router, quote_db
 from reference_pattern_routes import router as reference_pattern_router
 from door_intake import router as door_intake_router
 import weixin_intake
+import assistant_routes
 import weixin_tasks
 from weixin_revision import LABELS as ORDER_FIELD_LABELS
 from workshop_notes import LENGTH_PRODUCT_NAMES, SIMPLE_PRODUCT_NAMES, combined_notes, overlaps
@@ -115,6 +116,7 @@ app.include_router(quote_router)
 app.include_router(reference_pattern_router)
 app.include_router(door_intake_router)
 app.include_router(weixin_intake.router)
+app.include_router(assistant_routes.router)
 app.include_router(render_router)
 if LEGACY_PRODUCTION_ENABLED:
     app.include_router(production_router)
@@ -1431,6 +1433,15 @@ def _sync_weixin_task(form, source, task_id, account, *, explicit_date=True):
 app.state.sync_weixin_task = _sync_weixin_task
 
 
+def _create_assistant_task(form):
+    task = _new_drawing_task(TaskCreateRequest(params=form))
+    task_db.add_task(task)
+    return task
+
+
+app.state.create_assistant_task = _create_assistant_task
+
+
 def _parameter_update(task, params, actor):
     _validate_task_params(params)
     update = {"params": params, **_task_summary_from_params(params)}
@@ -1445,7 +1456,8 @@ def _confirm_weixin_revision(task_id, expected, patch, uid):
         actor = weixin_intake.check_user(uid)
         if weixin_tasks.edit_version(task) != expected or weixin_tasks.edit_block(task):
             raise HTTPException(409, "原单已变更，请重新核对。")
-        update = _parameter_update(task, {**task["params"], **patch}, "微信确认修改 · " + actor)
+        channel = "网页助手" if assistant_routes.assistant_page.get() else "微信"
+        update = _parameter_update(task, {**task["params"], **patch}, channel + "确认修改 · " + actor)
         if "history" not in update:
             raise HTTPException(409, "未发现有效修改。")
         return update
