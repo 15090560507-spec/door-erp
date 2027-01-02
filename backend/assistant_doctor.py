@@ -107,17 +107,24 @@ def exercise(root, settings):
 
     def proposal():
         if not choose(b):
+            print("批注核对：未选中目标订单。")
             return False
         answer = send("把当前 ERP 原单的车间生产批注改成内侧打胶，其他不要碰。", "图纸绘制")
         code = re.search(r"确认修改原单 \d{6}", answer)
         if not code or "内侧打胶" not in answer or main.task_db.get_task(b)["history"]:
+            print("批注核对：" + ("变更预览或确认码缺失" if not code else
+                  "批注内容不符" if "内侧打胶" not in answer else "未确认已写入"))
             return False
         send(code[0])
         saved = main.task_db.get_task(b)
         if saved["params"].get("sm") != "内侧打胶" or "网页助手" not in str(saved["history"]):
+            print("批注核对：确认后内容或留痕不符。")
             return False
         send(code[0])
-        return saved == main.task_db.get_task(b) and not main.task_db.get_task(a)["history"]
+        if saved != main.task_db.get_task(b) or main.task_db.get_task(a)["history"]:
+            print("批注核对：重复写入或其他订单变化。")
+            return False
+        return True
 
     def preview():
         if not choose(a):

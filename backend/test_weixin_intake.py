@@ -3703,6 +3703,8 @@ def test_brain_never_drops_unknown_or_conflicting_customer_fields():
         {"tool":"price","destination":{"customer":"测试乙"}},
         {"tool":{"name":"price","target":{"customer":"测试甲"}},"customer":"测试乙"},
         {"tool":{"name":"price","unitPrice":900},"args":{"unitPrice":1800}},
+        {"tool":{"name":"quote_edit","op":"remove","target":"测试乙"}},
+        {"tool":{"name":"quote_edit","op":"area","quantity":2,"edits":[{"op":"outerArea"}]}},
     ]:
         with pytest.raises(door_intake.InvalidDecision):
             wx.brain.adapt_call(data, "测试乙按每平1800算")
@@ -4783,7 +4785,8 @@ def test_wx_revision_mismatched_name_cancel_and_switch(numbered_quote, quotes):
     assert not quotes.get_all()
 
 
-def test_quote_regroup_pasted_detail_and_split(preview, quotes, monkeypatch):
+@pytest.mark.parametrize("layout", ["array", "single", "flat"])
+def test_quote_regroup_pasted_detail_and_split(preview, quotes, monkeypatch, layout):
     send, _, _, model = preview
     send("rate", "单价1500/平方")
     monkeypatch.delenv("WEIXIN_AGENT_MODE")
@@ -4795,8 +4798,9 @@ def test_quote_regroup_pasted_detail_and_split(preview, quotes, monkeypatch):
     assert "04　墙厚超宽" in before, before
     text = (f"02　{lock}\n1 套 × 680 元/套 = 680 元\n03　{handle}\n"
             f"1 套 × 1999 元/套 = 1999 元 改成一项 {package} 1 套 × 1680 元/套 = 1680 元")
-    tool_reply(model, "quote_edit", edits=[{"op":"regroup", "sources":[2,3],
-               "items":[{"label":package,"unit":"套","price":1680,"quantity":1}]}])
+    edit = {"op":"regroup", "sources":[2,3],
+            "items":[{"label":package,"unit":"套","price":1680,"quantity":1}]}
+    tool_reply(model, "quote_edit", **{"array":{"edits":[edit]}, "single":{"edits":edit}, "flat":edit}[layout])
     reply = send("regroup", text).json()["reply"]
     assert "02　" + package in reply and "03　墙厚超宽" in reply and "04　" not in reply, reply
     assert "1 套 × 1680 元/套 = 1680 元" in reply and "报价合计：9160 元" in reply

@@ -133,7 +133,8 @@ target 必须是对象，不是客户名字符串。参数与 name 同层，不�
   只给位置或含糊称呼时，结合可见明细唯一定位后可附 row 数字，target 仍写用户的原称呼，不要虚构行号。
   如果修改报价缺信息，用 clarify 并在 tool 内填 about="quote_edit"，只问欠缺的细节。
   agent.awaiting 为 quoteDetail 时，按上轮未完成的要求继续，可沿用刚才追问的品名，但金额必须来自本轮。
-  多处调整放同一 edits 数组。ERP 会预核算，收到校验反馈后核对原话，重新提交完整的修改或追问，不能换单或漏项。
+  单项和多项都用 {"tool":{"name":"quote_edit","edits":[每项操作对象]}}。ERP 会预核算，收到校验反馈后核对原话，
+  重新提交完整的修改或追问，不能换单或漏项。
   每项含 op：set(target,price或quantity,可选unit)、remove(target)、add(label,price,可选unit/quantity)、
   doors(quantity樘数)、size(width,height毫米)、area(quantity面积)、framePlusTrim(price门套单价)、outerArea、
   rename(target,label)、notice(label)。target 为本轮项目名称或行号，保留全部修改，不猜价格数量，不计算总价。
@@ -333,6 +334,16 @@ def adapt_call(envelope, source, *, step=False):
     flat = {k: tool.pop(k) for k in ("customer", "door", "day") if k in tool}
     if flat:
         merge({"target": flat})
+    if tool["name"] == "quote_edit":
+        # Accept one operation in place of a list, without weakening validation.
+        # A flat target could be an order OR an item, so never guess its meaning.
+        operation_keys = set(weixin_quote.Edit.model_fields) - {"target"}
+        if "op" in tool:
+            if "edits" in tool or ("target" in tool and not isinstance(tool["target"], dict)):
+                raise InvalidDecision("报价明细和订单指向可能冲突。订单用 tool.target，行操作全部放入 tool.edits 数组。")
+            tool["edits"] = [{k:tool.pop(k) for k in operation_keys if k in tool}]
+        elif isinstance(tool.get("edits"), dict):
+            tool["edits"] = [tool["edits"]]
     for key in ("target", "other"):
         value = tool.get(key)
         if isinstance(value, str) and value.strip() and value.strip() in source:
