@@ -77,6 +77,9 @@
 .ea-welcome { text-align: center; padding-block: 24px; }
 .ea-welcome > svg { margin: 0 auto 13px; }
 .ea-welcome h2 { font-weight: 600; font-size: 25px; }
+.ea-welcome h2, .ea-composer .ea-note span { overflow-wrap: anywhere; }
+.ea-composer .ea-note { padding: 0 6px 8px; }
+.ea-composer .ea-note svg { flex: none; color: var(--ea-blue); }
 .ea-examples { margin-top: 20px; display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px; }
 .ea-examples button { border: 1px solid var(--ea-line); padding: 5px 12px; color: #505663; font-size: 13px; }
 .ea-turn { margin-bottom: 26px; }

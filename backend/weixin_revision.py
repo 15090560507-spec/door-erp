@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
 import weixin_tasks as tasks
+import assistant_memory
 from door_intake import DIMENSIONS, FIELDS
 from models import CADRequest
 from workshop_notes import automatic_notes
@@ -119,7 +120,7 @@ def live(row):
     return None
 
 
-async def control(db, body, app, check_user):
+async def control(db, body, app, check_user, *, expected=None):
     """Handle approvals outside model routing, binding them to one peer, draft, and live version."""
     command = body.text
     explicit = command.startswith("确认修改原单") or command in {"预览修改稿", "取消修改"}
@@ -127,6 +128,8 @@ async def control(db, body, app, check_user):
         return None
     with db() as con:
         binding = con.execute("SELECT * FROM bindings WHERE peer=?", (body.peer,)).fetchone()
+        if expected is not None and binding != expected:
+            raise HTTPException(409, "订单进度已变，请重新核对修改内容。")
         if not binding:
             return None
         uid, generation = binding["uid"], binding["generation"]
@@ -160,6 +163,7 @@ async def control(db, body, app, check_user):
             else:
                 tasks.reconcile(con)
                 con.execute("UPDATE drafts SET updated=? WHERE id=?", (int(time.time()), row["draft_id"]))
+                assistant_memory.publish(con, row["draft_id"], select=True)
                 reply = f"已修改 ERP 原单 #{task['id']}（{task['customer']}），修改记录已保存。可发「查看草稿」核对。"
         if consume:
             con.execute("DELETE FROM order_revisions WHERE generation=?", (generation,))

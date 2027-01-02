@@ -39,11 +39,13 @@ class Turn(Cursor):
     images: list[str] = Field(default_factory=list, max_length=3)
 
 
-def session(con, uid, expected=None):
+def session(con, uid, expected=None, *, fresh=False):
     # Neither a browser-supplied user id nor a Weixin token is a session key.
     engine.check_user(uid)
     peer = engine.digest("browser:" + uid)
-    con.execute("INSERT OR IGNORE INTO bindings VALUES (?,?,?,0)", (peer, uid, secrets.token_hex(16)))
+    created = con.execute("INSERT OR IGNORE INTO bindings VALUES (?,?,?,0)", (peer, uid, secrets.token_hex(16)))
+    if created.rowcount:
+        engine.shared.pull(con, uid, fresh=fresh)
     row = con.execute("SELECT * FROM bindings WHERE peer=? AND uid=?", (peer, uid)).fetchone()
     con.execute("""CREATE TABLE IF NOT EXISTS web_turns (
         generation TEXT, mid TEXT, created INTEGER, question TEXT, answer TEXT,
@@ -75,7 +77,12 @@ def current_order(con, generation):
             actions.append("确认生成效果图")
         if not data.get("taskId") and not data.get("question") and not actions:
             actions.append("同步到ERP")
+    progress = engine.work.progress(con, generation, row)
+    incoming = data.get("taskId") and con.execute(
+        "SELECT 1 FROM hub.checkpoints WHERE uid=? AND task=? AND version=? AND web=0 AND selected=1",
+        (row["uid"], data["taskId"], data.get("erpVersion"))).fetchone()
     return {"id": data.get("taskId", ""), "customer": values.get("dhdw", ""), "actions": actions,
+            "fromWeixin": bool(incoming), "quoteStage": progress.get("quote", ""),
             "door": values.get("door_type", ""), "width": values.get("dw"), "height": values.get("dh"),
             "color": values.get("ys", ""), "handle": values.get("handle_size", ""),
             "project": values.get("gdmc", ""), "question": data.get("question", "")}
@@ -108,6 +115,9 @@ async def reset(body: Cursor, uid=Depends(browser)):
                           "order_revisions", "quote_choices", "paired_renders", "cad_links", "receipts"):
                 con.execute(f"DELETE FROM {table} WHERE generation=?", (row["generation"],))
             con.execute("DELETE FROM bindings WHERE uid=?", (uid,))
+            # A blank conversation has no active customer. The user can still
+            # retrieve their structured ERP work by explicitly choosing a task.
+            session(con, uid, fresh=True)
         # Run the engine's orphan cleanup for linked files, pending quotes and swatches.
         return state(uid)
 
@@ -162,7 +172,7 @@ async def message(body: Turn, request: Request, uid=Depends(browser)):
         msg = engine.Message(peer=row["peer"], mid=body.mid, text=body.text, images=body.images, auto_delivery=True)
         token = assistant_page.set(body.page)
         try:
-            result = await engine.dispatch(msg, request)
+            result = await engine.dispatch(msg, request, expected=row)
         finally:
             assistant_page.reset(token)
         answer, extra = unpack(result)

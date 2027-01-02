@@ -25,7 +25,8 @@ def exercise(root, settings):
     import weixin_intake as wx
     from rendering import service
 
-    if Path(config.DATA_DIR).resolve() != root or not wx.WEB_DATABASE.resolve().is_relative_to(root):
+    if Path(config.DATA_DIR).resolve() != root or not all(
+            path.resolve().is_relative_to(root) for path in (wx.WEB_DATABASE, wx.DATABASE)):
         raise RuntimeError("未隔离业务数据")
     calls = 0
     real_request = door_intake.request_model
@@ -144,6 +145,45 @@ def exercise(root, settings):
         answer = send("帮我找下现在还没报价的待绘制任务，都列出来。")
         return all(term in answer for term in ("星澜样板厂", "远舟样板厂", "待绘制", "未报价"))
 
+    wx_api = "/api/door-intake/weixin"
+    gateway = secrets.token_hex(32)
+    os.environ.update(WEIXIN_INTAKE_TOKEN=gateway, WEIXIN_AGENT_MODE="agent")
+    peer = secrets.token_hex(32)
+
+    def weixin(text):
+        return client.post(wx_api + "/message", headers={"Authorization":"Bearer " + gateway},
+                           json={"peer":peer, "mid":secrets.token_hex(12), "text":text}).raise_for_status().json()["reply"]
+
+    def crossover():
+        nonlocal state
+        code = client.post(wx_api + "/code").raise_for_status().json()["command"]
+        if "已绑定" not in weixin(code) or not choose(b):
+            return False
+        history = state["turns"]
+        if "星澜样板厂" not in weixin("ERP #" + a):
+            return False
+        stale = client.post(api + "/message", json={"stamp": state["stamp"], "text":"确认报价",
+                                                    "mid":secrets.token_hex(12)})
+        state = client.get(api + "/state").raise_for_status().json()
+        return (stale.status_code == 409 and selected(a) and state["order"]["fromWeixin"]
+                and not state["order"]["actions"] and state["turns"] == history and other_user())
+
+    def web_to_weixin():
+        nonlocal state
+        if not choose(b):
+            return False
+        history = state["turns"]
+        answer = weixin("刚才那份试算，额外列一项搬运费，一趟两百元，先不要保存。")
+        state = client.get(api + "/state").raise_for_status().json()
+        return ("搬运" in answer and "报价合计：6200 元" in answer and "远舟样板厂" in answer
+                and selected(b) and state["turns"] == history and not state["order"]["actions"]
+                and state["order"]["quoteStage"] == "试算未保存" and not main.quote_db.get_all())
+
+    def weixin_to_web():
+        answer = send("把刚才加的搬运费改成每趟三百，其他照旧。")
+        return ("搬运" in answer and "报价合计：6300 元" in answer and selected(b)
+                and "确认报价" in state["order"]["actions"] and not main.quote_db.get_all())
+
     cases = [
         ("网页选单", lambda: choose(a)),
         ("账号隔离", other_user),
@@ -166,6 +206,10 @@ def exercise(root, settings):
             ("打断出图换人报价", switch_and_quote),
             ("多条件筛选", job_list),
         ])
+    cases.append(("跨端换单、私聊隔离和旧页面拦截", crossover))
+    if settings:
+        cases.extend([("网页试算转微信追加服务费", web_to_weixin),
+                      ("微信明细转网页改价并重新核对", weixin_to_web)])
     failed = []
     for title, run in cases:
         start, before = time.monotonic(), calls

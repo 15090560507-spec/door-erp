@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
+import { isAxiosError } from "axios";
 import { ArrowUp, ArrowUpRight, Bot, Calculator, Check, ChevronRight, Download, FileText, ImagePlus,
   Images, LayoutGrid, LoaderCircle, Maximize2, MessageSquarePlus, PanelRight, Paperclip, PencilRuler,
   RefreshCw, Search, Sparkles, X } from "lucide-react";
@@ -22,6 +23,7 @@ type Destination = { page: Space; id: string };
 type Order = {
   id: string; customer: string; door: string; width?: number; height?: number;
   project: string; color: string; handle: string; actions: string[]; question: string;
+  fromWeixin?: boolean; quoteStage?: string;
 };
 type Turn = { mid: string; question: string; answer: string };
 type Session = { stamp: string; order: Order | null; turns: Turn[]; deliveries: string[] };
@@ -166,6 +168,13 @@ export default function AssistantWorkspace({ pageTask }: { pageTask: string }) {
   }, [visible, refresh]);
 
   useEffect(() => {
+    if (!visible || busy || error || text || images.length || chooseOrder) return;
+    const sync = () => void refresh();
+    window.addEventListener("focus", sync);
+    return () => window.removeEventListener("focus", sync);
+  }, [visible, busy, error, text, images.length, chooseOrder, refresh]);
+
+  useEffect(() => {
     if (!visible) return;
     function escape(e: KeyboardEvent) {
       if (e.key !== "Escape" || picture.current?.open) return;
@@ -218,7 +227,14 @@ export default function AssistantWorkspace({ pageTask }: { pageTask: string }) {
       if (!command) { setText(""); setImages([]); }
       setChooseOrder(false);
     } catch (err) {
-      setError(apiErrorMessage(err, "未收到结果，请刷新核对后再操作。"));
+      if (isAxiosError(err) && err.response?.status === 409) {
+        try {
+          receive((await api.get<Session>("/assistant/state")).data);
+          setError("进度有变化，已刷新。请核对当前订单后再发送。");
+        } catch {
+          setError("进度有变化，请刷新核对当前订单。");
+        }
+      } else setError(apiErrorMessage(err, "未收到结果，请刷新核对后再操作。"));
     } finally { setPending(""); lock.current = false; }
   }
 
@@ -294,11 +310,11 @@ export default function AssistantWorkspace({ pageTask }: { pageTask: string }) {
         <div className="ea-history" ref={history} aria-live="polite">
           <div className="ea-limit">
             {!session?.turns.length && !pending && <div className="ea-welcome">
-              <Sparkles size={29} /><h2>{loading ? "正在读取对话…" : "今天处理哪一单？"}</h2>
-              <div className="ea-examples">
+              <Sparkles size={29} /><h2>{loading ? "正在读取对话…" : order ? order.customer || "当前订单" : "今天处理哪一单？"}</h2>
+              {!order && <div className="ea-examples">
                 {["今日绘图任务总览", "哪些订单还没报价？", "核对最近一单的参数"].map(example =>
                   <button key={example} disabled={blocked} onClick={() => { setText(example); input.current?.focus(); }}>{example}</button>)}
-              </div>
+              </div>}
             </div>}
             {session?.turns.map(t => <MessageBody key={t.mid} turn={t} media={media[t.mid]} fail={setError}
               navigate={navigate} preview={url => { setPreview(url); picture.current?.showModal(); }} />)}
@@ -307,6 +323,9 @@ export default function AssistantWorkspace({ pageTask }: { pageTask: string }) {
           </div>
         </div>
         <div className="ea-composer ea-limit">
+          {order?.fromWeixin && <div className="ea-note" role="status"><RefreshCw size={14} />
+            <span>{["微信接续", subject, order.quoteStage].filter(Boolean).join(" · ")}</span>
+          </div>}
           {error && <div role="alert" className="ea-error">{error}<button aria-label="关闭提示" onClick={() => setError("")}><X size={15} /></button></div>}
           {!!order?.actions.length && <div className="ea-actions">{order.actions.map(command =>
             <button className="ea-link" key={command} disabled={blocked} onClick={() => {
@@ -347,7 +366,7 @@ export default function AssistantWorkspace({ pageTask }: { pageTask: string }) {
         {(!order || chooseOrder) ? <TaskPicker choose={select} disabled={blocked} /> : <>
           <h3>{order.customer || "新订单"}</h3><small>{order.id ? "ERP #" + order.id : "网页草稿"}</small>
           <dl>{[["项目", order.project], ["门型", order.door], ["尺寸", order.width && order.height ? order.width + " × " + order.height + " mm" : ""],
-            ["颜色", order.color], ["拉手尺寸", order.handle]].map(([key,value]) => value ? <div key={key}><dt>{key}</dt><dd>{value}</dd></div> : null)}</dl>
+            ["颜色", order.color], ["拉手尺寸", order.handle], ["报价", order.quoteStage]].map(([key,value]) => value ? <div key={key}><dt>{key}</dt><dd>{value}</dd></div> : null)}</dl>
           {order.question && <p className="ea-question">{order.question}</p>}
           {order.id && (Object.keys(spaces) as Space[]).map(name => {
             const Icon = spaces[name].icon;

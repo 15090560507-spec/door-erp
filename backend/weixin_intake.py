@@ -37,6 +37,7 @@ import weixin_revision as revision
 import weixin_review
 import weixin_quote
 import weixin_quote_edit
+import assistant_memory as shared
 
 router = APIRouter(prefix="/api/door-intake/weixin")
 entry = require_roles(*ENTRY_ROLES)
@@ -142,6 +143,7 @@ def db():
                 CREATE TABLE IF NOT EXISTS receipts (generation TEXT, mid TEXT, created INTEGER, reply TEXT,
                     PRIMARY KEY(generation,mid));
             """)
+            shared.attach(con, Path(DATABASE).with_name("assistant_work.db"))
             con.execute("BEGIN IMMEDIATE")
             # Existing task_id values are front previews; keep them usable after upgrade.
             columns = {row["name"] for row in con.execute("PRAGMA table_info(effects)")}
@@ -157,6 +159,9 @@ def db():
             con.execute("DELETE FROM drafts WHERE updated < ?", (cutoff,))
             con.execute("DELETE FROM retired_drafts WHERE updated < ?", (cutoff,))
             weixin_tasks.reconcile(con)
+            weixin_quote.init_log(con)
+            if brain.enabled():
+                shared.pull(con)
             cad.cleanup(con, int(time.time()))
             con.execute("DELETE FROM order_revisions WHERE expires<=? OR NOT EXISTS "
                         "(SELECT 1 FROM drafts d JOIN bindings b ON d.generation=b.generation AND d.uid=b.uid "
@@ -172,7 +177,6 @@ def db():
                         (int(time.time()),))
             con.execute("DELETE FROM design_refs WHERE expires<=? OR draft_id NOT IN (SELECT id FROM drafts WHERE active=1)",
                         (int(time.time()),))
-            weixin_quote.init_log(con)
             con.execute("DELETE FROM quote_questions WHERE expires<=? OR draft_id NOT IN "
                         "(SELECT id FROM drafts WHERE active=1 AND generation IN (SELECT generation FROM bindings))",
                         (int(time.time()),))
@@ -275,6 +279,8 @@ def save_from_web(uid, source, task, tasks):
         con.execute("UPDATE drafts SET content=?, updated=? WHERE id=?",
                     (json.dumps(draft, ensure_ascii=False), int(time.time()), source.id))
         con.execute("UPDATE bindings SET revision=revision+1 WHERE generation=?", (row["generation"],))
+        if brain.enabled():
+            shared.publish(con, source.id, select=bool(row["active"]))
 
 
 def delete_linked_task(tasks, task_id, source):
@@ -284,6 +290,7 @@ def delete_linked_task(tasks, task_id, source):
             if row["task_id"] == task_id or (source and task_source(row["uid"], row["id"]) == source):
                 weixin_tasks.retire(con, row)
         tasks.delete_task(task_id)
+        con.execute("DELETE FROM hub.checkpoints WHERE task=?", (task_id,))
 
 
 @router.post("/code")
@@ -301,6 +308,7 @@ def issue_code(user=Depends(entry)):
 @router.delete("/binding")
 def unbind(user=Depends(entry)):
     with db() as con:
+        shared.forget(con, user["uid"])
         con.execute("DELETE FROM codes WHERE uid=?", (user["uid"],))
         con.execute("DELETE FROM bindings WHERE uid=?", (user["uid"],))
         brain.cleanup(con)
@@ -362,6 +370,8 @@ def bind(con, peer, code):
         return "绑定码无效或已过期，请在 ERP 重新生成。"
     account = check_user(row["uid"])
     con.execute("INSERT INTO bindings VALUES (?,?,?,0)", (peer, row["uid"], secrets.token_hex(16)))
+    if brain.enabled():
+        shared.pull(con, row["uid"])
     con.execute("DELETE FROM codes WHERE uid=?", (row["uid"],))
     return f"已绑定 ERP 账号：{account}。直接发客户、门型和尺寸就可以了。也可以发“新单：客户和参数”另开一单，发“查看草稿”核对。\n\n" + MENU
 
@@ -745,6 +755,7 @@ async def poll_delivery(body, app):
         con.execute("DELETE FROM deliveries WHERE ticket=?", (body.delivery,))
         if result.image is not None and brain.enabled():
             work.handoff(con, job["generation"], job["draft_id"], draft["turn"], "render")
+            shared.publish(con, job["draft_id"])
     if result.image is None:
         return {"status": "failed", "reply": result.reply}
     return Response(result.image, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
@@ -832,6 +843,7 @@ def deliver_plan_sheet(binding, body, version, request, job=None):
             brain.remember(con, binding["generation"], version.row_id, body.text,
                            "已返回临时方案线稿。\n" + cad.describe(version))
         work.handoff(con, binding["generation"], version.row_id, version.turn, "sheet")
+        shared.publish(con, version.row_id, select=not job)
         brain.save_batch(con, binding, body.mid, [], "本条临时线稿已处理，未修改原单。")
     return Response(image, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
@@ -872,6 +884,9 @@ def deliver_versions(binding, body, outputs, request):
             # Do not persist download tokens or other customers' variants in conversation history.
             brain.remember(con, binding["generation"], outputs[0][0].row_id, body.text,
                            "\n".join(cad.describe(v) for v, _ in outputs))
+        delivered = {v.row_id for v, _ in outputs}
+        for draft_id in delivered:
+            shared.publish(con, draft_id, select=len(delivered) == 1 and not jobs)
         return brain.save_batch(con, binding, body.mid, jobs, reply)
 
 
@@ -955,6 +970,8 @@ async def batch_request(binding, body, steps, app, *, rate_job=None, chosen=None
             else:
                 cad.validate(con, binding, version)
         cad.remember_plans(con, binding["generation"], versions.values())
+        for draft_id in {v.row_id for v, _ in versions.values()}:
+            shared.publish(con, draft_id)
         return brain.save_batch(con, binding, body.mid, jobs, "\n\n".join(replies))
 
 
@@ -963,7 +980,7 @@ async def receive(body: Message, request: Request):
     return await dispatch(body, request)
 
 
-async def dispatch(body: Message, request: Request):
+async def dispatch(body: Message, request: Request, *, expected=None):
     """Shared business turn. Each adapter authenticates its own caller before dispatch."""
     web = assistant_page.get()
     destination = None
@@ -978,10 +995,12 @@ async def dispatch(body: Message, request: Request):
         await run_in_threadpool(review, [], [])
         return {"reply": "西州 ERP 接单服务已连接，表单规则可用。"}
     async with peer_slot(body.peer):
-        handled = await revision.control(db, body, request.app.state, check_user)
+        handled = await revision.control(db, body, request.app.state, check_user, expected=expected)
         if handled is not None:
             return handled
         with db() as con:
+            if expected is not None:
+                brain.stale(con, expected)
             binding = con.execute("SELECT * FROM bindings WHERE peer=?", (body.peer,)).fetchone()
             code = re.fullmatch(r"绑定\s*([0-9a-fA-F]{12})", body.text)
             if not binding:
@@ -1005,6 +1024,7 @@ async def dispatch(body: Message, request: Request):
             prior_revision = revision.pending(con, generation)
             job, chosen, notice = brain.pending_action(con, binding, body)
             if not body.images and body.text == "清空对话记忆":
+                shared.forget(con, uid)
                 con.execute("DELETE FROM agent_turns WHERE generation=?", (generation,))
                 con.execute("DELETE FROM agent_results WHERE generation=?", (generation,))
                 con.execute("DELETE FROM agent_slots WHERE generation=?", (generation,))
@@ -1549,12 +1569,14 @@ async def dispatch(body: Message, request: Request):
                 quote_action = "view"
             if quote_action in {"confirm", "view"} and "image/jpeg" not in request.headers.get("accept", ""):
                 return {"reply": "请先更新微信接单插件，再获取报价单图片。"}
-            if brain.enabled() and current and not job and isinstance(quote_action, float):
+            if (brain.enabled() and current and not job and
+                    (isinstance(quote_action, float) or quote_action in {"ask", "info", "view"} and
+                     (not previous_quote or not previous_quote["quote_id"]))):
                 with db() as con:
                     brain.stale(con, binding)
                     baseline = weixin_quote.editable_for(con, current, previous_quote)
                 if isinstance(baseline, weixin_quote.Resume):
-                    quote_action = weixin_quote.Resume(baseline.payload, quote_action)
+                    quote_action = weixin_quote.Resume(baseline.payload, quote_action) if isinstance(quote_action, float) else baseline
             quote = await weixin_quote.prepare(quote_action, previous_quote, draft if current else None,
                                                review_order, request.app.state, task_source(uid, current["id"]) if current else "")
             reply = quote.reply
@@ -1845,6 +1867,8 @@ async def dispatch(body: Message, request: Request):
             if sheet is not None and draft_id and brain.enabled():
                 kind = "quote" if quote else "sheet" if drawing == "sheet" else "render"
                 work.handoff(con, generation, draft_id, (data or draft)["turn"], kind)
+            if brain.enabled() and draft_id and not navigation_reply and not menu:
+                shared.publish(con, draft_id, select=not job)
             if not menu and not new and not job and not second and (data or drawing or quote or view or tool_action):
                 memory = "已提出修改预览，原单尚未修改。" if proposal else reply
                 if sheet is not None:
@@ -1875,6 +1899,7 @@ async def dispatch(body: Message, request: Request):
                 raise HTTPException(409, "绑定或当前订单已变化，未发送旧订单图片。")
             if result.image is not None and brain.enabled():
                 work.handoff(con, generation, draft_id, draft["turn"], "render")
+                shared.publish(con, draft_id)
         reply, sheet = result.reply, result.image
     if sheet is not None:
         return Response(sheet, media_type="image/jpeg", headers=sheet_headers)

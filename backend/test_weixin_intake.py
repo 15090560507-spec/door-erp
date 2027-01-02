@@ -2404,6 +2404,189 @@ def browser_assistant(setup, preview, monkeypatch, tmp_path):
     return task, send
 
 
+@pytest.fixture
+def central(browser_assistant, setup, monkeypatch):
+    monkeypatch.delenv("WEIXIN_AGENT_MODE")
+    task, web = browser_assistant
+    client, user, model, send = setup
+    def state():
+        return client.get("/api/assistant/state").raise_for_status().json()
+    return task, web, send, model, state
+
+
+def test_central_roundtrip_trial_and_saved_quote(central, setup, quotes):
+    task, web, send, model, state = central
+    client, user, *_ = setup
+    old = state()
+    send("choose", "ERP #" + task["id"])
+    tool_reply(model, "price", unitPrice=1500)
+    assert "8046 元" in send("rate", "内部先核算，每平1500，口头暗号甲").json()["reply"]
+    before = state()
+    assert before["order"]["id"] == task["id"] and not before["order"]["actions"]
+    assert not before["turns"] and not before["deliveries"]
+    assert client.post("/api/assistant/message", json={"stamp":old["stamp"], "mid":"oldstamp", "text":"确认报价"},
+                       headers={"Accept":"image/jpeg"}).status_code == 409
+    user["uid"] = "B"
+    assert state()["order"] is None and not state()["turns"]
+    user["uid"] = "A"
+    tool_reply(model, "quote_edit", edits=[{"op":"add", "label":"上楼费", "unit":"套", "price":300}])
+    result = web("上楼费也算上，300一套，暗号乙")
+    assert "8346 元" in result["turns"][-1]["answer"], result
+    assert "暗号甲" not in str(model.call_args) and "暗号甲" not in str(result)
+    assert not send("stale-price", "确认报价").headers.get("x-door-quote")
+    assert not quotes.get_all()
+    tool_reply(model, "quote_edit", edits=[{"op":"set", "target":"上楼费", "price":500}])
+    reply = send("edit", "刚加的上楼费改成五百").json()["reply"]
+    assert "8546 元" in reply and "上楼费" in reply, reply
+    assert "暗号乙" not in str(model.call_args)
+    assert send("save-now", "确认报价").headers["x-door-quote"] == "1"
+    tool_reply(model, "quote_info")
+    result = web("刚才保存那份的报价总额是多少")
+    assert "8546 元" in result["turns"][-1]["answer"], result
+    assert len(quotes.get_all()) == 1
+    with wx.db() as con:
+        state_json = str([dict(r) for r in con.execute("SELECT * FROM hub.checkpoints")])
+        assert all(x not in state_json for x in ("暗号", "私人备注", "request_key", "raw-only", "weixinRequest"))
+
+
+def test_central_price_slot_and_multi_customer(central, setup, quotes):
+    task, web, send, model, state = central
+    other = web_drawing(setup, "海棠木作", 1600)
+    web("ERP #" + task["id"])
+    tool_reply(model, "quote_image")
+    assert "每平方" in web("这份报价单发我")["turns"][-1]["answer"]
+    reply = send("amount", "1480").json()["reply"]
+    assert "1480 元" in reply and "台州林虹" in reply, reply
+    send("other", "ERP #" + other["id"])
+    assert state()["order"]["id"] == other["id"]
+    tool_reply(model, "price", unitPrice=900)
+    assert "4291 元" in web("每平900先算一下")["turns"][-1]["answer"]
+    tool_reply(model, "resume", target={"customer":"林虹"})
+    reply = send("back", "接着林虹未完成的报价").json()["reply"]
+    assert "1480 元" in reply and "海棠木作" not in reply, reply
+    assert state()["order"]["id"] == task["id"] and not quotes.get_all()
+
+
+def test_central_drawing_versions_and_render(central, setup, quotes, preview):
+    import main
+    task, web, send, model, state = central
+    web("ERP #" + task["id"])
+    model.side_effect = [
+        decision(inspect=[{"kind":"estimate","unitPrice":1500,"evidence":"每平1500"},
+                          {"kind":"estimate","changes":{"dw":{"add":100}},"unitPrice":1500,"evidence":"每平1500"}]),
+        decision(tool={"name":"deliver","outputs":[{"ref":"v2","format":"estimate"},{"ref":"v1","format":"estimate"}]}),
+        decision(inspect=[{"kind":"recent_plans"}]),
+        decision(inspect=[{"kind":"draft","ref":"v1","changes":{"dh":{"add":-50}}}]),
+        decision(tool={"name":"sheet","ref":"v3"}),
+    ]
+    result = web("原样跟加宽100各算一份，每平1500，宽的排前头")
+    assert "方案试算" in result["turns"][-1]["answer"]
+    assert send("sheet", "第一份再矮五公分，出临时线稿").content == b"jpg"
+    form = setup[0].app.state.render_weixin_sheet.call_args.args[0]
+    assert (form["dw"], form["dh"]) == (1900, 2930)
+    model.side_effect = None
+    tool_reply(model, "effect")
+    assert "确认" in send("img", "生成效果图").json()["reply"]
+    assert not state()["order"]["actions"] and not state()["deliveries"]
+    preview[1].assert_not_called()
+    assert send("approved", "确认").content.startswith(b"\xff\xd8")
+    tool_reply(model, "edit")
+    result = web("刚才那张效果图颜色再深一点")
+    assert "确认生成效果图" in result["order"]["actions"], result
+    assert "上一版" in result["turns"][-1]["answer"]
+    assert not main.task_db.get_task(task["id"])["history"] and not quotes.get_all()
+    preview[1].assert_called_once()
+
+
+@pytest.mark.parametrize("change", ["unbind", "edit", "delete", "expire"])
+def test_central_stale_or_unbound_never_rehydrates(central, setup, quotes, change):
+    import main
+    task, _, send, model, state = central
+    send("choose", "ERP #" + task["id"])
+    tool_reply(model, "price", unitPrice=1300)
+    assert "报价合计" in send("estimate", "每平1300先算下").json()["reply"]
+    if change == "unbind":
+        setup[0].delete(PATH + "/binding").raise_for_status()
+    elif change == "delete":
+        main.task_db.delete_task(task["id"])
+    elif change == "expire":
+        with wx.db() as con:
+            con.execute("UPDATE hub.checkpoints SET updated=0")
+    else:
+        main.task_db.update_task(task["id"], {"params":dict(task["params"], dw=2200)})
+    assert not state()["order"] and not state()["turns"] and not quotes.get_all()
+
+
+def test_central_deleted_quote_cannot_be_retrieved(central, quotes):
+    task, web, send, model, state = central
+    send("choose", "ERP #" + task["id"])
+    tool_reply(model, "price", unitPrice=1500)
+    assert "8046 元" in send("calc", "每平1500先算下").json()["reply"]
+    assert send("save", "确认报价").headers["x-door-quote"] == "1"
+    quotes.delete(1)
+    assert state()["order"]["quoteStage"] == ""
+    response = web("查看报价单")
+    assert "image" not in response and "8046" not in str(response) and not quotes.get_all()
+
+
+def test_central_unsynced_intake_stays_private(central, setup):
+    task, web, send, model, state = central
+    answer(model, "私有草稿甲", dhdw="私有草稿甲")
+    assert "请补充" in send("partial", "新单：私有草稿甲").json()["reply"]
+    assert not state()["order"] and not state()["turns"]
+    web("ERP #" + task["id"])
+    assert "私有草稿甲" in send("read", "查看草稿").json()["reply"]
+    with wx.db() as con:
+        assert "私有草稿甲" not in str([dict(r) for r in con.execute("SELECT * FROM hub.checkpoints")])
+    assert state()["order"]["id"] == task["id"]
+
+
+def test_central_blank_web_chat_then_reopen(central, setup, quotes):
+    task, web, send, model, state = central
+    send("select", "ERP #" + task["id"])
+    tool_reply(model, "price", unitPrice=1500, instruction="每平1500先看下", evidence="每平1500")
+    result = web("每平1500先看下，别存")
+    assert "8046 元" in result["turns"][-1]["answer"] and not quotes.get_all(), result
+    blank = setup[0].post("/api/assistant/reset", json={"stamp":result["stamp"]}).json()
+    assert not blank["order"] and not blank["turns"] and not state()["order"]
+    web("ERP #" + task["id"])
+    result = web("查看报价单")
+    assert "8046 元" in result["turns"][-1]["answer"] and len(result["turns"]) == 2, result
+    assert "确认报价" in result["order"]["actions"] and not quotes.get_all()
+
+
+def test_central_switch_during_inference(central, setup, quotes):
+    task, web, send, model, state = central
+    other = web_drawing(setup, "海棠木作", 1600)
+    web("ERP #" + task["id"])
+    async def delayed(*args, **kwargs):
+        switched = web("ERP #" + other["id"])
+        assert switched["order"]["id"] == other["id"]
+        return decision(tool={"name":"price", "unitPrice":1500})
+    model.side_effect = delayed
+    assert send("slow", "这单门体按每平1500算一份报价").status_code == 409
+    assert state()["order"]["id"] == other["id"]
+    with wx.db() as con:
+        assert not con.execute("SELECT 1 FROM quote_offers").fetchone()
+    assert not quotes.get_all()
+
+
+def test_central_revision_requires_origin_and_audit(central, setup):
+    import main
+    task, web, send, model, state = central
+    web("ERP #" + task["id"])
+    model.side_effect = [decision(tool={"name":"revise"}),
+                         decision(fields={"sm":{"value":"内侧打胶", "quote":"内侧打胶"}})]
+    response = web("原单车间批注改成内侧打胶")
+    code = approval(response["turns"][-1]["answer"])
+    assert "已修改 ERP 原单" not in send("wrong", code).json()["reply"]
+    assert not main.task_db.get_task(task["id"])["history"]
+    assert "已修改 ERP 原单" in web(code)["turns"][-1]["answer"]
+    assert "内侧打胶" in send("check", "查看草稿").json()["reply"]
+    history = main.task_db.get_task(task["id"])["history"]
+    assert len(history) == 1 and "网页助手" in str(history)
+
+
 def test_browser_assistant_context_and_permissions(browser_assistant, setup):
     task, send = browser_assistant
     client, user, model, weixin = setup
