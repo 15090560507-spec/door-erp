@@ -45,6 +45,7 @@ class Result:
     row_options: dict | None = None
     needs_rate: bool = False
     total: int | None = None
+    trial: dict | None = None
 
 
 def init_log(con):
@@ -343,7 +344,8 @@ def preview(app, form, task_id, price, previous=None, *, simulation=False, acces
             changes.insert(0, "接续上次未保存的明细，已重新核算。")
         calculated["changes"] = changes
     offer = None if simulation else {"payload": quote, "key": secrets.token_hex(16)}
-    return Result(format_preview(form, quote, calculated), offer, total=calculated["total"])
+    return Result(format_preview(form, quote, calculated), offer, total=calculated["total"],
+                  trial=quote if simulation else None)
 
 
 def audit_items(form, group, *, specified=False):

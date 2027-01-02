@@ -81,7 +81,7 @@ class DesignSession(Session):
             quote = self.calculate(version.form, call.unitPrice)
         except (ValueError, OSError, KeyError, RuntimeError, subprocess.SubprocessError):
             raise ToolError("试算没有完成，请核对尺寸、门套和配件。") from None
-        version = replace(version, summary=quote.reply, total=quote.total)
+        version = replace(version, summary=quote.reply, total=quote.total, trial=quote.trial)
         result = {**version.details(), "total": quote.total, "unitPrice": call.unitPrice}
         # Differences are ERP calculations, never compared across unrelated orders.
         for key, earlier in self._versions.items():

@@ -169,18 +169,35 @@ def exercise(root, settings):
         return (stale.status_code == 409 and selected(a) and state["order"]["fromWeixin"]
                 and not state["order"]["actions"] and state["turns"] == history and other_user())
 
+    def web_trial():
+        if not choose(transfer):
+            return False
+        answer = send("门体按每平1500先试算一份。")
+        print("试算路径：" + ("方案" if "方案试算" in answer else "报价") +
+              ("，有明细" if state["order"]["quoteStage"] else "，无明细"), flush=True)
+        return ("报价合计：6000 元" in answer and selected(transfer)
+                and state["order"]["quoteStage"] in {"试算未保存", "试算待确认"} and not main.quote_db.get_all())
+
     def web_to_weixin():
         nonlocal state
-        if not choose(transfer) or "报价合计：6000 元" not in send("门体按每平1500先试算一份。"):
+        if not selected(transfer) or not state["order"]["quoteStage"]:
             return False
         history = state["turns"]
         answer = weixin("刚才那份试算，额外列一项搬运费，一趟两百元，先不要保存。")
         state = client.get(api + "/state").raise_for_status().json()
-        return ("搬运" in answer and "报价合计：6200 元" in answer and "海棠样板厂" in answer
-                and selected(transfer) and state["turns"] == history and not state["order"]["actions"]
-                and state["order"]["quoteStage"] == "试算未保存" and not main.quote_db.get_all())
+        checks = {"未找到新增项": "搬运" in answer, "金额不符": "报价合计：6200 元" in answer,
+                  "客户不符": "海棠样板厂" in answer and selected(transfer), "对话串线": state["turns"] == history,
+                  "旧授权未清理": not state["order"]["actions"],
+                  "进度不符": state["order"]["quoteStage"] == "试算未保存", "意外保存": not main.quote_db.get_all()}
+        if not all(checks.values()):
+            print("微信核对：" + "、".join(name for name, ok in checks.items() if not ok) +
+                  next(("；" + s for s in ("超时", "未通过校验", "未核对", "未操作", "请核对") if s in answer), ""))
+        return all(checks.values())
 
     def weixin_to_web():
+        if not selected(transfer) or not state["order"]["fromWeixin"]:
+            print("前一步没有交回微信明细，本步不代填。")
+            return False
         answer = send("把刚才加的搬运费改成每趟三百，其他照旧。")
         return ("搬运" in answer and "报价合计：6300 元" in answer and selected(transfer)
                 and "确认报价" in state["order"]["actions"] and not main.quote_db.get_all())
@@ -201,6 +218,7 @@ def exercise(root, settings):
         # reach the approval screen. No image-provider credentials are loaded.
         wx.weixin_effect.render_db.create_model_config({"name": "测评占位", "apiKey": "not-a-real-key"})
         cases.extend([
+            ("单客户试算和可续办明细", web_trial),
             ("网页试算转微信追加服务费", web_to_weixin),
             ("微信明细转网页改价并重新核对", weixin_to_web),
             ("新对话隔离", new_conversation),

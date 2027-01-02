@@ -875,6 +875,8 @@ def deliver_versions(binding, body, outputs, request):
             con.execute("ROLLBACK TO delivery")
             return brain.save_batch(con, binding, body.mid, [], "方案明细过多，未交付，请减少本次交付数量。")
         cad.remember_plans(con, binding["generation"], outputs)
+        if len(outputs) == 1 and outputs[0][1] == "estimate":
+            work.delivered_trial(con, binding["generation"], outputs[0][0])
         for version, kind in outputs:
             if kind != "sheet":
                 work.handoff(con, binding["generation"], version.row_id, version.turn, kind)

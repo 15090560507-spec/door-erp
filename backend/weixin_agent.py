@@ -653,7 +653,7 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
     # name through the catalog, even when it matches the active customer's name:
     # the same customer may have several drawings.
     if (subject is None and shared and not target.customer and not target.day and not target.previous and not target.pick
-            and len(names) == 1):
+            and len(names) == 1 and (planned or active_name not in names or variant)):
         target = target.model_copy(update={"customer": next(iter(names))})
     if unresolved and not (target.customer.strip() or target.door or target.day or target.previous or target.pick):
         return Plan(reply="没有匹配到指定订单，请核对客户名或 ERP 任务编号。")

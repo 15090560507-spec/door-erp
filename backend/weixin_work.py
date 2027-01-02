@@ -40,6 +40,32 @@ def record(con, generation, draft_id, draft, result, action, now):
         forget(con, draft_id)
 
 
+def delivered_trial(con, generation, version):
+    """An unmodified ERP estimate can seed a new edit, never a confirmation."""
+    if not version.source or not version.trial or version.changes() or version.restored:
+        return
+    key = (generation, version.row_id, version.turn)
+    row = con.execute("""SELECT content FROM drafts WHERE generation=? AND id=?
+        AND json_extract(content,'$.turn')=?""", key).fetchone()
+    if not row:
+        return
+    draft = json.loads(row["content"])
+    task_id = draft.get("taskId")
+    if not task_id or version.source != (draft.get("erpVersion") or draft.get("linkedVersion")):
+        return
+    # A simulation is not permission to discard an edited or already approved quote.
+    if (con.execute("SELECT 1 FROM quote_offers WHERE draft_id=?", (version.row_id,)).fetchone()
+            or con.execute("SELECT 1 FROM quote_log WHERE draft_id=? AND turn=?", key[1:]).fetchone()
+            or con.execute("SELECT 1 FROM agent_work WHERE draft_id=? AND payload IS NOT NULL",
+                           (version.row_id,)).fetchone()):
+        return
+    group, = version.trial["doorGroups"]
+    trial = {**version.trial, "doorGroups": [{**group, "taskId": task_id}]}
+    con.execute("INSERT OR REPLACE INTO agent_work VALUES (?,?,?,?,?,?)",
+                (*key, int(time.time()), version.source, json.dumps(trial, ensure_ascii=False)))
+    con.execute("DELETE FROM agent_slots WHERE generation=? AND draft_id=? AND slot='unitPrice'", key[:2])
+
+
 def entries(con, generation):
     rows = con.execute("""SELECT w.*, d.content FROM agent_work w JOIN drafts d
         ON d.id=w.draft_id AND d.generation=w.generation

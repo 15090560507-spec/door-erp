@@ -2533,6 +2533,33 @@ def test_central_explicit_current_customer_without_repeated_target(central, setu
     assert not quotes.get_all()
 
 
+@pytest.mark.parametrize("dimension", [False, True])
+def test_central_single_trial_handoff(central, quotes, dimension):
+    task, web, send, model, state = central
+    web("ERP #" + task["id"])
+    estimate = {"kind":"estimate", "unitPrice":1500, "evidence":"每平1500"}
+    if dimension:
+        estimate["changes"] = {"dw":{"add":100}}
+    model.side_effect = [
+        decision(inspect=[estimate]),
+        decision(tool={"name":"deliver","outputs":[{"ref":"v1","format":"estimate"}]}),
+    ]
+    result = web(("加宽100，" if dimension else "") + "门体按每平1500先试算一份。")
+    assert "方案试算" in result["turns"][-1]["answer"] and not result["order"]["actions"]
+    if dimension:
+        assert not result["order"]["quoteStage"]
+        return
+    assert result["order"]["quoteStage"] == "试算未保存"
+    model.side_effect = None
+    tool_reply(model, "quote_edit", edits=[{"op":"add","label":"搬运费","unit":"趟","price":200,"quantity":1}])
+    reply = send("add", "刚才那份试算，额外列一项搬运费，一趟两百元，先不要保存。").json()["reply"]
+    assert "8246 元" in reply and "搬运费" in reply, reply
+    tool_reply(model, "quote_edit", edits=[{"op":"set","target":"搬运费","price":300}])
+    result = web("把刚才加的搬运费改成每趟三百，其他照旧。")
+    assert "8346 元" in result["turns"][-1]["answer"], result
+    assert not quotes.get_all()
+
+
 def test_central_deleted_quote_cannot_be_retrieved(central, quotes):
     task, web, send, model, state = central
     send("choose", "ERP #" + task["id"])
