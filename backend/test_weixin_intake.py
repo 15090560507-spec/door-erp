@@ -2517,6 +2517,22 @@ def test_central_stale_or_unbound_never_rehydrates(central, setup, quotes, chang
     assert not state()["order"] and not state()["turns"] and not quotes.get_all()
 
 
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_central_explicit_current_customer_without_repeated_target(central, setup, quotes, duplicate):
+    task, web, send, model, state = central
+    send("choose", "ERP #" + task["id"])
+    if duplicate:
+        web_drawing(setup, width=1600)
+    tool_reply(model, "quote_image")
+    result = web("台州林虹的报价单拿给我看看。")
+    answer = result["turns"][-1]["answer"]
+    if duplicate:
+        assert "多份" in answer and "每平方米" not in answer, answer
+    else:
+        assert "每平方米" in answer and result["order"]["quoteStage"] == "待补门体单价", answer
+    assert not quotes.get_all()
+
+
 def test_central_deleted_quote_cannot_be_retrieved(central, quotes):
     task, web, send, model, state = central
     send("choose", "ERP #" + task["id"])

@@ -55,6 +55,7 @@ def exercise(root, settings):
         return main._create_assistant_task(form)["id"]
 
     a, b = seed("星澜样板厂", 1800), seed("远舟样板厂", 1600)
+    transfer = seed("海棠样板厂", 1600)
     headers = {"Accept": "application/json, image/jpeg"}
     client = TestClient(main.app, headers={**headers, "Authorization": "Bearer " + auth.create_token("A")})
     api = "/api/assistant"
@@ -170,30 +171,39 @@ def exercise(root, settings):
 
     def web_to_weixin():
         nonlocal state
-        if not choose(b):
+        if not choose(transfer) or "报价合计：6000 元" not in send("门体按每平1500先试算一份。"):
             return False
         history = state["turns"]
         answer = weixin("刚才那份试算，额外列一项搬运费，一趟两百元，先不要保存。")
         state = client.get(api + "/state").raise_for_status().json()
-        return ("搬运" in answer and "报价合计：6200 元" in answer and "远舟样板厂" in answer
-                and selected(b) and state["turns"] == history and not state["order"]["actions"]
+        return ("搬运" in answer and "报价合计：6200 元" in answer and "海棠样板厂" in answer
+                and selected(transfer) and state["turns"] == history and not state["order"]["actions"]
                 and state["order"]["quoteStage"] == "试算未保存" and not main.quote_db.get_all())
 
     def weixin_to_web():
         answer = send("把刚才加的搬运费改成每趟三百，其他照旧。")
-        return ("搬运" in answer and "报价合计：6300 元" in answer and selected(b)
+        return ("搬运" in answer and "报价合计：6300 元" in answer and selected(transfer)
                 and "确认报价" in state["order"]["actions"] and not main.quote_db.get_all())
+
+    def new_conversation():
+        nonlocal state
+        state = client.post(api + "/reset", json={"stamp":state["stamp"]}).raise_for_status().json()
+        return not state["order"] and not state["turns"] and choose(b)
 
     cases = [
         ("网页选单", lambda: choose(a)),
         ("账号隔离", other_user),
         ("旧标签页拦截", stale_tab),
+        ("跨端换单、私聊隔离和旧页面拦截", crossover),
     ]
     if settings:
         # An entirely local, non-callable render configuration lets the preview
         # reach the approval screen. No image-provider credentials are loaded.
         wx.weixin_effect.render_db.create_model_config({"name": "测评占位", "apiKey": "not-a-real-key"})
         cases.extend([
+            ("网页试算转微信追加服务费", web_to_weixin),
+            ("微信明细转网页改价并重新核对", weixin_to_web),
+            ("新对话隔离", new_conversation),
             ("跨客户导航", open_quote),
             ("报价缺价追问", lookup_price),
             ("上下文单价与金额", lambda: quote_change("一千四百八一平", 6660, "1480 元")),
@@ -206,10 +216,6 @@ def exercise(root, settings):
             ("打断出图换人报价", switch_and_quote),
             ("多条件筛选", job_list),
         ])
-    cases.append(("跨端换单、私聊隔离和旧页面拦截", crossover))
-    if settings:
-        cases.extend([("网页试算转微信追加服务费", web_to_weixin),
-                      ("微信明细转网页改价并重新核对", weixin_to_web)])
     failed = []
     for title, run in cases:
         start, before = time.monotonic(), calls

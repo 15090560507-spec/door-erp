@@ -649,9 +649,11 @@ def plan(con, uid, generation, text, result, labels, *, unresolved=False, render
     if active_name in names and len(names) > 1 and re.search(
             re.escape(active_name) + r"(?:的?这?单子?)?(?:先|暂时)?(?:放|搁|等一下|暂停|不管)", text):
         names.remove(active_name)
-    # A missing subject may only be recovered from one explicit name, never inferred from recent activity.
+    # An omitted target is valid for the current order. Still resolve an explicit
+    # name through the catalog, even when it matches the active customer's name:
+    # the same customer may have several drawings.
     if (subject is None and shared and not target.customer and not target.day and not target.previous and not target.pick
-            and len(names) == 1 and (active_name not in names or variant)):
+            and len(names) == 1):
         target = target.model_copy(update={"customer": next(iter(names))})
     if unresolved and not (target.customer.strip() or target.door or target.day or target.previous or target.pick):
         return Plan(reply="没有匹配到指定订单，请核对客户名或 ERP 任务编号。")
