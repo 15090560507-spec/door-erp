@@ -106,7 +106,7 @@ target 必须是对象，不是客户名字符串。参数与 name 同层，不�
   query.view 可取 overview(全部与各状态)、list(可选订单)、count(筛选后单数)、group(按 groupBy 分组计数)。
   按用户想得到的结果选择视图。只问某种状态的数量，用 count 和对应的 status，不额外限定日期或列出客户。
   只改变页码时沿用上次查询，保留筛选和排序。换页只传 inherit:true 和 page，不要重置其他条件。
-  query 中可组合 status 数组(待绘制/待初审/待终审/待修改/已通过)，quote(未报价/已报价)、confirmation(未确认/已确认)，
+  query 中只有 status 是数组，其他筛选值为单值。状态条件按含义选取，JSON 格式和可选值见下方，不要照搬用户的同义词。
   customer 客户简称、project 项目、account 微信接单人、door 门型、color 色号取原话。groupBy 选 customer/door/status/account/color/created/due/approved。
   日期范围用 start 和 end（含首尾，YYYY-MM-DD，按 agent.today 上海日期推算，可只填一端），dateField 默认 created 建单，
   due 交期，approved 通过。追问同批任务用 inherit:true 仅补变化字段，清除状态用空数组，换页用 page（从1开始）。
@@ -169,7 +169,7 @@ async def converse(text, context):
         if key in state:
             state[key] = state.pop(key)
     current["agent"] = state
-    prompt = PROMPT
+    prompt = PROMPT + "\nquery 状态字段及允许值：" + json.dumps(QUERY_FILTERS, ensure_ascii=False)
     if assistant_page.get():
         current["workspace"] = assistant_page.get()
         prompt += """
@@ -639,6 +639,13 @@ def claim(con, generation, job, now):
         raise HTTPException(409, "该操作已过期或已处理。")
 
 
+QUERY_FILTERS = {
+    name: {"type": schema["type"], "choices": [v for v in schema.get("items", schema)["enum"] if v]}
+    for name, schema in workspace.Query.model_json_schema()["properties"].items()
+    if "enum" in schema.get("items", schema)
+}
+
+
 def validation_hint(exc):
     """Expose schema locations, never arbitrary provider keys, values or generated text."""
     allowed = (set(agent.Tool.model_fields) | set(agent.Reference.model_fields) | set(Step.model_fields)
@@ -646,7 +653,13 @@ def validation_hint(exc):
     hints = []
     for issue in exc.errors(include_input=False, include_context=False, include_url=False)[:3]:
         location = ".".join(str(k) if isinstance(k, int) or k in allowed else "未知字段" for k in issue["loc"])
-        hints.append(f"{location or 'tool'}: {issue['type']}")
+        detail = issue["type"]
+        field = next((k for k in issue["loc"] if k in QUERY_FILTERS), None)
+        if "query" in issue["loc"] and field:
+            detail += "，格式和可选值：" + json.dumps(QUERY_FILTERS[field], ensure_ascii=False)
+        hints.append(f"{location or 'tool'}: {detail}")
+    if any("query." in hint for hint in hints):
+        return "查询参数校验失败（" + "；".join(hints) + "）。按字段类型纠正，保留全部筛选条件。"
     return "工具参数校验失败（" + "；".join(hints) + "）。只传规定参数；指定客户用 target.customer，单价用 unitPrice 数字。"
 
 
@@ -689,8 +702,10 @@ def normalize_decision(text, result, render, access):
         try:
             agent.Tool.model_validate(result["tool"])
         except ValidationError as exc:
-            raise InvalidDecision(validation_hint(exc) +
-                                  '原单改动用 revise，改上次的图用 edit。都不要附加修改字段或说明。') from None
+            hint = validation_hint(exc)
+            if isinstance(result["tool"], dict) and result["tool"].get("name") in ("revise", "edit"):
+                hint += '原单改动用 revise，改上次的图用 edit。都不要附加修改字段或说明。'
+            raise InvalidDecision(hint) from None
     # Relative adjustments target the delivered image, not a new color field or a spent offer.
     if render and render.get("previousMode") and not render.get("mode") and not render.get("attached"):
         raw = result.get("tool") or {}

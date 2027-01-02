@@ -789,6 +789,23 @@ def propose_plan_sheet(jobs, version):
                              cad.describe(version) + "\n临时线稿（非生产单）")
 
 
+def focus_delivery(con, binding, version, kind):
+    """Follow a validated, unnumbered delivery without selecting a customer during inspection."""
+    generation = binding["generation"]
+    current = con.execute("SELECT id FROM drafts WHERE generation=? AND active=1", (generation,)).fetchone()
+    if not current or current["id"] != version.row_id:
+        if current:
+            con.execute("UPDATE drafts SET active=0 WHERE generation=? AND active=1", (generation,))
+            con.execute("UPDATE effects SET offer='', expires=0 WHERE draft_id=?", (current["id"],))
+        selected = con.execute("UPDATE drafts SET active=1 WHERE id=? AND uid=? AND generation=?",
+                               (version.row_id, binding["uid"], generation))
+        if not selected.rowcount:
+            raise HTTPException(409, "所选订单已变化，请重新选择")
+        con.execute("UPDATE retired_drafts SET active=0 WHERE generation=? AND active=1", (generation,))
+        con.execute("DELETE FROM quote_choices WHERE generation=?", (generation,))
+    con.execute("INSERT OR REPLACE INTO focus VALUES (?,?)", (version.row_id, kind))
+
+
 def deliver_plan_sheet(binding, body, version, request, job=None):
     """A trial drawing never enters the draft publishing path, even on an unsynced order."""
     if "image/jpeg" not in request.headers.get("accept", ""):
@@ -810,6 +827,7 @@ def deliver_plan_sheet(binding, body, version, request, job=None):
         if job:
             brain.claim(con, binding["generation"], job, int(time.time()))
         else:
+            focus_delivery(con, binding, version, "sheet")
             cad.remember_plans(con, binding["generation"], [(version, "sheet")])
             brain.remember(con, binding["generation"], version.row_id, body.text,
                            "已返回临时方案线稿。\n" + cad.describe(version))
@@ -849,6 +867,8 @@ def deliver_versions(binding, body, outputs, request):
             if kind != "sheet":
                 work.handoff(con, binding["generation"], version.row_id, version.turn, kind)
         if len({v.row_id for v, _ in outputs}) == 1:
+            if not jobs:
+                focus_delivery(con, binding, *outputs[-1])
             # Do not persist download tokens or other customers' variants in conversation history.
             brain.remember(con, binding["generation"], outputs[0][0].row_id, body.text,
                            "\n".join(cad.describe(v) for v, _ in outputs))

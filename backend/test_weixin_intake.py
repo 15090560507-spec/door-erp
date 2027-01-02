@@ -2466,6 +2466,43 @@ def test_browser_assistant_quote_and_render(browser_assistant, setup, quotes, pr
     assert client.post("/api/assistant/delivery/" + ticket).json() == {"status":"stale"}
 
 
+def test_browser_assistant_delivery_follows_one_customer(browser_assistant, setup, quotes, preview):
+    task, send = browser_assistant
+    other = web_drawing(setup, "海棠木作", 1600)
+    model = setup[2]
+    send("ERP #" + task["id"])
+    tool_reply(model, "effect")
+    assert "确认生成效果图" in send("看下正面效果")["order"]["actions"]
+    model.side_effect = [
+        decision(inspect=[{"kind":"estimate", "target":{"customer":"海棠木作"}, "unitPrice":1500, "evidence":"一平一千五"}]),
+        decision(tool={"name":"deliver", "outputs":[{"ref":"v1", "format":"estimate"}]}),
+    ]
+    result = send("林虹的先别做，换海棠木作那樘，一平一千五，不用存")
+    answer = result["turns"][-1]["answer"]
+    assert "方案试算" in answer and "海棠木作" in answer, answer
+    assert result["order"]["id"] == other["id"]
+    assert "确认生成效果图" not in result["order"]["actions"]
+    assert "确认报价" not in result["order"]["actions"]
+    assert "确认生成效果图" not in send("ERP #" + task["id"])["order"]["actions"]
+    assert not quotes.get_all() and not preview[1].called
+
+
+def test_browser_assistant_repair_uses_schema_without_echoing_inputs(browser_assistant, setup):
+    _, send = browser_assistant
+    model = setup[2]
+    query = {"view":"list", "status":["待绘制"]}
+    model.side_effect = [
+        decision(tool={"name":"tasks", "query":dict(query, quote=["untrusted-value"])}),
+        decision(tool={"name":"tasks", "query":dict(query, quote="未报价")}),
+    ]
+    result = send("把没报过价的待绘制任务列一下")
+    feedback = dialogue_context(model)["agent"]["observations"][-1]["error"]
+    assert "query.quote" in feedback and "未报价" in feedback and "已报价" in feedback
+    assert "untrusted-value" not in feedback
+    answer = result["turns"][-1]["answer"]
+    assert "未报价" in answer and "待绘制" in answer and "台州林虹" in answer, answer
+
+
 def test_browser_assistant_web_drafts_are_not_auto_published(browser_assistant, setup):
     import main
     _, send = browser_assistant

@@ -127,11 +127,22 @@ def exercise(root, settings):
 
     def switch_and_quote():
         answer = send("星澜的图先不做，改算远舟样板厂那樘，门体一平一千五，别保存。")
-        return selected(b) and "报价合计：6000 元" in answer and not main.quote_db.get_all()
+        checks = {
+            "当前订单未切换": selected(b),
+            "报价客户不符": "远舟样板厂" in answer and "星澜样板厂" not in answer,
+            "报价合计不符": re.findall(r"报价合计：(\d+(?:\.\d+)?) 元", answer) == ["6000"],
+            "残留出图确认": "确认生成效果图" not in (state.get("order") or {}).get("actions", []),
+            "仍有出图任务": not state["deliveries"],
+            "意外保存报价": not main.quote_db.get_all(),
+        }
+        if not all(checks.values()):
+            print("换单核对：" + "、".join(name for name, ok in checks.items() if not ok))
+            return False
+        return True
 
     def job_list():
         answer = send("帮我找下现在还没报价的待绘制任务，都列出来。")
-        return "星澜样板厂" in answer and "远舟样板厂" in answer
+        return all(term in answer for term in ("星澜样板厂", "远舟样板厂", "待绘制", "未报价"))
 
     cases = [
         ("网页选单", lambda: choose(a)),
